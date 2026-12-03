@@ -39,7 +39,7 @@ Show;
 "attr %02X\n",screen[1];
 
 Reset(0);		//DolDoc commands are skipped, a doubled dollar prints one
-Put("x$FG,RED$y$$z");
+Put("x$FG,RED$y$$$$z");
 Show;
 Reset(RWF_SHOW_DOLLAR);
 Put("x$FG$y");

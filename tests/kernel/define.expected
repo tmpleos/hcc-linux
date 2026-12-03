@@ -6,5 +6,5 @@ plain 42-x
 RED
 HALF|BLUE
 C 1
-$$LTRED$$$$BK,1$$ERROR:$$FG$$$$BK,0$$ Undefined Define: 'MISSING'.
+$LTRED$$BK,1$ERROR:$FG$$BK,0$ Undefined Define: 'MISSING'.
 caught 1

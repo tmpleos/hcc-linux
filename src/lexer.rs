@@ -834,7 +834,7 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
                             s.push(e);
                             bump!();
                         }
-                        // `$$` is a literal dollar; a single `$` opens a DolDoc command that runs to
+                        // `$$` is a single `$`, as in TempleOS LexInStr; a single `$` opens a DolDoc command that runs to
                         // the next `$` and may contain quote characters.
                         b'$' if b.get(i + 1) != Some(&b'$') => {
                             let mut j = i + 1;
@@ -852,7 +852,6 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
                             }
                         }
                         b'$' => {
-                            s.push(b'$');
                             s.push(b'$');
                             bump!();
                             bump!();
