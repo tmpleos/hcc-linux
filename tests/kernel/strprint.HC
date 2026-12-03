@@ -23,3 +23,11 @@ U8 *m = MStrPrint("%s %d", "malloc'd", 7);
 StrPrint(buf, "a=%d", 1);
 CatPrint(buf, ", b=%d", 2);
 "[%s]\n", buf;
+//Escaping formats and dates.
+P("%Q", "a\"b\\c\n$$d");
+P("%q", "a\\\"b\\\\c\\n");
+CDate cdt = Str2Date("12/03/2026");
+P("%D %T", cdt, cdt);
+U8 *s = MPrintQ("tab\there", 0);
+U8 *u = MPrintq(s, 0);
+"[%s] %d\n", s, StrCmp(u, "tab\there");

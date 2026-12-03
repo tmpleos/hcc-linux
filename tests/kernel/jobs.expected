@@ -20,3 +20,12 @@ JobQue on CPU 1 throws: only 1 core
 Kill Spinner: 1, gone: 1
 Kill Adam: 0
 suspended: 1
+TaskMsg: 1 1 11 22
+after JobQueDel: 0
+invalid task: 0
+TaskText: 1 hello
+ctrl: 1 0 1
+early: 0 0
+Square(12) in Adam Task CPU00
+later: 144
+nothing left: 0

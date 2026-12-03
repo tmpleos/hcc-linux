@@ -92,3 +92,43 @@ Yield;
 Suspend(spin=Spawn(&Spinner,NULL,"Spinner"));
 "suspended: %d\n",IsSuspended(spin);
 Kill(spin);
+
+//TaskMsg() returns the queued job; JobQueDel() empties a queue.
+CJob *m=TaskMsg(Fs,NULL,MSG_CMD,11,22,0);
+"TaskMsg: %d %d %d %d\n",m->job_code==JOBT_MSG,m->msg_code,m->aux1,m->aux2;
+JobQueDel(&Fs->srv_ctrl.next_waiting);
+"after JobQueDel: %d\n",ScanMsg(&a1,&a2);
+"invalid task: %d\n",TaskMsg(NULL,NULL,MSG_CMD,0,0,0);
+
+//TaskText() queues a copy of the text, which stays valid after the original changes.
+U8 txt[16];
+StrCpy(txt,"hello");
+CJob *tx=TaskText(Fs,NULL,txt,0);
+txt[0]='j';
+"TaskText: %d %s\n",tx->job_code==JOBT_TEXT_INPUT,tx->aux_str;
+QueRem(tx);
+JobDel(tx);
+
+//JobCtrlInit() leaves both queues empty.
+CJobCtrl ctrl;
+JobCtrlInit(&ctrl);
+"ctrl: %d %d %d\n",ctrl.next_waiting==&ctrl.next_waiting,ctrl.flags,
+	ctrl.next_done!=NULL;
+
+//JobResScan() does not wait: it is FALSE until JobsHndlr() has run the job.
+U0 ScanUser(U8 *)
+{
+  I64 res=-1;
+  CJob *j=JobQue(&Square,12,0,0);
+  Bool early=JobResScan(j,&res);
+  "early: %d %d\n",early,res;
+  while (!JobResScan(j,&res))
+    Yield;
+  "later: %d\n",res;
+  "nothing left: %d\n",JobResScan(NULL,&res);
+}
+user=Spawn(&ScanUser,NULL,"Scan");
+while (TaskValidate(user)) {
+  Yield;
+  JobsHndlr(GetRFlags);
+}
