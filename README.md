@@ -50,9 +50,10 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 ## TempleOS code runs
 
-The hardware-free part of the Kernel links into a Linux executable and runs: **30 files, 9,300
+The hardware-free part of the Kernel links into a Linux executable and runs: **38 files, 11,700
 lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables, stack checks, exceptions,
-queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). That
+queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). The
+loader, display, keyboard, mouse, editor and paging files link in too, but no test runs them yet. That
 includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
 in `Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
 vectors), the hash-table search in `KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in
@@ -183,7 +184,7 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [x] Hardware-free Kernel code (30 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
+- [x] Hardware-free Kernel code (38 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
 - [ ] Link the whole Kernel and Adam into one image and run it
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting
