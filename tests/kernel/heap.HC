@@ -63,6 +63,7 @@ try {
   MAlloc(1<<40);
   "no throw\n";
 } catch {
-  "caught %c%c%c%c%c%c\n",except_ch.u8[0],except_ch.u8[1],except_ch.u8[2],
-	except_ch.u8[3],except_ch.u8[4],except_ch.u8[5];
+  Fs->catch_except=TRUE;
+  "caught %c%c%c%c%c%c\n",Fs->except_ch.u8[0],Fs->except_ch.u8[1],Fs->except_ch.u8[2],
+	Fs->except_ch.u8[3],Fs->except_ch.u8[4],Fs->except_ch.u8[5];
 }

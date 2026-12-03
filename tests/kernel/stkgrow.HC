@@ -51,3 +51,5 @@ for (i=0;i<1000;i++)
   a+=Sum3(i,1,-1)-SumAll(i,1,2,-3);
 "%d %d %d\n",a,b,SumAll(1)+Sum3(1,2,3)*SumAll(1,2,3,4,5,6,7,8);
 "rsp kept:%d\n",GetRSP==rsp;
+// KDbg.HC's UnusedStk, on Adam's stack (the process's).
+"unused:%d\n",0x100000<UnusedStk<0x800000;

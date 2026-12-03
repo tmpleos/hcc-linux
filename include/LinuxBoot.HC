@@ -133,6 +133,7 @@ U0 Reboot()
 #define LINUX_SYS_RT_SIGACTION	13
 #define LINUX_SYS_NANOSLEEP	35
 #define LINUX_SYS_SETITIMER	38
+#define LINUX_SYS_GETRLIMIT	97
 #define LINUX_SYS_SIGALTSTACK	131
 #define LINUX_SYS_CLOCK_GETTIME	228
 #define LINUX_SYS_EXIT_GROUP	231
@@ -184,6 +185,10 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
     else
       LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_GS,val);
     g[LG_RIP]+=2;
+  } else if (rip[0]==0xCD && rip[1]==I_DBG) {//Panic(): there is no debugger.
+    if (dbg.msg)
+      "%s\n",dbg.msg;
+    LinuxSyscall(LINUX_SYS_EXIT_GROUP,1);
   } else {
     "LinuxBoot: fault at %X, address %X\n",rip,*(info+16)(I64 *);
     LinuxSyscall(LINUX_SYS_EXIT_GROUP,139);
@@ -229,6 +234,22 @@ LINUX_TRAP_INIT:: //rt_sigaction(sig,{handler,flags,restorer,mask},NULL,8)
 }
 _extern LINUX_TRAP_INIT I64 LinuxTrapInit(I64 sig);
 
+U0 LinuxBootAdamStk()
+{//Adam runs on the process's stack.  Describe it in Adam's CTaskStk, so UnusedStk() is right:
+ //the header goes near the lowest address RLIMIT_STACK lets the stack grow to.
+  I64 rl[2],size=0x800000; //Used when there is no limit.
+  CTaskStk *stk;
+  if (!LinuxSyscall(LINUX_SYS_GETRLIMIT,3,rl) && 0<rl[0]<size)
+    size=rl[0];
+  size-=size>>3; //Above RSP: the callers' frames, argv and the environment.
+  stk=(GetRSP-size)&~15;
+  stk->next_stk=NULL;
+  stk->stk_ptr=NULL;
+  stk->stk_size=size;
+  Free(adam_task->stk);
+  adam_task->stk=stk;
+}
+
 U0 LinuxBootTasks()
 {//KStart64.HC's TaskInit of Adam, then MultiProc.HC's Core0Init and CPUStructInit for CPU 0.
   CCPU *c;
@@ -243,6 +264,7 @@ U0 LinuxBootTasks()
     LinuxSyscall(60,1);
   }
   TaskInit(adam_task,0);
+  LinuxBootAdamStk;
   StrCpy(adam_task->task_name,"Adam Task CPU00");
   StrCpy(adam_task->task_title,adam_task->task_name);
   adam_task->title_src=TTS_TASK_NAME;

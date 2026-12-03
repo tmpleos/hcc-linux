@@ -50,8 +50,8 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 ## TempleOS code runs
 
-The hardware-free part of the Kernel links into a Linux executable and runs: **28 files, 8,500
-lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables,
+The hardware-free part of the Kernel links into a Linux executable and runs: **30 files, 9,300
+lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables, stack checks, exceptions,
 queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). That
 includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
 in `Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
@@ -90,6 +90,10 @@ How the pieces fit:
   with an idle task; FS points to the current task and GS to the CPU (`Fs` and `Gs` read them
   there, as in TempleOS). It also repeats `SysGlblsInit`'s tables: bit counts, the powers of ten
   used by `%f`, the memory limit.
+- `try` / `catch` / `throw` are TempleOS's (`KExcept.HC`), not hcc's own: the catch block reads
+  `Fs->except_ch` (not `except_ch`) and must set `Fs->catch_except=TRUE`, or the exception passes
+  on to the enclosing `try`. An unhandled one ends the program with status 1. Throws are not
+  written to `AdamLog`.
 - TempleOS runs in ring 0, a Linux process in ring 3. The privileged instructions the scheduler
   uses, `HLT`, `IRETQ` and `WRMSR` (FS/GS base), fault; LinuxBoot's SIGSEGV handler does what
   they would have done and continues after them, so `Sched.HC` runs unchanged. `HLT` sleeps one
@@ -177,7 +181,7 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [x] Hardware-free Kernel code (28 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
+- [x] Hardware-free Kernel code (30 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
 - [ ] Link the whole Kernel and Adam into one image and run it
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting

@@ -29,7 +29,6 @@ U8 *AStrNew(U8 *buf) { return StrNew(buf); }
 U0 VGAFlush() { }
 I64 CallExtStr(U8 *name,...) { return 0; }
 CProgress sys_progresses[PROGRESS_BARS_NUM];
-U0 SetRBP(U8 *rbp) { }
 U0 SaveExceptRegs(CExcept *t) { }
 U0 AdamLog(U8 *fmt,...) { }
 U0 TestExcept() { }

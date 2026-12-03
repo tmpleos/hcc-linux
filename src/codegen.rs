@@ -266,6 +266,9 @@ struct Gen {
     try_depth: usize,
     loop_tries: Vec<usize>,
     uses_exc: bool,
+    /// The program defines TempleOS's `SysTry`, `SysUntry` and `throw` (Kernel/KExcept.HC): `try`
+    /// and `throw` call them, as TempleOS's compiler does.
+    kexc: bool,
     strings: usize,
     labels: usize,
     uses_print: bool,
@@ -286,6 +289,7 @@ pub fn generate(prog: &Program) -> String {
         try_depth: 0,
         loop_tries: Vec::new(),
         uses_exc: false,
+        kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| prog.funcs.iter().any(|f| f.name == *n)),
         strings: 0,
         labels: 0,
         uses_print: false,
@@ -401,6 +405,14 @@ impl Gen {
     /// Preserves rax, which may hold a return value.
     fn unwind(&mut self, k: usize) {
         if k == 0 {
+            return;
+        }
+        if self.kexc {
+            self.emit("push rax");
+            for _ in 0..k {
+                self.emit("call hcf_SysUntry");
+            }
+            self.emit("pop rax");
             return;
         }
         self.emit(&format!("mov rdx, [rsp + {}]", 32 * (k - 1)));
@@ -575,6 +587,26 @@ impl Gen {
                 self.emit(&format!("jmp .Lcont{n}"));
             }
             Stmt::Asm(text) => self.text.push_str(text),
+            Stmt::Try { body, handler } if self.kexc => {
+                // As PrsTryBlk: `throw` calls the catch block, which returns to it; it comes back
+                // to `untry`, with the stack of the `try`, if the block set `Fs->catch_except`.
+                let n = self.label();
+                for label in ["untry", "catch"] {
+                    self.emit(&format!("lea rax, [rip + .L{label}{n}]"));
+                    self.emit("push rax");
+                }
+                self.emit("call hcf_SysTry");
+                self.try_depth += 1;
+                self.block(body);
+                self.place("untry", n);
+                self.emit("call hcf_SysUntry");
+                self.emit(&format!("jmp .Lend{n}"));
+                self.place("catch", n);
+                self.block(handler); // `return` in it removes the frame too
+                self.try_depth -= 1;
+                self.emit("ret");
+                self.place("end", n);
+            }
             Stmt::Try { body, handler } => {
                 // A frame of 4 words at rsp: previous handler, rbp, catch address, padding.
                 let n = self.label();
@@ -601,9 +633,19 @@ impl Gen {
                 self.uses_exc = true;
                 if let Some(e) = v {
                     self.expr(e);
-                    self.emit("mov [rip + hc__exc_val], rax");
+                    if !self.kexc {
+                        self.emit("mov [rip + hc__exc_val], rax");
+                    }
                 }
-                self.emit("jmp _throw");
+                if self.kexc {
+                    // no_log: AdamLog() would print every throw to the program's output.
+                    self.emit("push 1");
+                    // `throw;` is `throw(0)`, the library function's default.
+                    self.emit(if v.is_some() { "push rax" } else { "push 0" });
+                    self.emit("call hcf__throw_fn");
+                } else {
+                    self.emit("jmp _throw");
+                }
             }
             Stmt::Expr(e) => self.expr(e),
             Stmt::Block(body) => self.block(body),

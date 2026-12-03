@@ -1260,7 +1260,7 @@ impl<'a> Parser<'a> {
         self.defined.insert(name.to_string());
         if let Some((_, body)) = INTRINSICS.iter().find(|(l, _)| *l == label) {
             let asm = format!("{body}    jmp .Lret_{name}\n");
-            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, pops, body: vec![Stmt::Asm(asm)], slots: 0 });
+            return Ok(Func { name: name.to_string(), params: n, returns_value, param_convs: vec![Conv::I64; n], ret_conv, variadic: false, pops, body: vec![Stmt::Asm(asm)], slots: n });
         }
         let mut asm = String::new();
         if variadic {
@@ -1273,6 +1273,11 @@ impl<'a> Parser<'a> {
         }
         for i in (0..n).rev() {
             asm.push_str(&format!("    push qword ptr [rbp - {}]\n", 8 * (i + 1)));
+        }
+        if label == "_TEST_EXCEPT" || label == "_TAKE_EXCEPT" {
+            // Kernel/KExcept.HC: they run with the `try` function's RBP, and the catch block ends in
+            // `ret`, so they must be entered with no frame between them and `throw`.
+            asm = format!("    leave\n    jmp {label}\n");
         }
         asm.push_str(&format!("    call {label}\n"));
         asm.push_str(match ret_conv {
@@ -1628,11 +1633,14 @@ impl<'a> Parser<'a> {
             // `INT I_DBG` (software interrupt opcode, one operand) means nothing in a user program.
             Tok::Ident(id) if id == "INT" && self.lookup(id).is_none() => {
                 self.next();
-                self.next();
+                let op = self.next();
                 if self.peek().tok == Tok::Semi {
                     self.next();
                 }
-                Ok(None)
+                // Except Panic()'s, once exceptions are the kernel's: it must stop an unhandled
+                // `throw`. It faults, and include/LinuxBoot.HC ends the program.
+                let dbg = matches!(&op.tok, Tok::Int(n) if *n == 0x32) || Self::is_ident(op, "I_DBG");
+                Ok((dbg && self.funcs.contains_key("SysTry")).then(|| Stmt::Asm("    .byte 0xCD, 0x32\n".into())))
             }
             // `lock stmt;` is the atomic prefix; with one thread it is just the statement.
             Tok::Ident(id) if id == "lock" && self.lookup(id).is_none() => {
@@ -3301,7 +3309,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 Ok((Expr::Num(self.dollar.unwrap_or(0)), Ty::I64))
             }
-            Tok::Ident(name) if name == "except_ch" && self.lookup(name).is_none() => {
+            Tok::Ident(name) if name == "except_ch" && self.lookup(name).is_none() && !self.funcs.contains_key("SysTry") => {
                 // The code of the exception being handled (`Fs->except_ch` in TempleOS).
                 self.next();
                 let addr = Box::new(Expr::AddrOf(Loc::Global("_exc_val".into())));
@@ -3391,11 +3399,13 @@ pub(crate) fn asm_backed(tokens: &[Token]) -> std::collections::HashSet<String> 
 /// current task through the FS segment (FS:0 holds `CTask.addr`, its own address), `Gs()` the
 /// current CPU (`CCPU.addr`) through GS. `GetRSP()` and `GetRBP()` give the caller's registers:
 /// its RSP as it is after the call returns, and its RBP.
-const INTRINSICS: [(&str, &str); 5] = [
+const INTRINSICS: [(&str, &str); 6] = [
     ("IC_FS", "    xor eax, eax\n    mov rax, qword ptr fs:[rax]\n"),
     ("IC_GS", "    xor eax, eax\n    mov rax, qword ptr gs:[rax]\n"),
     ("IC_GET_RSP", "    lea rax, [rbp + 16]\n"),
     ("IC_GET_RBP", "    mov rax, [rbp]\n"),
+    // The function's `leave` then loads the new value.
+    ("IC_SET_RBP", "    mov rax, [rbp + 16]\n    mov [rbp], rax\n"),
     ("IC_GET_RFLAGS", "    pushfq\n    pop rax\n"),
 ];
 
