@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A HolyC compiler for Linux that writes x86-64 ELF executables directly: no libc, no assembler, no linker"
 readme = "README.md"
+license = "MIT"
 keywords = ["holyc", "templeos", "compiler", "x86-64", "elf"]
 categories = ["compilers", "command-line-utilities"]
 

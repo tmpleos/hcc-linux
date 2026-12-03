@@ -7,6 +7,7 @@
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
   <img alt="104 test programs" src="https://img.shields.io/badge/test%20programs-104-AA5500?style=flat-square">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
 **hcc-linux** compiles [HolyC](https://templeos.org), the language of TempleOS, into native Linux
@@ -135,6 +136,10 @@ drawn from TempleOS's own 8×8 system font (`Kernel/FontStd.HC`). To regenerate 
 ```sh
 python3 scripts/readme_svg.py
 ```
+
+## License
+
+[MIT](LICENSE).
 
 ---
 
