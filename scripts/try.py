@@ -102,9 +102,10 @@ def run(f, S):
                 continue
             seen.add(m.group(3))
             pre += 'extern ' + re.sub(r'\s+', ' ', m.group(1)) + ';\n'
-    # Global stubs (`T name;`) become `extern` when the file declares the global itself.
+    # Global stubs (`T name;`) become `extern` when the file or its base chain declares the global.
     def defines(g):
-        return re.search(r'^[ \t]*(?:public[ \t]+)?(?:[A-Za-z_]\w*[ \t]+)?\**[ \t]*' + g + r'[ \t]*[;,=\[]', txt, re.M)
+        return any(re.search(r'^[ \t]*(?:public[ \t]+)?(?:[A-Za-z_]\w*[ \t]+)?\**[ \t]*' + g + r'[ \t]*[;,=\[]', t, re.M)
+                   for t in (txt, btxt))
     # `extern` keeps the name visible to earlier files; the real definition then replaces it.
     out = [('extern ' + re.sub(r'\s*=[^;]*;', ';', l)
             if (m := re.match(r'^[\w ]+?[ *]+(\w+)(?:\[\w*\])*\s*(?:=[^;]*)?;\s*$', l)) and defines(m.group(1)) and not l.startswith('extern ') else l)

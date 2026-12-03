@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run real TempleOS Kernel code on Linux: the hardware-free Kernel files (heap, strings, printing,
-# math, dates, hashing, queues and FIFOs, compression, sorting), compiled by hcc together with
+# math, dates, hashing, queues and FIFOs, compression, sorting, kernel globals, fonts), compiled by hcc together with
 # include/LinuxBoot.HC (the heap and table setup from TempleOS's boot) and your program, as one executable.
 #
 # usage: scripts/kernelrun.sh PROG.HC [-o OUT]   build PROG with the Kernel files and run it
@@ -11,7 +11,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 K=$ROOT/../TempleOS/Kernel
 HCC=$ROOT/target/debug/hcc
 # In Kernel.PRJ order. The last one is compiled by try.py; the rest form its base chain.
-CHAIN="KMathA KUtils StrA KMathB Mem/MemPag Mem/BlkPool Mem/MAllocFree Mem/HeapCtrl StrB KHashA KDataTypes Compress KHashB KDate StrPrint StrScan KDefine KMisc QSort"
+CHAIN="KMathA KUtils KExts StrA KGlbls KMathB Mem/MemPag Mem/BlkPool Mem/MAllocFree Mem/HeapCtrl FontStd FontCyrillic StrB KHashA KDataTypes Compress KHashB KDate StrPrint StrScan KDefine KMisc QSort"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 

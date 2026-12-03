@@ -1,10 +1,10 @@
 // Kernel/Compress.HC: TempleOS's LZW compressor (part of it in assembly), round trip.
-U8 *text = "TempleOS TempleOS TempleOS: God's temple. HolyC, HolyC, HolyC compiles HolyC.";
-I64 n = StrLen(text) + 1;
-CArcCompress *c = CompressBuf(text, n);
+U8 *msg = "TempleOS TempleOS TempleOS: God's temple. HolyC, HolyC, HolyC compiles HolyC.";
+I64 n = StrLen(msg) + 1;
+CArcCompress *c = CompressBuf(msg, n);
 "expanded size %d, compression type %d, smaller: %d\n", c->expanded_size, c->compression_type, c->compressed_size < n;
 U8 *back = ExpandBuf(c);
-"round trip: %d\n", !StrCmp(back, text);
+"round trip: %d\n", !StrCmp(back, msg);
 "%s\n", back;
 U8 zeros[4096];
 MemSet(zeros, 0, 4096);
