@@ -108,7 +108,7 @@ def run(f, S):
                    for t in (txt, btxt))
     # `extern` keeps the name visible to earlier files; the real definition then replaces it.
     out = [('extern ' + re.sub(r'\s*=[^;]*;', ';', l)
-            if (m := re.match(r'^[\w ]+?[ *]+(\w+)(?:\[\w*\])*\s*(?:=[^;]*)?;\s*$', l)) and defines(m.group(1)) and not l.startswith('extern ') else l)
+            if (m := re.match(r'^\w[\w ]*?[ *]+(\w+)(?:\[\w*\])*\s*(?:=[^;]*)?;\s*$', l)) and defines(m.group(1)) and not l.startswith('extern ') else l)
            for l in out]
     with open(f'{S}/kf_{f.replace('/','_')}.HH', 'w', encoding='latin-1') as o:
         o.write('\n'.join(out))

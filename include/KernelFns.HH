@@ -7,7 +7,31 @@ I64 GetTSC() { return 0; }
 I64 InU8(I64 port) { return 0; }
 U0 OutU8(I64 port, I64 val) { }
 U8 *DocSave(CDoc *doc, I64 *_size=NULL) { return NULL; }
-U8 *FileRead(U8 *filename, I64 *_size=NULL, I64 *_attr=NULL) { return NULL; }
+//An in-memory disk: FileWrite stores a copy under the exact name, FileRead returns a new copy.
+U8 *mem_file_name[8],*mem_file_data[8];
+I64 mem_file_size[8];
+I64 MemFileFind(U8 *filename)
+{
+  I64 i;
+  for (i=0;i<8;i++)
+    if (mem_file_name[i] && !StrCmp(mem_file_name[i],filename))
+      return i;
+  return -1;
+}
+U8 *FileRead(U8 *filename, I64 *_size=NULL, I64 *_attr=NULL)
+{
+  I64 i=MemFileFind(filename),size=0;
+  U8 *res=NULL;
+  if (i>=0) {
+    size=mem_file_size[i];
+    res=MAlloc(size+1);
+    MemCpy(res,mem_file_data[i],size);
+    res[size]=0;
+  }
+  if (_size) *_size=size;
+  if (_attr) *_attr=0;
+  return res;
+}
 U8 *DefineSub(I64 sub, U8 *dname) { return NULL; }
 U0 StrPrintFunSeg(U8 *buf, I64 addr, I64 field_len, I64 flags) { }
 U0 PutS(U8 *st) { "%s", st; }
@@ -69,7 +93,20 @@ U0 SysHlt() {}
 I64 GetRAX() {return 0;}
 U0 RawPutChar(I64 ch) {}
 I64 GetKey(I64 *_scan_code=NULL,Bool echo=FALSE,Bool raw_cursor=FALSE) {return 0;}
-I64 FileWrite(U8 *filename, U8 *fbuf,I64 size,I64 cdt=0,I64 attr=0) {return 0;}
+I64 FileWrite(U8 *filename, U8 *fbuf,I64 size,I64 cdt=0,I64 attr=0)
+{
+  I64 i=MemFileFind(filename);
+  if (i<0) {
+    for (i=0;i<8 && mem_file_name[i];i++);
+    if (i==8) return 0;
+    mem_file_name[i]=StrNew(filename);
+  }
+  Free(mem_file_data[i]);
+  mem_file_data[i]=MAlloc(size);
+  MemCpy(mem_file_data[i],fbuf,size);
+  mem_file_size[i]=size;
+  return 1;
+}
 U8 *MAllocIdent(U8 *src,CTask *mem_task=NULL) {return 0;}
 I64 MSize2(U8 *src) {return 0;}
 U0 LinkedLstDel(U8 **_lst) {}

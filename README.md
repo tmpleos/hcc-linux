@@ -56,7 +56,7 @@ queues and FIFOs, LZW compression, sorting, the kernel globals and the system fo
 through TempleOS's StdOut devices (`KeyDev.HC`) to Linux's stdout. Tests also run the
 loader's patch passes, `DEFINE` lists (`KDefine.HC`), symbol lookup from a code address (`FunSeg.HC`), and the
 keyboard and mouse decoding and the text-mode raw screen output (`Display.HC`), without the hardware, plus the page allocator (`Mem/MemPag.HC`) and the
-debugger's editor (`EdLite.HC`), fed keys as messages. The PCI BIOS file links in too, but no test runs it. The code that runs includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
+debugger's editor (`EdLite.HC`), fed keys as messages, loading and saving files held in memory. The PCI BIOS file links in too, but no test runs it. The code that runs includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
 in `Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
 vectors), the hash-table search in `KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in
 `Compress.HC`. `Spawn` starts tasks, `Yield` switches between them round-robin, `Sleep` idles the

@@ -174,5 +174,87 @@ res 0 cursor 0 msgs 0
 
 
 res 0 cursor 6 msgs 0
+== disk after the discarded runs above
+none: no file
+== load, edit, save
+a
+cd
+ef
+<EOF>
+a
+cd
+ef
+<EOF>
+a
+Xcd
+ef
+<EOF>
+res 1 msgs 0
+A: 17 bytes [a<10>Xcd<10>ef<10><0><0>BIN<1><0>Z]
+== open at line 2
+1
+2
+3
+<EOF>
+1
+>2
+3
+<EOF>
+res 1 msgs 0
+B: 7 bytes [1<10>>2<10>3<10>]
+== line past the end
+>2
+3
+<EOF>
+
+>2
+3
++
+<EOF>
+res 0 msgs 0
+B: 9 bytes [1<10>>2<10>3<10>+<10>]
+== shift-esc discards
+1
+>2
+3
++
+!1
+>2
+3
++
+res 1 msgs 0
+B: 9 bytes [1<10>>2<10>3<10>+<10>]
+== was-write, saved
+1
+>2
+3
++
+res 1 msgs 0
+B: 9 bytes [1<10>>2<10>3<10>+<10>]
+== was-write, discarded
+1
+>2
+3
++
+res 0 msgs 0
+B: 9 bytes [1<10>>2<10>3<10>+<10>]
+== new file
+<EOF>
+
+
+
+n
+<EOF>
+
+
+res 0 msgs 0
+C: 2 bytes [n<10>]
+== file:line
+n
+<EOF>
+
+
+res 1
+C: 2 bytes [n<10>]
 C:/Dir/File.HC 123
 FL:::/A.HC,7
