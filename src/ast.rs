@@ -13,6 +13,9 @@ pub struct Program {
     /// `(name, class or "", extern declaration)` of each global and function, for run-time code. Only filled
     /// when the program defines `LinuxExportGlbl` (include/LinuxBoot.HC).
     pub globals: Vec<(String, String, String)>,
+    /// Exported functions with class value parameters, and which those are: TempleOS passes the
+    /// value and hcc its address, so run-time code calls them through a thunk.
+    pub thunks: Vec<(String, Vec<bool>)>,
 }
 
 /// `I64 Name(I64 a, I64 b) { ... }` or `U0 Name(...) { ... }`.

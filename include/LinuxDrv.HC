@@ -67,6 +67,17 @@ U0 LinuxBootDrv()
     Free(src);
     Free(dst);
   }
+  //MakeBoot.HC, which defines the BootRAM() that TOS.HC calls.
+  DirMk("B:/Adam/Opt/Boot");
+  U8 *boot="MakeBoot\0BootDVD\0BootDVDIns\0BootHD\0BootHDIns\0BootMHD\0BootMHD2\0BootMHDIns\0"
+	"BootRAM\0DskISO9660\0DskISORedSea\0";
+  for (;*boot;boot+=StrLen(boot)+1) {
+    src=MStrPrint("@TEMPLEOS@/Adam/Opt/Boot/%s.HC",boot);
+    dst=MStrPrint("B:/Adam/Opt/Boot/%s.HC",boot);
+    LinuxCopyFile(src,dst);
+    Free(src);
+    Free(dst);
+  }
   DirMk("B:/Adam/Gr");
   LinuxCopyFile("@TEMPLEOS@/Adam/Gr/Gr.HH","B:/Adam/Gr/Gr.HH");
   //The headers StartOS.HC includes, for the run-time compiler.

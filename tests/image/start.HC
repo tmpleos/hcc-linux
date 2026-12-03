@@ -49,6 +49,15 @@ ExePrint("Cd(\"/Home\");;\n#include \"~/HomeLocalize\"\n");
 // Functions are declared too, with their default arguments.
 ExePrint("CopyTree(\"B:/Test\",\"B:/Test2\");;");
 "copied=%d\n",FileFind("B:/Test2/A.TXT");
+//Touch() takes a CDate by value.
+ExePrint("CDate t;t.date=123;t.time=0;Touch(\"B:/Test2/A.TXT\",\"\",,t);;");
+FileFind("B:/Test2/A.TXT",&de);
+"touched=%d\n",de.datetime.date;
+//MakeBoot.HC and MakeUtils.HC.
+ExePrint("Cd(\"/Adam/Opt/Boot\");;\n#include \"MakeBoot\"\n");
+ExePrint("Cd(\"/Adam/Opt/Utils\");;\n#include \"MakeUtils\"\n");
+"utils=%d %d\n",HashFind("BootRAM",Fs->hash_table,HTT_FUN)!=0,
+      HashFind("TOSStdIns",Fs->hash_table,HTT_FUN)!=0;
 // HomeWrappers.HC (with Find.HC) and HomeKeyPlugIns.HC load; F() finds the text in B:/Test.
 ExePrint("#include \"/Adam/Opt/Utils/Find\"\n#include \"~/HomeWrappers\"\n");
 ExePrint("Cd(\"B:/Test\");;");

@@ -229,8 +229,14 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         all.extend(st);
     }
     all.extend(stmts);
-    let globals = if funcs.iter().any(|f| f.name == "LinuxExportGlbl") { p.global_decls().into_iter().chain(p.func_decls(&funcs)).collect() } else { Vec::new() };
-    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals })
+    let (mut globals, mut thunks) = (Vec::new(), Vec::new());
+    if funcs.iter().any(|f| f.name == "LinuxExportGlbl") {
+        let (decls, t) = p.func_decls(&funcs);
+        globals = p.global_decls();
+        globals.extend(decls);
+        thunks = t;
+    }
+    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks })
 }
 
 #[derive(Clone)]
@@ -470,10 +476,12 @@ impl<'a> Parser<'a> {
 
     /// `(name, return class or "", "extern T name(...);")` for each function run-time code can
     /// call. Left out: redefined functions (the export is the first definition), a calling
-    /// convention other than the default, and class values, which hcc passes by address and
-    /// TempleOS does not. A default that is not a literal is left out; calls must then give it.
-    fn func_decls(&self, funcs: &[Func]) -> Vec<(String, String, String)> {
+    /// convention other than the default, returned class values, and class value parameters
+    /// over 8 bytes. Smaller ones are listed for a thunk (`Program::thunks`). A default that is not a literal is left out; calls must then give it.
+    #[allow(clippy::type_complexity)]
+    fn func_decls(&self, funcs: &[Func]) -> (Vec<(String, String, String)>, Vec<(String, Vec<bool>)>) {
         let mut out = Vec::new();
+        let mut thunks = Vec::new();
         for f in funcs {
             let name = &f.name;
             let Some(sig) = self.funcs.get(name) else { continue };
@@ -503,13 +511,14 @@ impl<'a> Parser<'a> {
                 };
                 is_ident_name(base).then(|| (format!("{base} {stars}"), class.clone()))
             };
-            let (ret, class) = match &sig.ret {
+            let (ret, mut class) = match &sig.ret {
                 None => ("U0 ".to_string(), String::new()),
                 Some(ty) => match spell(ty) {
                     Some(r) => r,
                     None => continue,
                 },
             };
+            let mut by_value = vec![false; sig.param_tys.len()];
             let params: Option<Vec<String>> = sig
                 .param_tys
                 .iter()
@@ -519,6 +528,16 @@ impl<'a> Parser<'a> {
                     // Parameter classes need not exist: any pointer will do.
                     let ty = match ty {
                         Ty::Ptr(_) => "U8 *".to_string(),
+                        Ty::Class(id) if !sig.variadic && self.classes[*id].size <= 8 => {
+                            // The declaration needs this class; only one is checked for.
+                            let n = &self.classes[*id].name;
+                            if !is_ident_name(n) || (!class.is_empty() && class != *n) {
+                                return None;
+                            }
+                            class = n.clone();
+                            by_value[i] = true;
+                            format!("{n} ")
+                        }
                         ty => spell(ty)?.0,
                     };
                     let default = default.as_ref().and_then(literal).map_or(String::new(), |d| format!("={d}"));
@@ -529,10 +548,14 @@ impl<'a> Parser<'a> {
             if sig.variadic {
                 params.push("...".to_string());
             }
+            if by_value.contains(&true) {
+                thunks.push((name.clone(), by_value));
+            }
             out.push((name.clone(), class, format!("extern {ret}{name}({});", params.join(","))));
         }
         out.sort();
-        out
+        thunks.sort();
+        (out, thunks)
     }
 
     /// The `[M][K]...` dimensions after an array's first `[N]`: returns the element type of the

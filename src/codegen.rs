@@ -276,6 +276,8 @@ struct Gen {
     asm_exports: Vec<String>,
     /// `Program::globals`: `LinuxExportFuns` calls `LinuxExportGlbl` with each and its address.
     glbl_exports: Vec<(String, String, String)>,
+    /// `Program::thunks`.
+    thunks: Vec<(String, Vec<bool>)>,
     /// `(label, global)`: globals that are the data at an asm label.
     asm_aliases: Vec<(String, String)>,
     strings: usize,
@@ -318,6 +320,7 @@ pub fn generate(prog: &Program) -> String {
             }))
             .collect(),
         glbl_exports: prog.globals.clone(),
+        thunks: prog.thunks.clone(),
         exports: if prog.funcs.iter().any(|f| f.name == "LinuxExportFun") {
             prog.funcs.iter().map(|f| f.name.clone()).collect()
         } else {
@@ -359,6 +362,15 @@ pub fn generate(prog: &Program) -> String {
     writeln!(out, "    mov eax, {SYS_EXIT}").unwrap();
     out.push_str("    xor edi, edi\n    syscall\n");
     out.push_str(&g.funcs);
+    for (name, by_value) in &prog.thunks {
+        // Push the arguments again, a class value as the address of this call's copy.
+        writeln!(out, "hct_{name}:\n    push rbp\n    mov rbp, rsp").unwrap();
+        for (i, &v) in by_value.iter().enumerate().rev() {
+            let op = if v { "lea" } else { "mov" };
+            writeln!(out, "    {op} rax, [rbp + {}]\n    push rax", 16 + 8 * i).unwrap();
+        }
+        writeln!(out, "    call hcf_{name}\n    leave\n    ret {}", 8 * by_value.len()).unwrap();
+    }
     for blk in &prog.asm {
         let mut blk = blk.clone();
         for sym in &g.asm_globals {
@@ -441,7 +453,11 @@ impl Gen {
             }
             for (name, class, decl) in std::mem::take(&mut self.glbl_exports) {
                 // A function's declaration ends in `);`; its address is its own symbol.
-                let sym = if decl.ends_with(");") { "hcf_" } else { "hc_" };
+                let sym = match decl.ends_with(");") {
+                    false => "hc_",
+                    true if self.thunks.iter().any(|(n, _)| *n == name) => "hct_",
+                    true => "hcf_",
+                };
                 self.emit(&format!("lea rax, [rip + {sym}{name}]"));
                 self.emit("push rax");
                 for s in [decl, class, name] {

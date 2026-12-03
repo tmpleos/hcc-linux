@@ -88,6 +88,8 @@ U0 LinuxDeclGlbls()
 	  (!*g->class_name || HashFind(g->class_name,adam_task->hash_table,HTT_CLASS)))
       ExePrint("%s",g->decl);
 }''')
+# MakeDoc.HC's top-level code: the DolDoc command line, which a User task prompts with.
+out.append('\nKeyDevAdd(&KDDocPutKey,&KDDocPutS,0x80000000,TRUE);\nfp_getstr2=&DocGetStr2;\nfp_doc_put=&DocPut;')
 out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
 # Adam's #defines are compile-time only in hcc; on TempleOS they stay in Adam's hash table. Give the
 # one-line ones to the run-time compiler.
@@ -105,10 +107,10 @@ out.append('\nU0 LinuxDeclDefines()\n{\n'
 # Likewise the classes that Adam's .HC files define along with a global (`class CGrGlbls {...} gr;`):
 # no header has them, and LinuxDeclGlbls() leaves out a global whose class is unknown.
 classes = []
-for f in files:
-    if f.startswith('Adam/'):
-        body = re.sub(r'//.*|(?m:^[ \t]*#define.*$)', '', rd(f'../TempleOS/{f}.HC').split('\0')[0])
-        classes += re.findall(r'(?ms)^(?:public[ \t]+)?class[ \t]+(\w+)\s*(\{(?:(?!^\}).)*^\})[ \t]*\**\w', body)
+# AdamFns.HH holds those of the Make*.HC files (doldoc, gr, ...).
+for p in ['include/AdamFns.HH'] + [f'../TempleOS/{f}.HC' for f in files if f.startswith('Adam/')]:
+    body = re.sub(r'//.*|(?m:^[ \t]*#define.*$)', '', rd(p).split('\0')[0])
+    classes += re.findall(r'(?ms)^(?:public[ \t]+)?class[ \t]+(\w+)\s*(\{(?:(?!^\}).)*^\})[ \t]*\**\w', body)
 out.append('\nU0 LinuxDeclClasses()\n{\n'
            + ''.join(f'  if (!HashFind("{n}",adam_task->hash_table,HTT_CLASS))\n'
                      f'    ExePrint("%s\\n","' + lit(f'class {n} {b};').replace('\n', '\\n') + '");\n'
