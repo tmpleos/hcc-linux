@@ -211,8 +211,11 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
             i += 1;
             continue;
         }
+        // The intrinsic after `_intern` names it (`_intern IC_FS CTask *Fs();`), even where the
+        // compiler's headers `#define` IC_FS as its intermediate-code number.
         if let Tok::Ident(n) = &t.tok
             && defs.contains_key(n)
+            && !matches!(out.last(), Some(Token { tok: Tok::Ident(k), .. }) if k == "_intern")
         {
             expand(n, t, &defs, &mut out, 0)?;
             i += 1;
@@ -905,6 +908,14 @@ mod tests {
 
     fn toks(s: &str) -> Vec<Tok> {
         lex(s).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn intern_name_is_not_expanded() {
+        // CompilerA.HH defines IC_FS as a number; `_intern IC_FS` still names the intrinsic.
+        let t = toks("#define IC_FS 0x15\n_intern IC_FS I64 Fs(); I64 x=IC_FS;");
+        assert_eq!(&t[..2], &[Tok::Ident("_extern".into()), Tok::Ident("IC_FS".into())]);
+        assert!(t.contains(&Tok::Int(0x15)));
     }
 
     #[test]

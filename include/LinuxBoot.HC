@@ -32,18 +32,36 @@ _extern LINUX_SYSCALL I64 LinuxSyscall(I64 n,I64 a1=0,I64 a2=0,I64 a3=0,I64 a4=0
 
 // The heap (Kernel/Mem): TempleOS hands BlkPoolsInit() the physical memory the BIOS reports; here
 // one BlkPool covers an mmap'd region (address space only: Linux backs pages as they are touched).
-// MAlloc(size) with no task allocs from the current task, read through the FS register
-// (`MOV RDX,U64 FS:CTask.addr[RBX]` in _MALLOC), so FS points to a CTask standing in for Adam.
+// As in KStart64.HC, Adam's CTask and CHeapCtrl and the FPU state every task starts with are in
+// the CSysFixedArea at SYS_FIXED_AREA (0x100000, below the program at 0x400000). FS points to
+// the current task: MAlloc() and Fs read it there (`MOV RDX,U64 FS:CTask.addr[RBX]` in _MALLOC).
 #define LINUX_HEAP_SIZE	(1<<32)
 #define LINUX_SYS_MMAP	9
 #define LINUX_SYS_ARCH_PRCTL	158
+#define LINUX_ARCH_SET_GS	0x1001
 #define LINUX_ARCH_SET_FS	0x1002
+
+asm {
+LINUX_FPU_INIT:: //KStart64.HC: the FPU state tasks start with (TaskInit copies it).
+	FNINIT
+	MOV	RAX,SYS_FIXED_AREA+CSysFixedArea.init_fpu_mmx
+	FXSAVE	U64 [RAX]
+	RET
+}
+_extern LINUX_FPU_INIT U0 LinuxFPUInit();
 
 U0 LinuxBootHeap()
 {
+  CSysFixedArea *sfa;
   CBlkPool *bp;
   CTask *task;
-  CHeapCtrl *hc;
+  //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE
+  sfa=LinuxSyscall(LINUX_SYS_MMAP,SYS_FIXED_AREA,sizeof(CSysFixedArea),3,0x100022,-1,0);
+  if (sfa!=SYS_FIXED_AREA) {
+    "LinuxBoot: cannot map SYS_FIXED_AREA\n";
+    LinuxSyscall(60,1);
+  }
+  LinuxFPUInit;
   //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
   bp=LinuxSyscall(LINUX_SYS_MMAP,0,LINUX_HEAP_SIZE,3,0x4022,-1,0);
   if (bp(I64)<0) {
@@ -52,14 +70,11 @@ U0 LinuxBootHeap()
   }
   BlkPoolInit(bp,LINUX_HEAP_SIZE>>MEM_PAG_BITS);
   sys_code_bp=sys_data_bp=bp;
-  //The task and its heap ctrl come straight from the BlkPool, as there is no heap yet.
-  task=MemPagAlloc((sizeof(CTask)+sizeof(CHeapCtrl)+MEM_PAG_SIZE-1)>>MEM_PAG_BITS,bp);
-  MemSet(task,0,sizeof(CTask)+sizeof(CHeapCtrl));
-  hc=task(U8 *)+sizeof(CTask);
+  task=&sfa->adam;
   task->addr=task;
   task->task_signature=TASK_SIGNATURE_VAL;
-  task->code_heap=task->data_heap=HeapCtrlInit(hc,task,bp);
-  Fs=adam_task=task;
+  task->code_heap=task->data_heap=HeapCtrlInit(&sfa->adam_hc,task,bp);
+  adam_task=task;
   LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_FS,task);
   LBts(&sys_run_level,RLf_FULL_HEAPS);
 }
@@ -83,3 +98,136 @@ U0 LinuxBootTables()
     pow10_I64[i+309]=Pow10(i);
 }
 LinuxBootTables;
+
+// Kernel/KMain.HC's Reboot() resets the machine; here it ends the process (Sched.HC jumps to it
+// on <CTRL-ALT-DEL>).
+U0 Reboot()
+{
+  LinuxSyscall(60,0);
+}
+
+// Tasks (Kernel/Sched.HC, KTask.HC, Job.HC) run on Linux as they do on one TempleOS core.
+// TempleOS runs in ring 0; a Linux process may not run HLT, IRETQ or WRMSR, which Sched.HC uses
+// to idle, switch to a task and set the FS/GS base. They fault (SIGSEGV), and LinuxTrap does
+// what they would have done, then the task continues after the instruction. (CLI and STI are
+// left out by hcc.) The handler runs on its own stack, as task stacks are small.
+#define LINUX_SYS_RT_SIGACTION	13
+#define LINUX_SYS_NANOSLEEP	35
+#define LINUX_SYS_SIGALTSTACK	131
+#define LINUX_SYS_CLOCK_GETTIME	228
+#define LINUX_SYS_EXIT_GROUP	231
+//ucontext_t: uc_mcontext.gregs[] starts at byte 40; register numbers from <sys/ucontext.h>.
+#define LINUX_UC_GREGS	40
+#define LG_RDX		12
+#define LG_RAX		13
+#define LG_RCX		14
+#define LG_RSP		15
+#define LG_RIP		16
+#define LG_EFL		17
+//RFLAGS bits a ring 3 IRETQ may set: CF PF AF ZF SF DF OF.
+#define LINUX_USER_FLAGS	0xCD5
+#define LINUX_TRAP_STK	0x10000
+
+I64 linux_boot_ns;
+
+I64 LinuxNs()
+{//CLOCK_MONOTONIC in ns.
+  I64 ts[2];
+  LinuxSyscall(LINUX_SYS_CLOCK_GETTIME,1,ts);
+  return ts[0]*1000000000+ts[1];
+}
+
+U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
+{//Called by LINUX_TRAP_ENTRY with the signal's ucontext.
+  I64 *g=uc+LINUX_UC_GREGS,*s,msr,val,ts[2];
+  U8 *rip=g[LG_RIP];
+  no_warn sig;
+  if (rip[0]==0xF4) {//HLT: the core idles until the timer interrupt, which counts a jiffy.
+    ts[0]=0;
+    ts[1]=1000000000/JIFFY_FREQ;
+    LinuxSyscall(LINUX_SYS_NANOSLEEP,ts);
+    cnts.jiffies=1+(LinuxNs-linux_boot_ns)*JIFFY_FREQ/1000000000;
+    g[LG_RIP]++;
+  } else if (rip[0]==0x48 && rip[1]==0xCF) {//IRETQ: pops RIP, CS, RFLAGS, RSP, SS.
+    s=g[LG_RSP];
+    g[LG_RIP]=s[0];
+    g[LG_EFL]=(g[LG_EFL]&~LINUX_USER_FLAGS)|(s[2]&LINUX_USER_FLAGS);
+    g[LG_RSP]=s[3];
+  } else if (rip[0]==0x0F && rip[1]==0x30 &&
+	((msr=g[LG_RCX]&0xFFFFFFFF)==IA32_FS_BASE || msr==IA32_GS_BASE)) {//WRMSR
+    val=(g[LG_RDX]<<32)|(g[LG_RAX]&0xFFFFFFFF);
+    if (msr==IA32_FS_BASE)
+      LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_FS,val);
+    else
+      LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_GS,val);
+    g[LG_RIP]+=2;
+  } else {
+    "LinuxBoot: fault at %X, address %X\n",rip,*(info+16)(I64 *);
+    LinuxSyscall(LINUX_SYS_EXIT_GROUP,139);
+  }
+}
+
+asm {
+LINUX_TRAP_ENTRY:: //Signal handler: RDI=signal, RSI=siginfo, RDX=ucontext (System V).
+	PUSH	RDX
+	PUSH	RSI
+	PUSH	RDI
+	CALL	&LinuxTrap
+	RET
+LINUX_SIGRETURN::
+	MOV	EAX,15	//rt_sigreturn
+	SYSCALL
+LINUX_TRAP_INIT:: //rt_sigaction(SIGSEGV,{handler,flags,restorer,mask},NULL,8)
+	PUSH	RSI
+	PUSH	RDI
+	PUSH	R10
+	PUSH	R11
+	PUSH	0
+	MOV	RAX,LINUX_SIGRETURN
+	PUSH	RAX
+	PUSH	0x0C000004	//SA_SIGINFO|SA_RESTORER|SA_ONSTACK
+	MOV	RAX,LINUX_TRAP_ENTRY
+	PUSH	RAX
+	MOV	EAX,LINUX_SYS_RT_SIGACTION
+	MOV	EDI,11
+	MOV	RSI,RSP
+	XOR	EDX,EDX
+	MOV	R10,8
+	SYSCALL
+	ADD	RSP,32
+	POP	R11
+	POP	R10
+	POP	RDI
+	POP	RSI
+	RET
+}
+_extern LINUX_TRAP_INIT I64 LinuxTrapInit();
+
+U0 LinuxBootTasks()
+{//KStart64.HC's TaskInit of Adam, then MultiProc.HC's Core0Init and CPUStructInit for CPU 0.
+  CCPU *c;
+  I64 st[3];
+  linux_boot_ns=LinuxNs;
+  st[0]=MAlloc(LINUX_TRAP_STK);
+  st[1]=0;
+  st[2]=LINUX_TRAP_STK;
+  LinuxSyscall(LINUX_SYS_SIGALTSTACK,st,0);
+  if (LinuxTrapInit) {
+    "LinuxBoot: no SIGSEGV handler\n";
+    LinuxSyscall(60,1);
+  }
+  TaskInit(adam_task,0);
+  StrCpy(adam_task->task_name,"Adam Task CPU00");
+  StrCpy(adam_task->task_title,adam_task->task_name);
+  adam_task->title_src=TTS_TASK_NAME;
+  adam_task->gs=cpu_structs=CAlloc(sizeof(CCPU)*MP_PROCESSORS_NUM,adam_task->code_heap);
+  c=cpu_structs;
+  c->addr=c;
+  c->idle_factor=0.01;
+  QueInit(&c->next_dying);
+  c->seth_task=adam_task;
+  LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_GS,c);
+  c->idle_task=Spawn(0,NULL,"Idle Task",,adam_task,,0);
+  LBts(&c->idle_task->task_flags,TASKf_IDLE);
+}
+LinuxBootTasks;

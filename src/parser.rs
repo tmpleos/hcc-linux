@@ -1230,6 +1230,10 @@ impl<'a> Parser<'a> {
             return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, body: Vec::new(), slots: 0 });
         }
         self.defined.insert(name.to_string());
+        if let Some((_, seg)) = SEG_INTRINSICS.iter().find(|(l, _)| *l == label) {
+            let asm = format!("    xor eax, eax\n    mov rax, qword ptr {seg}:[rax]\n    jmp .Lret_{name}\n");
+            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, body: vec![Stmt::Asm(asm)], slots: 0 });
+        }
         let mut asm = String::new();
         if variadic {
             // argc is in slot n+1, argv in slot n+2 (see `func` in codegen).
@@ -3354,10 +3358,16 @@ pub(crate) fn asm_backed(tokens: &[Token]) -> std::collections::HashSet<String> 
     (0..tokens.len()).filter_map(|i| extern_proto(tokens, i)).filter(|(sym, _)| labels.contains(sym)).map(|(_, name)| name).collect()
 }
 
-/// The exported labels (`NAME::`) of the top-level asm blocks. Blocks with 16- or 32-bit code
-/// (`USE16`/`USE32`: boot and BIOS calls) cannot run in a Linux process and are left out.
+/// TempleOS compiler intrinsics hcc binds like asm labels: `_intern IC_FS CTask *Fs();` reads
+/// the current task through the FS segment (FS:0 holds `CTask.addr`, its own address), `Gs()`
+/// the current CPU (`CCPU.addr`) through GS.
+const SEG_INTRINSICS: [(&str, &str); 2] = [("IC_FS", "fs"), ("IC_GS", "gs")];
+
+/// The exported labels (`NAME::`) of the top-level asm blocks, and the intrinsics above. Blocks
+/// with 16- or 32-bit code (`USE16`/`USE32`: boot and BIOS calls) cannot run in a Linux process
+/// and are left out.
 fn asm_labels(tokens: &[Token]) -> std::collections::HashSet<String> {
-    let mut labels = std::collections::HashSet::new();
+    let mut labels: std::collections::HashSet<String> = SEG_INTRINSICS.iter().map(|(l, _)| l.to_string()).collect();
     for t in tokens {
         if let Tok::Asm(text) = &t.tok
             && !text.contains("USE16")

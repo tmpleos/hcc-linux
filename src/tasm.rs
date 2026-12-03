@@ -166,6 +166,8 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
             // `REP_STOSB`, `REPE_CMPSB`, `REPNE_SCASB`: a prefixed string instruction.
             _ if up.starts_with("REP") && up.contains('_') && ops.is_empty() => (up.to_ascii_lowercase().replacen('_', " ", 1), ops),
             "PUSHFD" => ("pushfq".to_string(), ops),
+            // TempleOS's `IRET` has REX.W in 64-bit code (OpCodes.DD: `IRET 0xCF, 32=`).
+            "IRET" => ("iretq".to_string(), ops),
             // x87: `FSTSW` stores the status word in AX; `FMUL ST0,U64 [m]` is `fmul qword ptr [m]`.
             "FSTSW" if ops.is_empty() => ("fstsw".to_string(), vec!["ax".to_string()]),
             "FADD" | "FSUB" | "FSUBR" | "FMUL" | "FDIV" | "FDIVR" | "FCOM" | "FCOMP" if ops.len() == 2 && ops[0] == "st(0)" && ops[1].contains('[') => {
@@ -551,16 +553,13 @@ fn operand(o: &str, blk: usize, scope: usize, resolve: Resolver) -> Result<Strin
         };
         return Ok(size.map_or(mem.clone(), |p| format!("{p} ptr {mem}")));
     }
-    if let Some(p) = size {
-        // `U32 LAPIC_EOI`: an absolute address (constant or symbol) is a memory operand.
+    if size.is_some() {
+        // `MOV EBX,U32 _RET`, `PUSH U32 CGDT.ds`: a size keyword before a value without brackets
+        // gives the immediate's size; the value is a number or a label's address.
         return match eval(body, resolve) {
-            Ok(v) => Ok(match v.sym {
-                None => format!("{p} ptr [{}]", v.add),
-                // A label: RIP-relative, which reaches the same address (the assembler has no
-                // absolute 32-bit relocations).
-                Some(sym) if v.add == 0 => format!("{p} ptr [rip + {sym}]"),
-                Some(sym) => format!("{p} ptr [rip + {sym}{}{}]", if v.add < 0 { " - " } else { " + " }, v.add.abs()),
-            }),
+            Ok(Val { sym: None, add }) => Ok(add.to_string()),
+            Ok(Val { sym: Some(sym), add: 0 }) => Ok(sym),
+            Ok(_) => Err(format!("label plus offset as an immediate in '{o}'")),
             Err(_) => Err(format!("size keyword without memory operand in '{o}'")),
         };
     }
@@ -669,7 +668,8 @@ mod tests {
         assert_eq!(translate("MOV RAX,(2+3)*4/2\n", 0, &r).unwrap(), "    mov rax, 10\n");
         assert_eq!(translate("MOV RAX,1<<4\n", 0, &r).unwrap(), "    mov rax, 16\n");
         assert_eq!(translate("MOV RDI,U64 GS:CCPU.addr[RAX]\n", 0, &r).unwrap(), "    mov rdi, qword ptr gs:[rax + 24]\n");
-        assert_eq!(translate("MOV EAX,U32 4096\n", 0, &r).unwrap(), "    mov eax, dword ptr [4096]\n");
+        // A size keyword before a bare value is the immediate's size (KStart64.HC: `MOV EDI,U32 SYS_FIXED_AREA+...`).
+        assert_eq!(translate("MOV EAX,U32 4096\n", 0, &r).unwrap(), "    mov eax, 4096\n");
         assert!(translate("DU8 &Foo\n", 0, &r).is_err());
     }
 }

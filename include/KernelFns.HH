@@ -1,5 +1,4 @@
 // Minimal stand-ins for kernel functions/state, used with the real KernelA/B/C.HH. Not the real TempleOS definitions.
-CTask *Fs;
 I64 GetChar(I64 *scan_code = NULL, Bool echo = TRUE, Bool raw_cursor = FALSE) { return 0; }
 U0 DbgHelp() { }
 I64 PopUp(U8 *buf,CTask *parent=NULL,CTask **_pu_task=NULL) {return 0;}
@@ -72,7 +71,6 @@ I64 (**ext)(...);
 I64 CallExtNum(I64 num,...) {return 0;}
 U8 *U(U8 *rip,I64 cnt=20,I64 seg_size=64) {return NULL;}
 U0 UserTaskCont() {}
-CCPU *Gs() {return 0;}
 U0 SysHlt() {}
 I64 GetRAX() {return 0;}
 U0 RawPutChar(I64 ch) {}
@@ -225,7 +223,6 @@ I64 Pop() {return 0;}
 U0 Push(I64 d) {}
 U0 SetRSP(U8 *d) {}
 U0 CLFlush(U8 *a) {}
-CTask *Fs() {return 0;}
 U8 _SYS_HLT[8];
 U0 TaskKillDying() {}
 I64 JobRunOne(I64 run_flags,CJobCtrl *ctrl) { return 0;}

@@ -697,6 +697,7 @@ impl Asm {
             ("cli", []) => self.text.push(0xFA),
             ("sti", []) => self.text.push(0xFB),
             ("hlt", []) => self.text.push(0xF4),
+            ("iretq", []) => self.text.extend([0x48, 0xCF]),
             ("pause", []) => self.text.extend([0xF3, 0x90]),
             ("leave", []) => self.text.push(0xC9),
             ("pushfq", []) => self.text.push(0x9C),
@@ -733,6 +734,7 @@ impl Asm {
             ("jmp", [Mem(m)]) => self.modrm(None, false, &[0xFF], 4, Rm::Mem(m), 0, line, &[]),
             ("call", [Mem(m)]) => self.modrm(None, false, &[0xFF], 2, Rm::Mem(m), 0, line, &[]),
             ("call", [Reg(r)]) => self.modrm(None, false, &[0xFF], 2, Rm::Reg(*r), 0, line, &[]),
+            ("jmp", [Reg(r)]) => self.modrm(None, false, &[0xFF], 4, Rm::Reg(*r), 0, line, &[]),
             ("push" | "pop", [Reg(r)]) if r.size == 8 => {
                 if r.n >= 8 {
                     self.text.push(0x41);
@@ -785,6 +787,12 @@ impl Asm {
             ("lea", [Reg(d), Mem(m)]) => {
                 let (p, w) = pw(d.size);
                 self.modrm(p, w, &[0x8D], d.n, Rm::Mem(m), 0, line, &[]);
+            }
+            // `mov rax, Sym` (TempleOS `MOV RAX,&Break`): the symbol's address, RIP-relative.
+            // `mov ebx, Sym` gives the same value, as the program lies below 4 GB.
+            ("mov", [Reg(d), Sym(sym)]) if d.size >= 4 => {
+                let m = crate::asm::Mem { base: None, index: None, scale: 0, disp: 0, rip_sym: Some(sym.clone()), size: None, seg: None };
+                self.modrm(None, true, &[0x8D], d.n, Rm::Mem(&m), 0, line, &[]);
             }
             ("mov", [Reg(d), Reg(s)]) => {
                 let (p, w) = pw(d.size);
@@ -1096,6 +1104,11 @@ mod tests {
             ("xchg ecx, ebx", &[0x87, 0xD9]),
             ("cpuid", &[0x0F, 0xA2]),
             ("wrmsr", &[0x0F, 0x30]),
+            ("jmp rbx", &[0xFF, 0xE3]),
+            ("iretq", &[0x48, 0xCF]),
+            ("mov rax, _start", &[0x48, 0x8D, 0x05, 0, 0, 0, 0]),
+            ("mov ebx, _start", &[0x48, 0x8D, 0x1D, 0, 0, 0, 0]),
+            ("jmp r11", &[0x41, 0xFF, 0xE3]),
             ("rep insw", &[0xF3, 0x66, 0x6D]),
             ("rep outsb", &[0xF3, 0x6E]),
             ("insd", &[0x6D]),

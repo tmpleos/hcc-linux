@@ -1,0 +1,18 @@
+adam 0
+a 0 (task Task A)
+b 0 (task Task B)
+adam 1
+a 1 (task Task A)
+b 1 (task Task B)
+adam 2
+a 2 (task Task A)
+b 2 (task Task B)
+adam 3
+adam 4
+back in Adam Task CPU00, Gs->num 0
+tasks besides Adam: 0
+sleepers: 3
+woke after 10 ms
+woke after 25 ms
+woke after 40 ms
+Adam slept 80 ms: 1, tasks besides Adam: 0
