@@ -8,6 +8,8 @@ pub struct Program {
     pub asm: Vec<String>,
     /// Informational notes for the user (positions as in `Error`).
     pub notes: Vec<crate::error::Error>,
+    /// `_extern SYM T name;`: (SYM, global) — asm label SYM names the global's storage.
+    pub var_labels: Vec<(String, String)>,
 }
 
 /// `I64 Name(I64 a, I64 b) { ... }` or `U0 Name(...) { ... }`.

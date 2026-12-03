@@ -265,6 +265,7 @@ struct Gen {
     labels: usize,
     uses_print: bool,
     uses_pow: bool,
+    var_labels: Vec<(String, String)>,
 }
 
 pub fn generate(prog: &Program) -> String {
@@ -284,6 +285,7 @@ pub fn generate(prog: &Program) -> String {
         labels: 0,
         uses_print: false,
         uses_pow: false,
+        var_labels: prog.var_labels.clone(),
     };
     for stmt in &prog.stmts {
         g.stmt(stmt);
@@ -458,6 +460,9 @@ impl Gen {
             }
             Stmt::Decl { loc, init, slots, conv } => {
                 if let Loc::Global(sym) = loc {
+                    for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
+                        writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
+                    }
                     writeln!(self.bss, "hc_{sym}: .zero {}", 8 * slots).unwrap();
                 }
                 let a = Self::addr(loc);

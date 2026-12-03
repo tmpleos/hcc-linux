@@ -33,6 +33,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         static_decl: false,
         inject_ty: None,
         reg_hint: None,
+        bound: HashMap::new(),
+        bind: None,
     };
     let mut stmts = Vec::new();
     let mut funcs = Vec::new();
@@ -48,6 +50,10 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
             externs.push(sym.clone());
         }
     }
+    // An asm block is dropped (library code replaces it) only if none of its `_extern` labels is bound.
+    let labels = asm_labels(tokens);
+    p.bound = bindable(tokens, &labels);
+    let mut var_labels = Vec::new();
     p.prescan = true;
     while p.peek().tok != Tok::Eof {
         // `_extern SYM I64 name;` binds a variable to an asm label: here it is a plain global.
@@ -64,8 +70,18 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
             continue;
         }
         let ok = if Parser::is_ident(p.peek(), "_extern") {
-            p.skip_decl();
-            true
+            match p.bound_sym() {
+                Some(sym) => {
+                    p.next();
+                    p.next();
+                    p.bind = Some(sym);
+                    p.func().is_ok()
+                }
+                None => {
+                    p.skip_decl();
+                    true
+                }
+            }
         } else if Parser::is_ident(p.peek(), "class") || Parser::is_ident(p.peek(), "union") {
             p.class_def().is_ok()
         } else if matches!(&p.peek().tok, Tok::Ident(n) if matches!(n.as_str(), "I8" | "U8" | "I16" | "U16" | "I32" | "U32" | "I64" | "U64"))
@@ -105,9 +121,12 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
             continue;
         }
         let mut is_ext = false;
+        let mut ext_label = None;
         if p.extern_var() {
             p.next();
-            p.next();
+            if let Tok::Ident(l) = &p.next().tok {
+                ext_label = Some(l.clone());
+            }
             is_ext = true;
         }
         if is_ext || Parser::is_ident(p.peek(), "_extvar") {
@@ -134,18 +153,45 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
                 all.extend(st);
                 if let Some(n) = names.first() {
                     p.ext_decls.push((n.clone(), all));
+                    // Asm names the variable by SYM: unless an asm block defines SYM itself, SYM
+                    // becomes another name for the variable's storage.
+                    if let Some(l) = ext_label.take().filter(|l| !labels.contains(l)) {
+                        var_labels.push((l, n.clone()));
+                    }
                 }
             } else {
-                // `extern T name;`: only the names are registered; storage comes from the definition.
-                let _ = (pend, st);
+                // `extern T name;`: storage comes from the real definition. A name that is never
+                // defined (TempleOS fills it in at load time) keeps this declaration as zeroed storage,
+                // so the program still links.
+                fn flat(v: Vec<Stmt>, out: &mut Vec<Stmt>) {
+                    for s in v {
+                        match s {
+                            Stmt::Block(b) => flat(b, out),
+                            s => out.push(s),
+                        }
+                    }
+                }
+                let mut all = Vec::new();
+                flat(pend, &mut all);
+                flat(st.into_iter().collect(), &mut all);
                 for n in names {
-                    p.ext_decls.push((n, Vec::new()));
+                    let (own, rest) = all.into_iter().partition(|s| matches!(s, Stmt::Decl { loc: Loc::Global(g), .. } if *g == n));
+                    all = rest;
+                    p.ext_decls.push((n, own));
                 }
             }
             continue;
         }
         if Parser::is_ident(p.peek(), "_extern") {
-            p.skip_decl();
+            match p.bound_sym() {
+                Some(sym) => {
+                    p.next();
+                    p.next();
+                    p.bind = Some(sym);
+                    funcs.push(p.func()?);
+                }
+                None => p.skip_decl(),
+            }
         } else if Parser::is_ident(p.peek(), "class") || Parser::is_ident(p.peek(), "union") {
             p.class_def()?;
         } else if matches!(&p.peek().tok, Tok::Ident(n) if matches!(n.as_str(), "I8" | "U8" | "I16" | "U16" | "I32" | "U32" | "I64" | "U64"))
@@ -158,7 +204,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         } else if let Tok::Asm(text) = p.peek().tok.clone() {
             let t = p.peek().clone();
             p.next();
-            if let Some(sym) = externs.iter().find(|x| text.contains(&format!("{x}::"))) {
+            let keeps_bound = p.bound.values().any(|b| text.contains(&format!("{b}::")));
+            if !keeps_bound && let Some(sym) = externs.iter().find(|x| text.contains(&format!("{x}::"))) {
                 notes.push(Error::new(t.line, t.col, format!("asm block defining {sym} replaced by library code")));
                 continue;
             }
@@ -177,7 +224,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         all.extend(st);
     }
     all.extend(stmts);
-    Ok(Program { stmts: all, funcs, asm, notes })
+    Ok(Program { stmts: all, funcs, asm, notes, var_labels })
 }
 
 #[derive(Clone)]
@@ -229,6 +276,12 @@ struct Parser<'a> {
     inject_ty: Option<Ty>,
     /// The `reg R13` hint of the declarator being parsed.
     reg_hint: Option<String>,
+    /// `_extern SYM` prototypes whose SYM an asm block defines and that no HolyC code defines:
+    /// function name → SYM. Calls go through a generated function that passes the arguments on
+    /// the stack, as TempleOS asm expects (`SF_ARG1[RBP]`, popped by the callee).
+    bound: HashMap<String, String>,
+    /// Set while parsing a bound prototype: the asm label its generated body calls.
+    bind: Option<String>,
     defined: std::collections::HashSet<String>,
     /// A redefined function's name → the symbol of its latest definition (`DrawIt` → `DrawIt.7`).
     alias: HashMap<String, String>,
@@ -861,7 +914,8 @@ impl<'a> Parser<'a> {
                 Tok::Semi => return true,
                 Tok::LBracket => brackets += 1,
                 Tok::RBracket => brackets -= 1,
-                Tok::LParen if brackets == 0 => return false,
+                // `_extern SYM I64 (**ext)(...);` is a function-pointer variable.
+                Tok::LParen if brackets == 0 => return self.peek_at(k + 1).tok == Tok::Star,
                 Tok::Eof => return false,
                 _ => {}
             }
@@ -1063,6 +1117,9 @@ impl<'a> Parser<'a> {
         }
         self.expect(Tok::RParen, "')' after parameters")?;
         let hidden = matches!(ret_ty, Some(Ty::Class(_))) as usize;
+        if let Some(label) = self.bind.take() {
+            return self.bound_func(nt, name, label, names, defaults, ret, variadic);
+        }
         if variadic && hidden == 1 {
             return Self::err(nt, "a variadic function cannot return a class");
         }
@@ -1143,6 +1200,58 @@ impl<'a> Parser<'a> {
         param_convs.extend(std::iter::repeat_n(Conv::I64, hidden + 2 * variadic as usize));
         let ret_conv = ret_ty.as_ref().map_or(Conv::I64, Ty::conv);
         Ok(Func { name: sym, params: names.len() + hidden + 2 * variadic as usize, returns_value, param_convs, ret_conv, body, slots: ctx.slots })
+    }
+
+    /// At `_extern SYM ...`: SYM, if this prototype is bound to asm (and not generated yet).
+    fn bound_sym(&self) -> Option<String> {
+        let (sym, name) = extern_proto(self.toks, self.i)?;
+        (self.bound.get(&name) == Some(&sym) && !self.defined.contains(&name) && (!self.prescan || !self.funcs.contains_key(&name))).then_some(sym)
+    }
+
+    /// The function behind a bound `_extern SYM T Name(params);`: it pushes the arguments (last
+    /// first, so the first is at `SF_ARG1[RBP]` in the callee), calls SYM and returns its RAX.
+    /// The callee pops the arguments itself (`RET1`); `leave` restores RSP either way.
+    #[allow(clippy::too_many_arguments)]
+    fn bound_func(
+        &mut self,
+        nt: &Token,
+        name: &str,
+        label: String,
+        names: Vec<(&'a Token, Ty)>,
+        defaults: Vec<Option<Expr>>,
+        ret: Option<Ty>,
+        variadic: bool,
+    ) -> Result<Func, Error> {
+        if variadic || names.iter().any(|(_, ty)| matches!(ty, Ty::Class(_))) || matches!(ret, Some(Ty::Class(_))) {
+            return Self::err(nt, format!("cannot call asm label {label} for '{name}': class or variadic parameters"));
+        }
+        self.expect(Tok::Semi, "';' after the prototype")?;
+        let param_tys: Vec<Ty> = names.iter().map(|(_, ty)| ty.clone()).collect();
+        let ret_conv = ret.as_ref().map_or(Conv::I64, Ty::conv);
+        let returns_value = ret.is_some();
+        self.funcs.insert(name.to_string(), Sig { params: names.len(), defaults, param_tys: param_tys.clone(), ret, variadic });
+        let n = names.len();
+        if self.prescan {
+            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, body: Vec::new(), slots: 0 });
+        }
+        self.defined.insert(name.to_string());
+        let mut asm = String::new();
+        for i in (0..n).rev() {
+            asm.push_str(&format!("    push qword ptr [rbp - {}]\n", 8 * (i + 1)));
+        }
+        asm.push_str(&format!("    call {label}\n"));
+        asm.push_str(match ret_conv {
+            Conv::I8 => "    movsx rax, al\n",
+            Conv::U8 => "    movzx eax, al\n",
+            Conv::I16 => "    movsx rax, ax\n",
+            Conv::U16 => "    movzx eax, ax\n",
+            Conv::I32 => "    movsxd rax, eax\n",
+            Conv::U32 => "    mov eax, eax\n",
+            Conv::I64 => "",
+        });
+        asm.push_str(&format!("    jmp .Lret_{name}\n"));
+        let param_convs = param_tys.iter().map(Ty::conv).collect();
+        Ok(Func { name: name.to_string(), params: n, returns_value, param_convs, ret_conv, body: vec![Stmt::Asm(asm)], slots: n })
     }
 
     fn call(&mut self) -> Result<Expr, Error> {
@@ -1325,6 +1434,20 @@ impl<'a> Parser<'a> {
 
     /// `sizeof X` and `Class.member[.member]` offsets, for asm operands and data.
     fn asm_const(&self, name: &str) -> Option<i64> {
+        // `&cnts.jiffies`: the offset of a member path inside a global of class type.
+        if let Some(path) = name.strip_prefix('&') {
+            let mut parts = path.split('.');
+            let Ty::Class(mut cid) = self.scopes[0].get(parts.next()?)?.ty else { return None };
+            let mut off = 0;
+            for m in parts {
+                let mem = self.classes[cid].members.iter().find(|x| x.name == m)?;
+                off += mem.offset;
+                if let Ty::Class(id) = mem.ty {
+                    cid = id;
+                }
+            }
+            return Some(off as i64);
+        }
         if let Some(c) = name.strip_prefix("sizeof ") {
             if let Some(id) = self.class_id(c) {
                 return Some(self.classes[id].size as i64);
@@ -3207,6 +3330,61 @@ fn strip_exe_blocks(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `_extern SYM T Name(...);` prototypes that can call their asm: SYM is an exported label
+/// (`SYM::`) of a top-level asm block, and no HolyC code (program or prelude) defines Name.
+fn bindable(tokens: &[Token], labels: &std::collections::HashSet<String>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for i in 0..tokens.len() {
+        if let Some((sym, name)) = extern_proto(tokens, i)
+            && labels.contains(&sym)
+            && !crate::prelude::defines(tokens, &name)
+        {
+            out.entry(name).or_insert(sym);
+        }
+    }
+    out
+}
+
+/// The exported labels (`NAME::`) of the top-level asm blocks. Blocks with 16- or 32-bit code
+/// (`USE16`/`USE32`: boot and BIOS calls) cannot run in a Linux process and are left out.
+fn asm_labels(tokens: &[Token]) -> std::collections::HashSet<String> {
+    let mut labels = std::collections::HashSet::new();
+    for t in tokens {
+        if let Tok::Asm(text) = &t.tok
+            && !text.contains("USE16")
+            && !text.contains("USE32")
+        {
+            for l in text.lines() {
+                let l = l.trim_start();
+                if let Some(end) = l.find("::") {
+                    let name = &l[..end];
+                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        labels.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    labels
+}
+
+/// At `tokens[i]`: `_extern SYM T Name(params);` gives (SYM, Name). Variables (`T (*fp)(...)` too)
+/// and variadic prototypes (their asm takes arguments differently) give `None`.
+fn extern_proto(tokens: &[Token], i: usize) -> Option<(String, String)> {
+    let (Tok::Ident(kw), Some(Tok::Ident(sym))) = (&tokens.get(i)?.tok, tokens.get(i + 1).map(|t| &t.tok)) else { return None };
+    if kw != "_extern" {
+        return None;
+    }
+    let decl: Vec<&Token> = tokens[i + 2..].iter().take_while(|t| !matches!(t.tok, Tok::Semi | Tok::LBrace | Tok::Eof)).collect();
+    let p = decl.iter().position(|t| t.tok == Tok::LParen)?;
+    if decl.get(p + 1).is_some_and(|t| t.tok == Tok::Star) || decl.iter().any(|t| t.tok == Tok::Ellipsis) {
+        return None;
+    }
+    // The name is the identifier right before the first `(`.
+    let Tok::Ident(name) = &decl[p.checked_sub(1)?].tok else { return None };
+    Some((sym.clone(), name.clone()))
 }
 
 #[cfg(test)]

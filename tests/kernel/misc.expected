@@ -1,0 +1,15 @@
+BCnt: 0 8 64
+EndianU32: 44332211
+EndianU16: CDAB
+1.00 -3.00 2.00
+1000 1 1
+ins 1: 1
+ins 2: 1
+ins 3: 1
+ins 4: 0
+ins 5: 0
+count 3
+rem 10
+rem 20
+rem 30
+que count 3

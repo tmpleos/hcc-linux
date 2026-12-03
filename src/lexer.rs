@@ -323,6 +323,19 @@ fn subst_asm_depth(text: &str, defs: &std::collections::HashMap<String, Vec<Toke
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
+        // `#define PUSH_C_REGS PUSH RAX PUSH RCX ...`: TempleOS asm needs no line breaks between
+        // instructions; the translator does, so each `PUSH reg`/`POP reg` gets its own line.
+        if let Some(body) = defs.get(word.as_str())
+            && body.len() >= 2
+            && body.len() % 2 == 0
+            && body.chunks(2).all(|p| matches!((&p[0].tok, &p[1].tok), (Tok::Ident(m), Tok::Ident(_)) if m == "PUSH" || m == "POP"))
+        {
+            let lines: Vec<String> =
+                body.chunks(2).map(|p| format!("{} {}", define_text(&p[..1], defs, 8).unwrap_or_default(), define_text(&p[1..], defs, 8).unwrap_or_default())).collect();
+            out.push_str(&lines.join("\n\t"));
+            word.clear();
+            return;
+        }
         if let Some(body) = defs.get(word.as_str())
             && let Some(t) = define_text(body, defs, depth)
         {

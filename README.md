@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="104 test programs" src="https://img.shields.io/badge/test%20programs-104-AA5500?style=flat-square">
+  <img alt="107 test programs" src="https://img.shields.io/badge/test%20programs-107-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -43,9 +43,37 @@ With `--release` on a Ryzen 7 5800X, the joined Adam chain (33k lines plus the k
 compiles to 327k lines of assembly in about **0.17 s**.
 
 > [!NOTE]
-> Here "compiles" means "becomes x86-64 assembly". The units are not yet linked into one image
-> or booted. Functions defined in another unit come from stub headers in [`include/`](include).
-> Files outside TempleOS's build (`Adam/Opt/`, `Snd/`, `FileSysISO.HC`, …) have not been tried.
+> Here "compiles" means "becomes x86-64 assembly". The whole build is not yet linked into one
+> image or booted (the hardware-free part runs, see below). Functions defined in another unit
+> come from stub headers in [`include/`](include). Files outside TempleOS's build (`Adam/Opt/`,
+> `Snd/`, `FileSysISO.HC`, …) have not been tried.
+
+## TempleOS code runs
+
+The hardware-free part of the Kernel links into a Linux executable and runs: **14 files, 4,750
+lines** (strings, `StrPrint`, math, dates, hash tables, queues and FIFOs, LZW compression,
+sorting). That includes their hand-written TempleOS assembly: the hash-table search in
+`KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in `Compress.HC`.
+
+```sh
+scripts/kernelrun.sh tests/kernel/hash.HC   # your program + the Kernel files, built and run
+scripts/kernelrun.sh --test                 # tests/kernel/*.HC against *.expected
+```
+
+```text
+HashStr: 24005 2781 0      ← KHashA.HC's assembly, checked against a Python model of it
+OS -> 103                  ← HashAdd / HashFind on a real CHashTable
+```
+
+How the pieces fit:
+
+- A TempleOS prototype such as `_extern _HASH_STR I64 HashStr(U8 *st);` names an asm label. When
+  the label is in the program, hcc generates a small function that passes the arguments on the
+  stack, where TempleOS assembly expects them (`SF_ARG1[RBP]`, popped by `RET1`).
+- [`include/LinuxBoot.HC`](include/LinuxBoot.HC) repeats the table setup TempleOS does at boot
+  (`SysGlblsInit`): bit-count tables, the powers of ten used by `%f`, the memory limit.
+- `CLI` / `STI` are dropped (a Linux process may not run them), and functions that hcc's runtime
+  also provides (`MemCpy`, `StrLen`, `Round`, …) use the runtime's version.
 
 ## Quick start
 
@@ -76,7 +104,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 | **Systems features** | `asm { }` blocks in TempleOS syntax, `reg` / `noreg` locals bound to registers, `lock` statements, `static` locals, `extern` / `_extern` / `import`, function redefinition with TempleOS shadowing rules |
 | **Preprocessor** | `#include`, `#define`, `#if` / `#ifdef` / `#ifndef` / `#else` / `#endif`, `\` line continuation |
 | **Source format** | CP437 source, DolDoc commands in strings, binary sprite data after the NUL (`$IB$`, `$IS$`) |
-| **Runtime** | `Print` / `StrPrint` / `CatPrint` (`%d %u %x %X %o %b %s %c %f` with flags, width and precision), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Ln Exp Pow Log2 Log10 Round Floor Ceil` |
+| **Runtime** | `Print` / `StrPrint` / `CatPrint` (`%d %u %x %X %o %b %s %c %f` with flags, width and precision), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
 
 <details>
 <summary>Semantics in detail</summary>
@@ -99,31 +127,34 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
          DolDoc    scopes     syntax      + fix-ups  no libc
 ```
 
-- **`asm.rs`** assembles exactly the instruction forms `codegen` emits, about 70 of them. Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
-- **`tasm.rs`** translates TempleOS `asm { }` blocks (`NAME::` labels, `@@NN` local labels, `disp[reg]`, `DU8`…`DU64`) into the same assembler input.
+- **`asm.rs`** assembles the instruction forms `codegen` emits and those TempleOS's own assembly uses (string instructions, bit tests, `cmov`, `lock`, `xchg`, scaled indexes, `fs:`/`gs:`). Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
+- **`tasm.rs`** translates TempleOS `asm { }` blocks (`NAME::` labels, `@@NN` local labels, `disp[reg]`, `DU8`…`DU64`, `RET1`, `SHL1`, `REP_MOVSB`, constant expressions) into the same assembler input.
 - **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program.
 
 <p align="center">
-  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 3,500 lines; the whole compiler is about 7,500 lines.">
+  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 3,700 lines; the whole compiler is about 8,200 lines.">
 </p>
 
 ## Testing
 
 ```sh
-cargo test               # unit tests + all 104 tests/programs/*.HC, output compared to *.expected
-scripts/kernelreg.sh     # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
-scripts/adamreg.sh       # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
+cargo test                  # unit tests + all 107 tests/programs/*.HC, output compared to *.expected
+scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
+scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
+scripts/kernelrun.sh --test # TempleOS Kernel code run on Linux: tests/kernel/*.HC  (needs ../TempleOS)
 ```
 
-Every line of the two regression scripts should end in `OK`. They expect a TempleOS source tree
-next to this repo, at `../TempleOS`.
+Every line of the three scripts should end in `OK`. They expect a TempleOS source tree next to
+this repo, at `../TempleOS`. The expected outputs in `tests/kernel/` were checked against
+TempleOS's source and independent calculations, not just recorded.
 
 ## Roadmap
 
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [ ] Link the compiled units into one image and run it
+- [x] Hardware-free Kernel code (14 files) runs on Linux, TempleOS assembly included
+- [ ] Link the whole Kernel and Adam into one image and run it
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS

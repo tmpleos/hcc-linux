@@ -1,0 +1,11 @@
+[Hello,   TempleOS]
+[ Hello, TempleOS ]
+[MIXED]
+[mixed]
+occ=3
+find=pleOS
+ifind=pleOS
+wild=1 0 1
+sub=Two match=3 miss=-1
+first=[key] rest=[value]
+[a       b]

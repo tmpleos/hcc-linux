@@ -26,9 +26,13 @@ struct Reg {
 struct Mem {
     base: Option<u8>,
     index: Option<u8>,
+    /// log2 of the index scale (`rax*8` is 3).
+    scale: u8,
     disp: i64,
     rip_sym: Option<String>,
     size: Option<u8>,
+    /// Segment-override prefix byte (0x64 for `fs:`, 0x65 for `gs:`).
+    seg: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +98,7 @@ fn parse_num(s: &str) -> Option<i64> {
 }
 
 fn parse_mem(inner: &str, size: Option<u8>) -> Result<Mem, String> {
-    let mut m = Mem { base: None, index: None, disp: 0, rip_sym: None, size };
+    let mut m = Mem { base: None, index: None, scale: 0, disp: 0, rip_sym: None, size, seg: None };
     let mut sign = 1i64;
     let mut rip = false;
     let mut cur = String::new();
@@ -115,14 +119,36 @@ fn parse_mem(inner: &str, size: Option<u8>) -> Result<Mem, String> {
     for (sg, t) in toks {
         if t == "rip" {
             rip = true;
+        } else if let Some((a, b)) = t.split_once('*') {
+            // `rax*8` or `8*rax`: a scaled index.
+            let (a, b) = (a.trim(), b.trim());
+            let (r, k) = match (parse_reg(a), parse_reg(b)) {
+                (Some(r), None) => (r, parse_num(b)),
+                (None, Some(r)) => (r, parse_num(a)),
+                _ => return Err(format!("bad address component '{t}'")),
+            };
+            let scale = match k {
+                Some(1) => 0,
+                Some(2) => 1,
+                Some(4) => 2,
+                Some(8) => 3,
+                _ => return Err(format!("bad scale in '{t}'")),
+            };
+            if sg < 0 || r.size != 8 || r.n == 4 || m.index.is_some() {
+                return Err(format!("bad index in '{t}'"));
+            }
+            (m.index, m.scale) = (Some(r.n), scale);
         } else if let Some(r) = parse_reg(&t).filter(|r| r.size == 8) {
             if sg < 0 {
                 return Err("a register cannot be subtracted".into());
             }
             if m.base.is_none() {
                 m.base = Some(r.n);
-            } else if m.index.is_none() {
+            } else if m.index.is_none() && r.n != 4 {
                 m.index = Some(r.n);
+            } else if m.index.is_none() && m.base != Some(4) {
+                // `[rax + rsp]`: rsp cannot be an index, so it becomes the base.
+                m.index = m.base.replace(r.n);
             } else {
                 return Err("too many registers in address".into());
             }
@@ -150,8 +176,19 @@ fn parse_op(s: &str) -> Result<Op, String> {
             rest = r.trim();
         }
     }
+    // `fs:[...]` / `gs:[...]`: a segment override.
+    let (seg, rest) = match rest.get(..3) {
+        Some("fs:") => (Some(0x64), rest[3..].trim()),
+        Some("gs:") => (Some(0x65), rest[3..].trim()),
+        _ => (None, rest),
+    };
     if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-        return Ok(Op::Mem(parse_mem(inner, size)?));
+        let mut m = parse_mem(inner, size)?;
+        m.seg = seg;
+        return Ok(Op::Mem(m));
+    }
+    if seg.is_some() {
+        return Err(format!("cannot parse operand '{s}'"));
     }
     if let Some(r) = parse_reg(rest) {
         return Ok(Op::Reg(r));
@@ -192,9 +229,10 @@ fn fits32(n: i64) -> bool {
     i32::try_from(n).is_ok()
 }
 
-const CC: [(&str, u8); 18] = [
-    ("o", 0), ("no", 1), ("b", 2), ("ae", 3), ("e", 4), ("z", 4), ("ne", 5), ("nz", 5), ("be", 6),
-    ("a", 7), ("s", 8), ("ns", 9), ("p", 10), ("np", 11), ("l", 12), ("ge", 13), ("le", 14), ("g", 15),
+const CC: [(&str, u8); 30] = [
+    ("o", 0), ("no", 1), ("b", 2), ("c", 2), ("nae", 2), ("ae", 3), ("nc", 3), ("nb", 3), ("e", 4), ("z", 4),
+    ("ne", 5), ("nz", 5), ("be", 6), ("na", 6), ("a", 7), ("nbe", 7), ("s", 8), ("ns", 9), ("p", 10), ("pe", 10),
+    ("np", 11), ("po", 11), ("l", 12), ("nge", 12), ("ge", 13), ("nl", 13), ("le", 14), ("ng", 14), ("g", 15), ("nle", 15),
 ];
 
 fn cc(name: &str) -> Option<u8> {
@@ -325,14 +363,24 @@ impl Asm {
         }
         let (mn, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
         let rest = rest.trim();
-        if mn == "rep" {
-            self.text.extend(match rest {
-                "movsb" => &[0xF3, 0xA4][..],
-                "stosb" => &[0xF3, 0xAA],
-                "stosq" => &[0xF3, 0x48, 0xAB],
-                _ => return Err("unsupported rep instruction".into()),
-            });
+        // `lock` (alone on its line, as TempleOS writes it, or before an instruction).
+        if mn == "lock" {
+            self.text.push(0xF0);
+            return if rest.is_empty() { Ok(()) } else { self.line(sec, rest, line) };
+        }
+        // String instructions, alone or after `rep`/`repe`/`repz` (F3) or `repne`/`repnz` (F2).
+        let (prefix, op) = match mn {
+            "rep" | "repe" | "repz" => (Some(0xF3), rest),
+            "repne" | "repnz" => (Some(0xF2), rest),
+            _ => (None, l),
+        };
+        if let Some(bytes) = string_op(op) {
+            self.text.extend(prefix);
+            self.text.extend(bytes);
             return Ok(());
+        }
+        if prefix.is_some() {
+            return Err("unsupported rep instruction".into());
         }
         let ops: Vec<Op> = split_ops(rest).into_iter().map(parse_op).collect::<Result<_, _>>()?;
         self.insn(mn, &ops, line)
@@ -348,6 +396,9 @@ impl Asm {
         };
         let force = byte_regs.iter().any(|r| r.size == 1 && (4..8).contains(&r.n));
         let rex = 0x40 | (w as u8) << 3 | (reg >> 3) << 2 | x << 1 | b;
+        if let Rm::Mem(Mem { seg: Some(sp), .. }) = &rm {
+            self.text.push(*sp);
+        }
         if let Some(p) = prefix {
             self.text.push(p);
         }
@@ -362,11 +413,18 @@ impl Asm {
                 if let Some(sym) = &m.rip_sym {
                     self.text.push(reg << 3 | 5);
                     let at = self.text.len();
-                    self.text.extend([0; 4]);
+                    // The addend (`[rip + sym + 8]`) waits in the field; linking adds the distance.
+                    self.text.extend((m.disp as i32).to_le_bytes());
                     self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4 + imm_len, sym: sym.clone(), line });
                     return;
                 }
-                let base = m.base.unwrap_or(0);
+                let Some(base) = m.base else {
+                    // No base register: `[index*scale + disp32]`, or an absolute `[disp32]`.
+                    self.text.push(reg << 3 | 4);
+                    self.text.push(m.scale << 6 | m.index.map_or(4, |n| n & 7) << 3 | 5);
+                    self.text.extend((m.disp as i32).to_le_bytes());
+                    return;
+                };
                 let need_sib = m.index.is_some() || base & 7 == 4;
                 let (md, d8) = if m.disp == 0 && base & 7 != 5 {
                     (0u8, false)
@@ -378,7 +436,7 @@ impl Asm {
                 self.text.push(md << 6 | reg << 3 | if need_sib { 4 } else { base & 7 });
                 if need_sib {
                     let idx = m.index.map_or(4, |n| n & 7);
-                    self.text.push(idx << 3 | (base & 7));
+                    self.text.push(m.scale << 6 | idx << 3 | (base & 7));
                 }
                 match md {
                     1 => self.text.push(if d8 { m.disp as i8 as u8 } else { 0 }),
@@ -403,7 +461,7 @@ impl Asm {
     fn insn(&mut self, mn: &str, ops: &[Op], line: usize) -> Result<(), String> {
         use Op::*;
         let bad = || Err(format!("unsupported operands for `{mn}`"));
-        let alu = ["add", "or", "", "", "and", "sub", "xor", "cmp"].iter().position(|m| *m == mn && !m.is_empty());
+        let alu = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"].iter().position(|m| *m == mn && !m.is_empty());
         // Operand size prefix handling shared by many forms.
         let pw = |size: u8| -> (Option<u8>, bool) { (if size == 2 { Some(0x66) } else { None }, size == 8) };
         if let Some(code) = alu {
@@ -457,6 +515,21 @@ impl Asm {
                 _ => bad(),
             };
         }
+        if let Some(c) = mn.strip_prefix("cmov").and_then(cc) {
+            return match ops {
+                [Reg(d), Reg(s)] if d.size >= 2 && s.size == d.size => {
+                    let (p, w) = pw(d.size);
+                    self.modrm(p, w, &[0x0F, 0x40 + c], d.n, Rm::Reg(*s), 0, line, &[]);
+                    Ok(())
+                }
+                [Reg(d), Mem(m)] if d.size >= 2 => {
+                    let (p, w) = pw(d.size);
+                    self.modrm(p, w, &[0x0F, 0x40 + c], d.n, Rm::Mem(m), 0, line, &[]);
+                    Ok(())
+                }
+                _ => bad(),
+            };
+        }
         if let Some(c) = mn.strip_prefix('j').and_then(cc) {
             return match ops {
                 [Sym(s)] => {
@@ -468,6 +541,18 @@ impl Asm {
         }
         match (mn, ops) {
             ("ret", []) => self.text.push(0xC3),
+            // `ret n` (TempleOS `RET1 n`): return and pop n bytes of arguments.
+            ("ret", [Imm(n)]) if (0..=0xFFFF).contains(n) => {
+                self.text.push(0xC2);
+                self.text.extend((*n as u16).to_le_bytes());
+            }
+            ("push", [Mem(m)]) => self.modrm(None, false, &[0xFF], 6, Rm::Mem(m), 0, line, &[]),
+            ("pop", [Mem(m)]) => self.modrm(None, false, &[0x8F], 0, Rm::Mem(m), 0, line, &[]),
+            ("push", [Imm(n)]) if i8::try_from(*n).is_ok() => self.text.extend([0x6A, *n as u8]),
+            ("push", [Imm(n)]) if i32::try_from(*n).is_ok() => {
+                self.text.push(0x68);
+                self.text.extend((*n as i32).to_le_bytes());
+            }
             ("nop", []) => self.text.push(0x90),
             ("cld", []) => self.text.push(0xFC),
             ("std", []) => self.text.push(0xFD),
@@ -476,10 +561,37 @@ impl Asm {
             ("hlt", []) => self.text.push(0xF4),
             ("pause", []) => self.text.extend([0xF3, 0x90]),
             ("leave", []) => self.text.push(0xC9),
+            ("pushfq", []) => self.text.push(0x9C),
+            ("cpuid", []) => self.text.extend([0x0F, 0xA2]),
+            ("rdmsr", []) => self.text.extend([0x0F, 0x32]),
+            ("wrmsr", []) => self.text.extend([0x0F, 0x30]),
+            ("rdtsc", []) => self.text.extend([0x0F, 0x31]),
+            ("xchg", [a @ (Reg(_) | Mem(_)), b @ (Reg(_) | Mem(_))]) => {
+                // `xchg r/m, reg` (86 for bytes, 87 otherwise); either operand may be the register.
+                let (rm, r) = match (a, b) {
+                    (_, Reg(r)) => (a, r),
+                    (Reg(r), _) => (b, r),
+                    _ => return bad(),
+                };
+                let rm = match rm {
+                    Reg(x) => Rm::Reg(*x),
+                    Mem(m) => Rm::Mem(m),
+                    _ => unreachable!(),
+                };
+                let (p, w) = pw(r.size);
+                self.modrm(p, w, &[if r.size == 1 { 0x86 } else { 0x87 }], r.n, rm, 0, line, &[*r]);
+            }
+            ("popfq", []) => self.text.push(0x9D),
             ("syscall", []) => self.text.extend([0x0F, 0x05]),
             ("cqo", []) => self.text.extend([0x48, 0x99]),
             ("call", [Sym(s)]) => self.branch(&[0xE8], s, line),
             ("jmp", [Sym(s)]) => self.branch(&[0xE9], s, line),
+            // `loop` only has an 8-bit displacement; labels here are resolved with 32-bit ones, so it
+            // becomes `lea rcx, [rcx - 1]; jrcxz +5; jmp target`, which leaves the flags alone too.
+            ("loop", [Sym(s)]) => {
+                self.text.extend([0x48, 0x8D, 0x49, 0xFF, 0xE3, 0x05]);
+                self.branch(&[0xE9], s, line);
+            }
             ("jmp", [Mem(m)]) => self.modrm(None, false, &[0xFF], 4, Rm::Mem(m), 0, line, &[]),
             ("call", [Mem(m)]) => self.modrm(None, false, &[0xFF], 2, Rm::Mem(m), 0, line, &[]),
             ("call", [Reg(r)]) => self.modrm(None, false, &[0xFF], 2, Rm::Reg(*r), 0, line, &[]),
@@ -510,14 +622,24 @@ impl Asm {
                 let (p, w) = pw(d.size);
                 self.modrm(p, w, &[if d.size == 1 { 0x84 } else { 0x85 }], s.n, Rm::Reg(*d), 0, line, &[*d, *s]);
             }
-            ("test", [Reg(d), Imm(n)]) => {
-                let (p, w) = pw(d.size);
-                if d.size == 1 {
-                    self.modrm(p, w, &[0xF6], 0, Rm::Reg(*d), 1, line, &[*d]);
+            ("test", [Mem(m), Reg(s)]) => {
+                let (p, w) = pw(s.size);
+                self.modrm(p, w, &[if s.size == 1 { 0x84 } else { 0x85 }], s.n, Rm::Mem(m), 0, line, &[*s]);
+            }
+            ("test", [dst @ (Reg(_) | Mem(_)), Imm(n)]) => {
+                let (rm, size, regs) = match dst {
+                    Reg(r) => (Rm::Reg(*r), r.size, vec![*r]),
+                    Mem(m) => (Rm::Mem(m), m.size.ok_or("memory operand needs a size")?, vec![]),
+                    _ => unreachable!(),
+                };
+                let (p, w) = pw(size);
+                if size == 1 {
+                    self.modrm(p, w, &[0xF6], 0, rm, 1, line, &regs);
                     self.imm(*n, 1);
                 } else if fits32(*n) {
-                    self.modrm(p, w, &[0xF7], 0, Rm::Reg(*d), 4, line, &[*d]);
-                    self.imm(*n, 4);
+                    let k = if size == 2 { 2 } else { 4 };
+                    self.modrm(p, w, &[0xF7], 0, rm, k, line, &regs);
+                    self.imm(*n, k);
                 } else {
                     return Err("immediate out of range".into());
                 }
@@ -624,9 +746,13 @@ impl Asm {
                     return Err("immediate out of range".into());
                 }
             }
-            ("shl" | "shr" | "sar", [Reg(d), amount]) => {
+            ("shl" | "shr" | "sar" | "sal" | "rol" | "ror" | "rcl" | "rcr", [Reg(d), amount]) => {
                 let n = match mn {
-                    "shl" => 4,
+                    "rol" => 0,
+                    "ror" => 1,
+                    "rcl" => 2,
+                    "rcr" => 3,
+                    "shl" | "sal" => 4,
                     "shr" => 5,
                     _ => 7,
                 };
@@ -642,10 +768,27 @@ impl Asm {
                     _ => return bad(),
                 }
             }
-            ("btr" | "btc", [Reg(d), Imm(k)]) => {
-                let n = if mn == "btr" { 6 } else { 7 };
-                self.modrm(None, d.size == 8, &[0x0F, 0xBA], n, Rm::Reg(*d), 1, line, &[]);
-                self.imm(*k, 1);
+            ("bt" | "bts" | "btr" | "btc", [dst @ (Reg(_) | Mem(_)), src @ (Imm(_) | Reg(_))]) => {
+                let n = match mn {
+                    "bt" => 4,
+                    "bts" => 5,
+                    "btr" => 6,
+                    _ => 7,
+                };
+                let (rm, size) = match dst {
+                    Reg(r) => (Rm::Reg(*r), r.size),
+                    Mem(m) => (Rm::Mem(m), m.size.or(if let Reg(r) = src { Some(r.size) } else { None }).ok_or("memory operand needs a size")?),
+                    _ => unreachable!(),
+                };
+                let (p, w) = pw(size);
+                match src {
+                    Imm(k) => {
+                        self.modrm(p, w, &[0x0F, 0xBA], n, rm, 1, line, &[]);
+                        self.imm(*k, 1);
+                    }
+                    Reg(r) => self.modrm(p, w, &[0x0F, 0xA3 + 8 * (n - 4)], r.n, rm, 0, line, &[]),
+                    _ => unreachable!(),
+                }
             }
             ("addsd" | "subsd" | "mulsd" | "divsd", [Reg(d), Reg(s)]) => {
                 let op = match mn {
@@ -692,7 +835,8 @@ impl Asm {
         let fixups = std::mem::take(&mut self.fixups);
         for f in &fixups {
             let &(ts, to) = self.syms.get(&f.sym).ok_or(format!("asm line {}: undefined symbol '{}'", f.line, f.sym))?;
-            let rel = addr(ts, to) as i64 - addr(f.sec, f.end) as i64;
+            let addend = i32::from_le_bytes(self.text[f.at..f.at + 4].try_into().unwrap()) as i64;
+            let rel = addr(ts, to) as i64 - addr(f.sec, f.end) as i64 + addend;
             let rel = i32::try_from(rel).map_err(|_| format!("asm line {}: displacement out of range", f.line))?;
             self.text[f.at..f.at + 4].copy_from_slice(&rel.to_le_bytes());
         }
@@ -746,6 +890,31 @@ pub fn assemble_elf(src: &str) -> Result<Vec<u8>, String> {
     Asm::assemble(src)?.link()
 }
 
+/// `movsb`, `stosq`, `lodsb`, `scasb`, `cmpsw`, ...: their encoding (operand-size prefix and REX.W included).
+fn string_op(op: &str) -> Option<Vec<u8>> {
+    let (base, len) = match op.get(..4)? {
+        "movs" => (0xA4, 4),
+        "cmps" => (0xA6, 4),
+        "stos" => (0xAA, 4),
+        "lods" => (0xAC, 4),
+        "scas" => (0xAE, 4),
+        "outs" => (0x6E, 4),
+        _ if op.starts_with("ins") => (0x6C, 3),
+        _ => return None,
+    };
+    // Port string instructions have no 64-bit form.
+    if base < 0xA0 && op.ends_with('q') {
+        return None;
+    }
+    Some(match &op[len..] {
+        "b" => vec![base],
+        "w" => vec![0x66, base + 1],
+        "d" => vec![base + 1],
+        "q" => vec![0x48, base + 1],
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +941,46 @@ mod tests {
             ("mov qword ptr [rbp - 72], 0", &[0x48, 0xC7, 0x45, 0xB8, 0, 0, 0, 0]),
             ("mov rax, [r13]", &[0x49, 0x8B, 0x45, 0x00]),
             ("mov rax, [r12]", &[0x49, 0x8B, 0x04, 0x24]),
+            ("ret 24", &[0xC2, 0x18, 0x00]),
+            ("adc rbx, rax", &[0x48, 0x11, 0xC3]),
+            ("sbb ecx, 1", &[0x83, 0xD9, 0x01]),
+            ("lea rdx, qword ptr [rdx + rax*8]", &[0x48, 0x8D, 0x14, 0xC2]),
+            ("mov rax, [rbx + 4*r9 + 16]", &[0x4A, 0x8B, 0x44, 0x8B, 0x10]),
+            ("mov rax, [rcx*8 + 64]", &[0x48, 0x8B, 0x04, 0xCD, 0x40, 0x00, 0x00, 0x00]),
+            ("mov eax, dword ptr [4660]", &[0x8B, 0x04, 0x25, 0x34, 0x12, 0x00, 0x00]),
+            ("test dword ptr [rax + 16], ebx", &[0x85, 0x58, 0x10]),
+            ("test byte ptr [rsi], 1", &[0xF6, 0x06, 0x01]),
+            ("test qword ptr [rbp - 8], 256", &[0x48, 0xF7, 0x45, 0xF8, 0x00, 0x01, 0x00, 0x00]),
+            ("cmovl rax, rcx", &[0x48, 0x0F, 0x4C, 0xC1]),
+            ("cmovnz r8d, dword ptr [rdi + 4]", &[0x44, 0x0F, 0x45, 0x47, 0x04]),
+            ("xchg qword ptr [rdx], rax", &[0x48, 0x87, 0x02]),
+            ("xchg al, byte ptr [rdi]", &[0x86, 0x07]),
+            ("xchg ecx, ebx", &[0x87, 0xD9]),
+            ("cpuid", &[0x0F, 0xA2]),
+            ("wrmsr", &[0x0F, 0x30]),
+            ("rep insw", &[0xF3, 0x66, 0x6D]),
+            ("rep outsb", &[0xF3, 0x6E]),
+            ("insd", &[0x6D]),
+            ("mov rdi, qword ptr fs:[rax + 976]", &[0x64, 0x48, 0x8B, 0xB8, 0xD0, 0x03, 0x00, 0x00]),
+            ("mov qword ptr gs:[8], rax", &[0x65, 0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00]),
+            ("lock", &[0xF0]),
+            ("lock bts qword ptr [rdi], 3", &[0xF0, 0x48, 0x0F, 0xBA, 0x2F, 0x03]),
+            ("lodsb", &[0xAC]),
+            ("scasb", &[0xAE]),
+            ("movsq", &[0x48, 0xA5]),
+            ("rep stosw", &[0xF3, 0x66, 0xAB]),
+            ("rep stosd", &[0xF3, 0xAB]),
+            ("repe cmpsb", &[0xF3, 0xA6]),
+            ("repne scasb", &[0xF2, 0xAE]),
+            ("pushfq", &[0x9C]),
+            ("popfq", &[0x9D]),
+            ("rol rax, 1", &[0x48, 0xC1, 0xC0, 0x01]),
+            ("rcl rbx, 1", &[0x48, 0xC1, 0xD3, 0x01]),
+            ("ror ecx, cl", &[0xD3, 0xC9]),
+            ("push qword ptr [rbp - 24]", &[0xFF, 0x75, 0xE8]),
+            ("pop qword ptr [rax]", &[0x8F, 0x00]),
+            ("push 5", &[0x6A, 0x05]),
+            ("push 1000", &[0x68, 0xE8, 0x03, 0x00, 0x00]),
             ("add rax, rcx", &[0x48, 0x01, 0xC8]),
             ("sub rsp, 96", &[0x48, 0x83, 0xEC, 0x60]),
             ("sub rsp, 256", &[0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00]),
@@ -787,6 +996,10 @@ mod tests {
             ("shl rax, cl", &[0x48, 0xD3, 0xE0]),
             ("shr rdx, 63", &[0x48, 0xC1, 0xEA, 0x3F]),
             ("btr rax, 63", &[0x48, 0x0F, 0xBA, 0xF0, 0x3F]),
+            ("btr qword ptr [rsi + 136], 0", &[0x48, 0x0F, 0xBA, 0xB6, 0x88, 0x00, 0x00, 0x00, 0x00]),
+            ("bt rax, rcx", &[0x48, 0x0F, 0xA3, 0xC8]),
+            ("bts dword ptr [rdi], 3", &[0x0F, 0xBA, 0x2F, 0x03]),
+            ("btc qword ptr [rdi], rdx", &[0x48, 0x0F, 0xBB, 0x17]),
             ("sete al", &[0x0F, 0x94, 0xC0]),
             ("push rbp", &[0x55]),
             ("pop r12", &[0x41, 0x5C]),

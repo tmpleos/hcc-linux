@@ -17,6 +17,37 @@ HDRS = [h for h in os.environ.get('HDRS', '').split(':') if h]  # extra headers,
 def rd(p):
     return open(p, encoding='latin-1').read()
 
+def asm_blocks(text):
+    """Top-level `asm {` ... `}` blocks, without their /* */ comments (Compress.HC keeps a HolyC
+    copy of a routine, closing `}` and all, in one)."""
+    out, cur, comment = [], None, False
+    for line in text.split('\n'):
+        if cur is None:
+            if re.match(r'asm\s*\{', line):
+                cur = []
+            continue
+        code = ''
+        i = 0
+        while i < len(line):
+            if comment:
+                j = line.find('*/', i)
+                if j < 0:
+                    break
+                comment, i = False, j + 2
+            elif line.startswith('//', i):
+                break
+            elif line.startswith('/*', i):
+                comment, i = True, i + 2
+            else:
+                code += line[i]
+                i += 1
+        if not comment and code.startswith('}'):
+            out.append('\n'.join(cur))
+            cur = None
+        else:
+            cur.append(code)
+    return out
+
 def run(f, S):
     fs = f.split('+')
     f = fs[0] if len(fs) == 1 else 'JOIN'
@@ -26,6 +57,13 @@ def run(f, S):
     # `extern`/`import` prototypes declare a function, they do not define it.
     protos = re.sub(r'^(?:public\s+)?(?:extern|import)\b[^;{]*;', ' ', txt, flags=re.M)
     own = set(re.findall(r'^\w[\w *]*?\b(\w+)\(', protos, re.M))
+    # `_extern SYM T Name(...)` whose SYM:: is in the unit's (or the base chain's) asm: hcc calls the asm.
+    raw = ''.join(rd(f'{D}/{x}.HC') for x in fs) + ''.join(rd(f'{K}/{x}.HC') for x in BASE if x != f)
+    # As in hcc: asm blocks with 16/32-bit code (USE16/USE32) are never bound.
+    blocks = [b for b in asm_blocks(raw) if 'USE16' not in b and 'USE32' not in b]
+    labels = set(re.findall(r'^\s*(\w+)::', ''.join(blocks), re.M))
+    decls = raw + ''.join(rd(f'{K}/Kernel{x}.HH') for x in 'ABC') + ''.join(rd(h) for h in HDRS)
+    own |= {n for s, n in re.findall(r'_extern\s+(\w+)\s+[^;(]*?\b(\w+)\(', decls) if s in labels}
     stubs = rd('include/KernelFns.HH').split('\n')
     if os.environ.get('SRC_DIR'):  # Compiler/ runs also use their own stubs
         stubs += rd('include/CompilerFns.HH').split('\n')

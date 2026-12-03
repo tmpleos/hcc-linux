@@ -81,7 +81,6 @@ I64 MSize2(U8 *src) {return 0;}
 U0 LinkedLstDel(U8 **_lst) {}
 U0 InputFilterTask() {}
 U0 G(U8 *ms=INVALID_PTR,CTask *task=NULL) {}
-U0 SwapI64( I64 *n1,I64 *n2) {}
 Bool BptS(U8 *addr,CTask *task=NULL,Bool live=TRUE) {return 0;}
 CTask *User(U8 *fmt=NULL,...) {return 0;}
 Bool BEqu( U8 *bit_field,I64 bit,Bool val) {return 0;}
@@ -103,7 +102,6 @@ CHashGeneric *HashGenericAdd(U8 *name, I64 type,I64 val=0,I64 u8=0,I64 u16=0,CTa
 U0 ClassMemberLstDel(CHashClass *c) {}
 CTask *Spawn(U0 (*fp_addr)(U8 *data),U8 *data=NULL,U8 *task_name=NULL,I64 target_cpu=-1,CTask *parent=NULL,I64 stk_size=0,I64 flags=1<<JOBf_ADD_TO_QUE) {return 0;}
 CDoc *DocNew(U8 *filename=NULL,CTask *task=NULL) {return 0;}
-I64 AbsI64(I64 i) {return 0;}
 U8 *AMAllocIdent(U8 *src) {return 0;}
 U8 Let2Let(U8 drv_let=0) {return 0;}
 U8 Drv2Let(CDrv *dv=NULL) {return 0;}
@@ -179,7 +177,7 @@ U0 JobQueDel(CJob *head) {}
 U0 TaskQueRem(CTask *task) {}
 U0 MemPagTaskFree(CMemBlk *m,CHeapCtrl *hc) {}
 U8 *AMAlloc(I64 size) {return 0;}
-U0 QueInsRev( CQue *entry,CQue *succ) {}
+U0 QueInsRev(CQue *entry, CQue *succ) { CQue *p = succ->last; entry->next = succ; entry->last = p; p->next = entry; succ->last = entry; }
 U0 JobDel(CJob *tmpc) {}
 U0 PutKey(I64 ch=0,I64 sc=0) {}
 U0 KbdMsHndlr(Bool poll_kbd,Bool poll_ms) {}
@@ -204,8 +202,6 @@ U0 KbdMsCmdAck(...) {}
 I64 KbdCmdRead() { return 0;}
 U0 KbdCmdFlush() {}
 U0 KbdCmdSend(I64 port, U8 val) {}
-I64 SqrI64(I64 i) {return 0;}
-F64 Sqrt(F64 d) {return 0;}
 U0 FifoI64Flush(CFifoI64 *f) {}
 U8 *IntEntrySet(I64 irq, U0 (*fp_new_hndlr)(),I64 type=IDTET_IRQ,I64 dpl=0) {return 0;}
 U0 KbdPktRead() {}
@@ -218,40 +214,10 @@ Bool FifoI64Rem(CFifoI64 *f,I64 *_q) { return 0;}
 CJob *TaskMsg(CTask *srv,CTask *master,I64 msg_code,I64 arg1,I64 arg2,I64 flags) {return 0;}
 U8 INT_FAULT[8];
 U0 SetRAX(I64 d) {}
-I64 Bsf(I64 bit_field_val) {return 0;}
-I64 Bsr(I64 bit_field_val) {return 0;}
-Bool Bt(U8 *bit_field,I64 bit) {return 0;}
-Bool Btc(U8 *bit_field,I64 bit) {return 0;}
-Bool Btr(U8 *bit_field,I64 bit) {return 0;}
-Bool Bts(U8 *bit_field,I64 bit) {return 0;}
-Bool LBtc(U8 *bit_field,I64 bit) {return 0;}
-Bool LBtr(U8 *bit_field,I64 bit) {return 0;}
-Bool LBts(U8 *bit_field,I64 bit) {return 0;}
-I64 ToUpper(U8 ch) {return 0;}
-I64 StrLen(U8 *st) {return 0;}
 U16 InU16(I64 port) {return 0;}
 U32 InU32(I64 port) {return 0;}
 U0 OutU16(I64 port, I64 val) {}
 U0 OutU32(I64 port, I64 val) {}
-F64 ATan(F64 d) {return 0;}
-F64 Abs(F64 d) {return 0;}
-F64 Cos(F64 d) {return 0;}
-I64 MaxI64(I64 n1,I64 n2) {return 0;}
-U64 MaxU64(U64 n1,U64 n2) {return 0;}
-I64 MinI64(I64 n1,I64 n2) {return 0;}
-U64 MinU64(U64 n1,U64 n2) {return 0;}
-U64 ModU64(U64 *q,U64 d) {return 0;}
-I64 SignI64(I64 i) {return 0;}
-F64 Sin(F64 d) {return 0;}
-F64 Sqr(F64 d) {return 0;}
-U64 SqrU64(U64 i) {return 0;}
-U0 SwapU16(U16 *n1,U16 *n2) {}
-U0 SwapU32(U32 *n1,U32 *n2) {}
-U0 SwapU8(U8 *n1,U8 *n2) {}
-F64 Tan(F64 d) {return 0;}
-Bool ToBool(I64 i) {return 0;}
-F64 ToF64(I64 i) {return 0;}
-I64 ToI64(F64 d) {return 0;}
 I64 Carry() {return 0;}
 I64 Pop() {return 0;}
 U0 Push(I64 d) {}

@@ -55,7 +55,16 @@ const CHUNKS: &[(&str, &str)] = &[
     ("ToF64", "F64 ToF64(I64 i) { return i; }"),
     ("ToI64", "I64 ToI64(F64 f) { return f; }"),
     ("ToBool", "I64 ToBool(I64 i) { return i != 0; }"),
-    ("ModU64", "U64 ModU64(U64 *q, U64 d) { U64 n = *q; *q = n / d; return n % d; }"),
+    // Unsigned (hcc divides U64 as signed): bit-by-bit long division once either operand has
+    // its top bit set. `r < 0` before the shift means the shifted value no longer fits 64 bits.
+    (
+        "ModU64",
+        "U64 ModU64(U64 *q, U64 d) { I64 n = *q, quo = 0, r = 0, i, carry;\n\
+         if (n >= 0 && d > 0) { *q = n / d; return n % d; }\n\
+         for (i = 63; i >= 0; i--) { carry = r < 0; r = r << 1 | (n >> i) & 1;\n\
+           if (carry || (r ^ 0x8000000000000000) >= (d ^ 0x8000000000000000)) { r -= d; quo |= 1 << i; } }\n\
+         *q = quo; return r; }",
+    ),
     ("ToUpper", "I64 ToUpper(I64 ch) { if (ch >= 'a' && ch <= 'z') return ch - 32; return ch; }"),
     (
         "StrICmp",
@@ -101,13 +110,52 @@ const CHUNKS: &[(&str, &str)] = &[
     ("Log2", "F64 Log2(F64 x) { return Ln(x) / 0.6931471805599453; }"),
     ("Log10", "F64 Log10(F64 x) { return Ln(x) / 2.302585092994046; }"),
     ("Pow10", "F64 Pow10(F64 d) { return Pow(10.0, d); }"),
-    ("Round", "F64 Round(F64 x) { I64 i; if (x < 0.0) { i = 0.5 - x; return -i; } i = x + 0.5; return i; }"),
+    // Halves go to the even neighbour, like TempleOS's `_ROUND` (x87 FRNDINT, default rounding).
+    (
+        "Round",
+        "F64 Round(F64 x) { I64 i; F64 r; if (x >= 4503599627370496.0 || x <= -4503599627370496.0) return x;\n\
+         i = x; if (i > x) i--; r = x - i; if (r > 0.5 || (r == 0.5 && i & 1)) i++; return i; }",
+    ),
     ("Floor", "F64 Floor(F64 x) { I64 i = x; if (i > x) i--; return i; }"),
     ("Ceil", "F64 Ceil(F64 x) { I64 i = x; if (i < x) i++; return i; }"),
+    // TempleOS compiler intrinsics (`_intern`), written out in HolyC.
+    ("Abs", "F64 Abs(F64 d) { if (d < 0.0) return -d; return d; }"),
+    ("AbsI64", "I64 AbsI64(I64 i) { if (i < 0) return -i; return i; }"),
+    ("SignI64", "I64 SignI64(I64 i) { if (i > 0) return 1; if (i < 0) return -1; return 0; }"),
+    ("Sqr", "F64 Sqr(F64 d) { return d * d; }"),
+    ("SqrI64", "I64 SqrI64(I64 i) { return i * i; }"),
+    ("SqrU64", "U64 SqrU64(U64 i) { return i * i; }"),
+    (
+        "Sqrt",
+        "F64 Sqrt(F64 d) { F64 x = 1.0, s = 1.0, y; I64 i; if (d <= 0.0) return 0.0;\n\
+         while (d > 4.0) { d = d / 4.0; s = s * 2.0; } while (d < 0.25) { d = d * 4.0; s = s / 2.0; }\n\
+         for (i = 0; i < 8; i++) { y = (x + d / x) / 2.0; x = y; } return x * s; }",
+    ),
+    (
+        "Sin",
+        "F64 Sin(F64 x) { F64 t, r; I64 k, n = Round(x / 6.283185307179586);\n\
+         x = x - n * 6.283185307179586; t = x; r = x;\n\
+         for (k = 1; k < 14; k++) { t = -t * x * x / ((2 * k) * (2 * k + 1)); r += t; } return r; }",
+    ),
+    ("Cos", "F64 Cos(F64 x) { return Sin(x + 1.5707963267948966); }"),
+    ("Tan", "F64 Tan(F64 x) { return Sin(x) / Cos(x); }"),
+    (
+        "ATan",
+        "F64 ATan(F64 x) { F64 t, r, x2, m = 1.0, off = 0.0; I64 k;\n\
+         if (x < 0.0) return -ATan(-x);\n\
+         if (x > 1.0) { x = 1.0 / x; m = -1.0; off = 1.5707963267948966; }\n\
+         x = x / (1.0 + Sqrt(1.0 + x * x)); x = x / (1.0 + Sqrt(1.0 + x * x));\n\
+         t = x; r = x; x2 = x * x;\n\
+         for (k = 1; k < 20; k++) { t = -t * x2; r += t / (2 * k + 1); } return off + m * 4.0 * r; }",
+    ),
+    ("SwapU8", "U0 SwapU8(U8 *a, U8 *b) { U8 t = *a; *a = *b; *b = t; }"),
+    ("SwapU16", "U0 SwapU16(U16 *a, U16 *b) { U16 t = *a; *a = *b; *b = t; }"),
+    ("SwapU32", "U0 SwapU32(U32 *a, U32 *b) { U32 t = *a; *a = *b; *b = t; }"),
+    ("SwapI64", "U0 SwapI64(I64 *a, I64 *b) { I64 t = *a; *a = *b; *b = t; }"),
 ];
 
 /// Does `user` define a function called `name` (`<type> name(...) {`)?
-fn defines(user: &[Token], name: &str) -> bool {
+pub(crate) fn defines(user: &[Token], name: &str) -> bool {
     user.iter().enumerate().any(|(i, t)| {
         if !matches!(&t.tok, Tok::Ident(s) if s == name) || i == 0 || user.get(i + 1).map(|n| &n.tok) != Some(&Tok::LParen) {
             return false;
