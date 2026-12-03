@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="108 test programs" src="https://img.shields.io/badge/test%20programs-108-AA5500?style=flat-square">
+  <img alt="109 test programs" src="https://img.shields.io/badge/test%20programs-109-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -53,9 +53,10 @@ compiles to 327k lines of assembly in about **0.17 s**.
 The hardware-free part of the Kernel links into a Linux executable and runs: **41 files, 12,400
 lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables, stack checks, exceptions, interrupt table entries,
 queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). `Print` goes
-through TempleOS's StdOut devices (`KeyDev.HC`) to Linux's stdout. The
-loader, display, keyboard, mouse, editor, paging and PCI BIOS files link in too, but no test runs them yet. That
-includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
+through TempleOS's StdOut devices (`KeyDev.HC`) to Linux's stdout. Tests also run the
+loader's patch passes, `DEFINE` lists (`KDefine.HC`), symbol lookup from a code address (`FunSeg.HC`), and the
+keyboard and mouse decoding, without the hardware. The display, editor, paging and PCI BIOS files link in too, but no
+test runs them yet. The code that runs includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
 in `Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
 vectors), the hash-table search in `KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in
 `Compress.HC`. `Spawn` starts tasks, `Yield` switches between them round-robin, `Sleep` idles the
@@ -93,7 +94,8 @@ How the pieces fit:
   there, and `TaskValidate` expects them below 2 GB), and 4 GB above it for the data heap. As `KStart64.HC` and `Core0Init` do, it sets up Adam with `TaskInit` and CPU 0
   with an idle task; FS points to the current task and GS to the CPU (`Fs` and `Gs` read them
   there, as in TempleOS). It also repeats `SysGlblsInit`'s tables: bit counts, the powers of ten
-  used by `%f`, the memory limit.
+  used by `%f`, the memory limit. It also builds a small page table for `ChkCodePtr` and
+  allocates `FunSeg.HC`'s symbol cache.
 - `try` / `catch` / `throw` are TempleOS's (`KExcept.HC`), not hcc's own: the catch block reads
   `Fs->except_ch` (not `except_ch`) and must set `Fs->catch_except=TRUE`, or the exception passes
   on to the enclosing `try`. An unhandled one ends the program with status 1. Throws are not
@@ -155,7 +157,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ```
  .HC ──► lexer ──► parser ──► codegen ──► asm ──► ELF
          CP437,    AST,       x86-64      own        static, 3 segments
-         #define,  types,     Intel       assembler  .text / .rodata / .bss
+         #define,  types,     Intel       assembler  .text / .data   / .bss
          DolDoc    scopes     syntax      + fix-ups  no libc
 ```
 
@@ -170,7 +172,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 108 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all 109 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/kernelrun.sh --test # TempleOS Kernel code run on Linux: tests/kernel/*.HC  (needs ../TempleOS)
