@@ -346,3 +346,7 @@ Bool LinuxFarCall32(U0 (*fp_addr)())
   return FALSE;
 }
 LinuxExportFun("_FAR_CALL32",&LinuxFarCall32);
+//KStart64.HC's reboot-to-RAM code, which BootRAM.HC copies high, needs real hardware and is not in
+//the image: an empty range stands in for it.
+LinuxExportFun("SYS_RAM_REBOOT",&LinuxFarCall32);
+LinuxExportFun("SYS_RAM_REBOOT_END",&LinuxFarCall32);

@@ -45,7 +45,7 @@ BASE=$(sed -n 's/^CHAIN="\(.*\)"/\1/p' scripts/kernelrun.sh) SRC_DIR=$T STUBS=in
 grep -q ' OK$' "$W/try.log" || { echo "imagerun: the image does not compile:"; cat "$W/try.log"; exit 1; }
 
 python3 - "$W" "${prog:-}" "${list[@]}" <<'PY' || exit 1
-import os, sys
+import glob, os, re, sys
 W, prog, *files = sys.argv[1:]
 rd = lambda p: open(p, encoding='latin-1').read()
 # On TempleOS this top-level code runs under the compiler, and HashPublic() reads the current
@@ -89,6 +89,19 @@ U0 LinuxDeclGlbls()
       ExePrint("%s",g->decl);
 }''')
 out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
+# Adam's #defines are compile-time only in hcc; on TempleOS they stay in Adam's hash table. Give the
+# one-line ones to the run-time compiler.
+def lit(s):
+    return s.replace('\\', '\\\\').replace('"', '\\"').replace('$', '$$')
+# The Make*.HC files hold #defines too, but only their includes are in `files`.
+adam = ['Adam/MakeAdam'] + [os.path.relpath(p, '../TempleOS')[:-3]
+                            for p in sorted(glob.glob('../TempleOS/Adam/*/Make*.HC'))
+                            if '/Opt/' not in p]
+defs = [m.group(0).rstrip() for f in adam + [f for f in files if f.startswith('Adam/')]
+        for m in re.finditer(r'(?m)^[ \t]*#define[ \t]+\w.*$', rd(f'../TempleOS/{f}.HC').split('\0')[0])
+        if not m.group(0).rstrip().endswith('\\')]
+out.append('\nU0 LinuxDeclDefines()\n{\n'
+           + ''.join(f'  ExePrint("%s\\n","{lit(d.strip())}");\n' for d in defs) + '}\n')
 text = ''.join(out)
 # hcc takes default arguments from the definition; TempleOS callers compile against the headers.
 # Where the two differ and it matters, give the definition the header's: without CompilerB.HH's

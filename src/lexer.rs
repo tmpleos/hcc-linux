@@ -128,11 +128,19 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
                         // The compiler never runs in AOT/JIT mode here: both are false.
                         ("ifaexe" | "ifjit", _) => false,
                         ("if", [Token { tok: Tok::Int(n), .. }]) => *n != 0,
-                        ("if", [Token { tok: Tok::Ident(n), .. }]) => match defs.get(n).map(|b| b.as_slice()) {
-                            Some([Token { tok: Tok::Int(n), .. }]) => *n != 0,
-                            Some(_) => true,
-                            None => false,
-                        },
+                        ("if", [Token { tok: Tok::Ident(n), .. }]) => {
+                            // Follow `#define A B` chains (`#define _CFG_HEAP_DBG FALSE`).
+                            let mut body = defs.get(n);
+                            for _ in 0..defs.len() {
+                                let Some([Token { tok: Tok::Ident(m), .. }]) = body.map(Vec::as_slice) else { break };
+                                body = defs.get(m);
+                            }
+                            match body.map(Vec::as_slice) {
+                                Some([Token { tok: Tok::Int(n), .. }]) => *n != 0,
+                                Some(_) => true,
+                                None => false,
+                            }
+                        }
                         _ => return Err(Error::new(l, c, format!("unsupported #{d} expression"))),
                     };
                     conds.push((active, v, active && v));
@@ -905,6 +913,13 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn if_follows_define_chains() {
+        let toks = lex(b"#define A FALSE\n#define B A\n#if B\nyes\n#else\nno\n#endif\n").unwrap();
+        assert!(toks.iter().any(|t| t.tok == Tok::Ident("no".into())));
+        assert!(!toks.iter().any(|t| t.tok == Tok::Ident("yes".into())));
+    }
 
     fn toks(s: &str) -> Vec<Tok> {
         lex(s).unwrap().into_iter().map(|t| t.tok).collect()

@@ -18,6 +18,7 @@ ExePrint("#include \"/Kernel/KernelA.HH\"\n#include \"/Compiler/CompilerA.HH\"\n
       "#include \"/Compiler/CompilerB.HH\"\n");
 // Adam's own globals, with their types.
 LinuxDeclGlbls;
+LinuxDeclDefines;
 "glbl=%d\n",ExePrint("sys_msg_flags[0]=5;sizeof(sys_msg_flags)+sys_msg_flags[0];");
 "glbl seen=%d\n",sys_msg_flags[0];
 "typed=%d\n",ExePrint("I64 x=6;x*7;");
@@ -34,9 +35,8 @@ DirMk("/Tmp");
 LBts(&sys_run_level,RLf_HOME);
 RegInit;
 "registry_version=%5.3f\n",registry_version;
-// Once.HC's and MakeHome.HC's steps. /Home is empty, so "~/HomeLocalize" is the root's copy. The
-// other home files do not load yet: HomeWrappers.HC needs Find.HC, whose run-time include leads to
-// heap corruption; HomeKeyPlugIns.HC needs #defines; HomeSys.HC needs the window manager.
+// Once.HC's and MakeHome.HC's steps. /Home is empty, so "~/HomeLocalize" is the root's copy.
+// HomeSys.HC is left out: it needs the window manager.
 OnceExe;
 "once=%d %d\n",Bt(&sys_run_level,RLf_ONCE_ADAM),Bt(&sys_run_level,RLf_ONCE_USER);
 ms_hard.scale.x=0;
@@ -45,6 +45,12 @@ ExePrint("Cd(\"/Home\");;\n#include \"~/HomeLocalize\"\n");
 // Functions are declared too, with their default arguments.
 ExePrint("CopyTree(\"B:/Test\",\"B:/Test2\");;");
 "copied=%d\n",FileFind("B:/Test2/A.TXT");
+// HomeWrappers.HC (with Find.HC) and HomeKeyPlugIns.HC load; F() finds the text in B:/Test.
+ExePrint("#include \"/Adam/Opt/Utils/Find\"\n#include \"~/HomeWrappers\"\n");
+ExePrint("Cd(\"B:/Test\");;");
+"found=%d\n",ExePrint("FD(\"hello\");");
+ExePrint("#include \"~/HomeKeyPlugIns\"\n");
+"plugins=%d %d\n",ExePrint("StrLen(BIBLE_FILENAME);"),ExePrint("GR_PEN_BRUSHES_NUM;");
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 U0 ImageProbe(I64)
 {

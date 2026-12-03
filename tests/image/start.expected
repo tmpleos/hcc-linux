@@ -19,5 +19,8 @@ mouse scale=0.5
 Make Directory:Test2
 Copying B:/Test/A.TXT to B:/Test2/A.TXT
 copied=1
+B:/Test/A.TXT,0001 hello
+found=1
+plugins=19 64
 served=42
 from adam

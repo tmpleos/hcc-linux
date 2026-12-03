@@ -52,6 +52,12 @@ U0 LinuxBootDrv()
   DirMk("B:/Adam/God");
   LinuxCopyFile("@TEMPLEOS@/Adam/God/Vocab.DD","B:/Adam/God/Vocab.DD"); //HolySpirit.HC GodInit
   LinuxCopyFile("@TEMPLEOS@/HomeLocalize.HC","B:/HomeLocalize.HC"); //MakeHome.HC
+  //HomeWrappers.HC, HomeKeyPlugIns.HC and the Find() the wrappers call.
+  DirMk("B:/Adam/Opt");
+  DirMk("B:/Adam/Opt/Utils");
+  LinuxCopyFile("@TEMPLEOS@/Adam/Opt/Utils/Find.HC","B:/Adam/Opt/Utils/Find.HC");
+  LinuxCopyFile("@TEMPLEOS@/HomeWrappers.HC","B:/HomeWrappers.HC");
+  LinuxCopyFile("@TEMPLEOS@/HomeKeyPlugIns.HC","B:/HomeKeyPlugIns.HC");
   //The headers StartOS.HC includes, for the run-time compiler.
   DirMk("B:/Kernel");
   DirMk("B:/Compiler");
