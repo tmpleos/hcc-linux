@@ -145,7 +145,8 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 
 - **Operator precedence follows HolyC**: bitwise operators bind tighter than comparisons, and shifts bind tighter than `*`. `^^` is logical XOR.
 - **Integer widths** narrow on store and sign- or zero-extend on load. Narrow parameters and return values are truncated too.
-- **`F64`** is the only float type, as in HolyC. It is kept as its bit pattern in an ordinary 8-byte slot, so it works in arrays, classes and through pointers. Arithmetic uses SSE2. Mixing an integer with an `F64` converts the integer, and storing an `F64` into an integer truncates it.
+- **Parameters** stay in the caller's stack slots, as in TempleOS, so the address of one can be used to reach the ones after it.
+- **`F64`** is the only float type, as in HolyC. It is kept as its bit pattern in an ordinary 8-byte slot, so it works in arrays, classes and through pointers. Arithmetic uses SSE2. Mixing an integer with an `F64` converts the integer, and storing an `F64` into an integer truncates it. A postfix cast converts, except between 64-bit integers and an `F64` in memory (`p->x(I64)`, `p->n(F64)`), which reads the bits.
 - **`U64` is unsigned:** an operator with a `U64` operand uses unsigned `/`, `%`, `>>`, `<`, `<=`, `>` and `>=`, and gives a `U64`. Narrower unsigned types are zero-extended when read. Converting a `U64` to `F64` still treats it as signed.
 - **Classes** are packed with no padding. A derived class puts its base members first, so a `B *` works as an `A *`. Classes are assigned, passed and returned by value. Declared class variables start zeroed, and brace initializers nest.
 - **Exceptions**: `throw(code)` unwinds through calls, loops and `return`, and the catch block reads the code from `except_ch`. An uncaught throw prints `unhandled exception` and exits with status 1.

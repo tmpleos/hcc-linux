@@ -51,5 +51,13 @@ U0 LinuxBootDrv()
   DirMk("B:/Adam");
   DirMk("B:/Adam/God");
   LinuxCopyFile("@TEMPLEOS@/Adam/God/Vocab.DD","B:/Adam/God/Vocab.DD"); //HolySpirit.HC GodInit
+  //The headers StartOS.HC includes, for the run-time compiler.
+  DirMk("B:/Kernel");
+  DirMk("B:/Compiler");
+  LinuxCopyFile("@TEMPLEOS@/Kernel/KernelA.HH","B:/Kernel/KernelA.HH");
+  LinuxCopyFile("@TEMPLEOS@/Compiler/CompilerA.HH","B:/Compiler/CompilerA.HH");
+  LinuxCopyFile("@TEMPLEOS@/Kernel/KernelB.HH","B:/Kernel/KernelB.HH");
+  LinuxCopyFile("@TEMPLEOS@/Kernel/KernelC.HH","B:/Kernel/KernelC.HH");
+  LinuxCopyFile("@TEMPLEOS@/Compiler/CompilerB.HH","B:/Compiler/CompilerB.HH");
 }
 LinuxBootDrv;

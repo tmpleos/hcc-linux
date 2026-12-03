@@ -123,6 +123,9 @@ pub enum Loc {
     Global(String),
     /// A local slot of the enclosing function, at `[rbp - 8*(n+1)]`.
     Local(usize),
+    /// Parameter `i` of the enclosing function, in the caller's slot `[rbp + 16 + 8*i]`, as in
+    /// TempleOS: `&a` of a parameter can be used to reach the ones after it.
+    Param(usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]

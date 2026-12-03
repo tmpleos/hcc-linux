@@ -3,3 +3,13 @@ OpCodes=1 Vocab=1
 Make Directory:B:/Test
 dir=1
 read=hello size=6
+exe=14
+adam=30
+typed=42
+run time len=8
+templates=359
+ 6.50
+Make Directory:~
+Make Directory:/Tmp
+served=42
+from adam

@@ -74,8 +74,19 @@ for n, f in enumerate(files):
     out.append(f'"[{f}]\\n";\n')
     pos = i
 out.append(src[pos:])
-out.append('\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
-open(f'{W}/prog.HC', 'w', encoding='latin-1').write(''.join(out))
+# Start-up is over: drop CC's stand-in, so Fs->last_cc is the empty queue the compiler expects.
+# CompilerB.HH names _LAST_FUN, whose asm the image replaces with a C stub (CompilerFns.HH).
+out.append('\nLinuxExportFun("_LAST_FUN",&LastFun);')
+out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
+text = ''.join(out)
+# hcc takes default arguments from the definition; TempleOS callers compile against the headers.
+# Where the two differ and it matters, give the definition the header's: without CompilerB.HH's
+# CMPF_PRS_SEMICOLON, ExeCmdLine() never gets past a ';'.
+old = 'U8 *LexStmt2Bin(CCmpCtrl *cc,I64 *_type,I64 cmp_flags=0)\n{'
+if text.count(old) != 1:
+    sys.exit('imagerun: LexStmt2Bin definition not found')
+text = text.replace(old, old.replace('cmp_flags=0', 'cmp_flags=CMPF_PRS_SEMICOLON'))
+open(f'{W}/prog.HC', 'w', encoding='latin-1').write(text)
 PY
 
 K=$T/Kernel

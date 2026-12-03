@@ -273,6 +273,9 @@ struct Gen {
     /// Every function's name, when the program defines `LinuxExportFun` (include/LinuxBoot.HC):
     /// `LinuxExportFuns` then calls it with each name and address.
     exports: Vec<String>,
+    asm_exports: Vec<String>,
+    /// `(label, global)`: globals that are the data at an asm label.
+    asm_aliases: Vec<(String, String)>,
     strings: usize,
     labels: usize,
     uses_print: bool,
@@ -300,6 +303,18 @@ pub fn generate(prog: &Program) -> String {
         loop_tries: Vec::new(),
         uses_exc: false,
         kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| prog.funcs.iter().any(|f| f.name == *n)),
+        asm_exports: prog
+            .asm
+            .iter()
+            .flat_map(|a| a.lines())
+            .filter_map(|l| l.strip_prefix(".globl "))
+            .filter(|l| !l.starts_with("hcf_") && !l.starts_with("hc_") && !prog.funcs.iter().any(|f| f.name == *l))
+            .map(String::from)
+            .chain(prog.var_labels.iter().map(|(l, _)| l.clone()).filter(|l| {
+                let def = format!(".globl {l}\n");
+                !prog.asm.iter().any(|a| a.contains(&def))
+            }))
+            .collect(),
         exports: if prog.funcs.iter().any(|f| f.name == "LinuxExportFun") {
             prog.funcs.iter().map(|f| f.name.clone()).collect()
         } else {
@@ -312,6 +327,7 @@ pub fn generate(prog: &Program) -> String {
         var_labels: prog.var_labels.clone(),
         asm_text: prog.asm.clone(),
         asm_globals: Vec::new(),
+        asm_aliases: Vec::new(),
         asm_addrs: prog
             .asm
             .iter()
@@ -346,6 +362,10 @@ pub fn generate(prog: &Program) -> String {
             let label = format!(".globl {sym}\n{sym}:\n");
             blk = blk.replacen(&label, &format!("{label}hc_{sym}:\n"), 1);
         }
+        for (l, sym) in &g.asm_aliases {
+            let label = format!(".globl {l}\n{l}:\n");
+            blk = blk.replacen(&label, &format!("{label}hc_{sym}:\n"), 1);
+        }
         out.push_str(&blk);
     }
     if g.uses_print {
@@ -370,6 +390,7 @@ impl Gen {
         match loc {
             Loc::Global(sym) => format!("[rip + hc_{sym}]"),
             Loc::Local(n) => format!("[rbp - {}]", 8 * (n + 1)),
+            Loc::Param(i) => format!("[rbp + {}]", 16 + 8 * i),
         }
     }
 
@@ -394,25 +415,34 @@ impl Gen {
         for (k, r) in SAVED.iter().enumerate() {
             self.emit(&format!("mov [rbp - {}], {r}", 8 * (f.slots + k + 1)));
         }
-        // Parameters are copied from the caller's stack into their local slots. A `...` function
-        // ends with `argc` (pushed after the extra arguments) and `argv`, the extras' address.
+        // Parameters stay in the caller's slots, narrowed in place. A `...` function ends with
+        // `argc` (pushed after the extra arguments) and `argv`, the extras' address: `argv` has
+        // no caller slot, so it is the function's first local.
         let fixed = if f.variadic { f.params - 1 } else { f.params };
-        for i in 0..f.params {
-            if i < fixed {
-                self.emit(&format!("mov rax, [rbp + {}]", 16 + 8 * i));
-            } else {
-                self.emit(&format!("lea rax, [rbp + {}]", 16 + 8 * i));
-            }
+        for i in 0..fixed {
             if f.param_convs[i] != Conv::I64 {
+                self.emit(&format!("mov rax, [rbp + {}]", 16 + 8 * i));
                 self.narrow(f.param_convs[i]);
+                self.emit(&format!("mov [rbp + {}], rax", 16 + 8 * i));
             }
-            self.emit(&format!("mov [rbp - {}], rax", 8 * (i + 1)));
+        }
+        if f.variadic {
+            self.emit(&format!("lea rax, [rbp + {}]", 16 + 8 * fixed));
+            self.emit("mov [rbp - 8], rax");
         }
         self.try_depth = 0;
         if f.name == "LinuxExportFuns" {
             for name in std::mem::take(&mut self.exports) {
                 let args = vec![Expr::Str(name.clone().into_bytes()), Expr::FnAddr(name)];
                 self.expr(&Expr::Call { name: "LinuxExportFun".into(), args, pops: true });
+            }
+            // Also the asm labels, which headers name in `_extern SYM ...`.
+            for label in std::mem::take(&mut self.asm_exports) {
+                self.emit(&format!("lea rax, [rip + {label}]"));
+                self.emit("push rax");
+                self.expr(&Expr::Str(label.into_bytes()));
+                self.emit("push rax");
+                self.emit("call hcf_LinuxExportFun");
             }
         }
         self.block(&f.body);
@@ -551,6 +581,18 @@ impl Gen {
                     let label = format!(".globl {sym}\n{sym}:\n");
                     if init.is_none() && self.asm_text.iter().any(|a| a.contains(&label)) {
                         self.asm_globals.push(sym.clone());
+                        return;
+                    }
+                    // `_extern SYM T name;` where asm defines SYM (`CMP_TEMPLATES::`): the variable
+                    // is the asm's data.
+                    let defined = |l: &str| {
+                        let def = format!(".globl {l}\n{l}:\n");
+                        self.asm_text.iter().any(|a| a.contains(&def))
+                    };
+                    if init.is_none()
+                        && let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && defined(l))
+                    {
+                        self.asm_aliases.push((l.clone(), sym.clone()));
                         return;
                     }
                     for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {

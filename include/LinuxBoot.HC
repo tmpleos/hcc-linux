@@ -67,9 +67,9 @@ U0 LinuxBootHeap()
     LinuxSyscall(60,1);
   }
   LinuxFPUInit;
-  //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE
+  //PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE
   m=LinuxSyscall(LINUX_SYS_MMAP,SYS_16MEG_AREA_LIMIT,
-	LINUX_CODE_HEAP_LIMIT-SYS_16MEG_AREA_LIMIT,3,0x104022,-1,0);
+	LINUX_CODE_HEAP_LIMIT-SYS_16MEG_AREA_LIMIT,7,0x104022,-1,0);
   if (m!=SYS_16MEG_AREA_LIMIT) {
     "LinuxBoot: cannot map the code heap\n";
     LinuxSyscall(60,1);
@@ -325,3 +325,8 @@ U0 LinuxExportFuns()
 }
 LinuxBootTasks;
 LinuxExportFuns;
+Bool LinuxFarCall32(U0 (*fp_addr)())
+{//KernelC.HH names _FAR_CALL32, but a Linux process has no 32-bit mode to call into.
+  return FALSE;
+}
+LinuxExportFun("_FAR_CALL32",&LinuxFarCall32);

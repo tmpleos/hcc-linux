@@ -9,3 +9,31 @@ DirMk("B:/Test");
 FileWrite("B:/Test/A.TXT","hello",6);
 st=FileRead("B:/Test/A.TXT",&size);
 "read=%s size=%d\n",st,size;
+// The run-time compiler, directly and through Adam() (no headers are loaded: no types or Print).
+"exe=%d\n",ExePrint("2+3*4;");
+"adam=%d\n",Adam("5*6;");
+// The headers, as StartOS.HC includes them; run-time code then has types, classes and printing.
+ExePrint("#include \"/Kernel/KernelA.HH\"\n#include \"/Compiler/CompilerA.HH\"\n"
+      "#include \"/Kernel/KernelB.HH\"\n#include \"/Kernel/KernelC.HH\"\n"
+      "#include \"/Compiler/CompilerB.HH\"\n");
+"typed=%d\n",ExePrint("I64 x=6;x*7;");
+ExePrint("U8 *s=StrNew(\"run time\");\"%%s len=%%d\\n\",s,StrLen(s);");
+// Operations the compiler copies from Templates.HC.
+"templates=%d\n",ExePrint("AbsI64(-3)*100+SignI64(-9)*10+StrLen(\"abcd\")+ToUpper('a');");
+ExePrint("F64 r=Sqrt(16.0)+Abs(-2.5);\"%%5.2f\\n\",r;");
+// The rest of KMain.HC's boot that needs no hardware (the window manager and, for now, the
+// registry are left out), ending in server mode; another task has Adam compile and print.
+LBts(&sys_run_level,RLf_COMPILER);
+HomeSet("/Home");
+DirMk("~");
+DirMk("/Tmp");
+LBts(&sys_run_level,RLf_HOME);
+LBts(&sys_run_level,RLf_ADAM_SERVER);
+U0 ImageProbe(I64)
+{
+  "served=%d\n",Adam("I64 y=6;y*7;");
+  Adam("\"from adam\\n\";");
+  LinuxSyscall(60,0);
+}
+Spawn(&ImageProbe,NULL,"Probe",,adam_task);
+SrvTaskCont;

@@ -44,14 +44,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     let mut notes = Vec::new();
     // `_extern SYM RET Name(...);` binds a function to an asm label. hcc has no such labels: the
     // prelude (or the program) supplies `Name`, and an asm block that defines SYM is dropped.
-    let mut externs: Vec<String> = Vec::new();
-    for w in tokens.windows(2) {
-        if let (Tok::Ident(a), Tok::Ident(sym)) = (&w[0].tok, &w[1].tok)
-            && a == "_extern"
-        {
-            externs.push(sym.clone());
-        }
-    }
+    // Only functions: asm data named by `_extern SYM T name;` (`CMP_TEMPLATES`) stays.
+    let externs: Vec<String> = (0..tokens.len()).filter_map(|i| extern_proto(tokens, i)).map(|(sym, _)| sym).collect();
     // An asm block is dropped (library code replaces it) only if none of its `_extern` labels is bound.
     let labels = asm_labels(tokens);
     p.bound = bindable(tokens, &labels);
@@ -157,9 +151,9 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
                 all.extend(st);
                 if let Some(n) = names.first() {
                     p.ext_decls.push((n.clone(), all));
-                    // Asm names the variable by SYM: unless an asm block defines SYM itself, SYM
-                    // becomes another name for the variable's storage.
-                    if let Some(l) = ext_label.take().filter(|l| !labels.contains(l)) {
+                    // Asm names the variable by SYM: codegen makes the two one storage (the asm
+                    // block's, if one defines SYM).
+                    if let Some(l) = ext_label.take() {
                         // A header and the file itself may both declare it.
                         if !var_labels.iter().any(|(seen, _)| *seen == l) {
                             var_labels.push((l, n.clone()));
@@ -884,6 +878,20 @@ impl<'a> Parser<'a> {
         Ok(loc)
     }
 
+    /// Declare a one-slot parameter living in the caller's slot `i`.
+    fn declare_param(&mut self, t: &Token, name: &str, ty: Ty, i: usize) -> Result<Loc, Error> {
+        if KEYWORDS.contains(&name) {
+            return Self::err(t, format!("'{name}' is a keyword, not a variable name"));
+        }
+        let scope = self.scopes.last_mut().unwrap();
+        if scope.contains_key(name) {
+            return Self::err(t, format!("variable '{name}' is already declared in this scope"));
+        }
+        let loc = Loc::Param(i);
+        scope.insert(name.to_string(), Var { loc: loc.clone(), ty, array: false, bytes: 0 });
+        Ok(loc)
+    }
+
     /// An integer type name followed by any number of `*`.
     fn parse_type(&mut self) -> Result<Ty, Error> {
         let t = self.next();
@@ -1169,24 +1177,24 @@ impl<'a> Parser<'a> {
         self.scopes.push(HashMap::new());
         // Class parameters arrive as the address of the caller's value; the real variable is a copy.
         let mut ptr_locs = Vec::new();
-        for ((pt, ty), hint) in names.iter().zip(&hints) {
+        for (i, ((pt, ty), hint)) in names.iter().zip(&hints).enumerate() {
             let Tok::Ident(pn) = &pt.tok else { unreachable!() };
             if matches!(ty, Ty::Class(_)) {
-                ptr_locs.push(self.declare(pt, &format!("{pn}.ptr"), Ty::I64, false, 1)?);
+                ptr_locs.push(self.declare_param(pt, &format!("{pn}.ptr"), Ty::I64, i)?);
             } else {
-                let loc = self.declare(pt, pn, ty.clone(), false, 1)?;
+                let loc = self.declare_param(pt, pn, ty.clone(), i)?;
                 // Like a `reg` local: asm naming the register works on the parameter.
-                if let (Some(r), Some(f), Loc::Local(_)) = (hint, &mut self.cur, &loc) {
+                if let (Some(r), Some(f)) = (hint, &mut self.cur) {
                     f.regs.push((r.clone(), pn.clone(), loc.clone(), ty.conv() == Conv::I64));
                 }
             }
         }
         if variadic {
-            self.declare(nt, "argc", Ty::I64, false, 1)?;
+            self.declare_param(nt, "argc", Ty::I64, names.len())?;
             self.declare(nt, "argv", Ty::Ptr(Box::new(Ty::I64)), false, 1)?;
         }
         if hidden == 1 {
-            let loc = self.declare(nt, "ret.ptr", Ty::I64, false, 1)?;
+            let loc = self.declare_param(nt, "ret.ptr", Ty::I64, names.len() + 2 * variadic as usize)?;
             self.cur.as_mut().unwrap().ret_ptr = Some(loc);
         }
         let mut prologue = Vec::new();
@@ -1270,19 +1278,18 @@ impl<'a> Parser<'a> {
         self.defined.insert(name.to_string());
         if let Some((_, body)) = INTRINSICS.iter().find(|(l, _)| *l == label) {
             let asm = format!("{body}    jmp .Lret_{name}\n");
-            return Ok(Func { name: name.to_string(), params: n, returns_value, param_convs: vec![Conv::I64; n], ret_conv, variadic: false, pops, body: vec![Stmt::Asm(asm)], slots: n });
+            return Ok(Func { name: name.to_string(), params: n, returns_value, param_convs: vec![Conv::I64; n], ret_conv, variadic: false, pops, body: vec![Stmt::Asm(asm)], slots: 0 });
         }
         let mut asm = String::new();
         if variadic {
-            // argc is in slot n+1, argv in slot n+2 (see `func` in codegen).
+            // argc is parameter n, argv the first local (see `func` in codegen).
             asm.push_str(&format!(
-                "    mov rcx, [rbp - {c}]\n    mov rdx, [rbp - {v}]\n.Lva_{name}:\n    test rcx, rcx\n    jz .Lvb_{name}\n    dec rcx\n    push qword ptr [rdx + rcx*8]\n    jmp .Lva_{name}\n.Lvb_{name}:\n    push qword ptr [rbp - {c}]\n",
-                c = 8 * (n + 1),
-                v = 8 * (n + 2)
+                "    mov rcx, [rbp + {c}]\n    mov rdx, [rbp - 8]\n.Lva_{name}:\n    test rcx, rcx\n    jz .Lvb_{name}\n    dec rcx\n    push qword ptr [rdx + rcx*8]\n    jmp .Lva_{name}\n.Lvb_{name}:\n    push qword ptr [rbp + {c}]\n",
+                c = 16 + 8 * n
             ));
         }
         for i in (0..n).rev() {
-            asm.push_str(&format!("    push qword ptr [rbp - {}]\n", 8 * (i + 1)));
+            asm.push_str(&format!("    push qword ptr [rbp + {}]\n", 16 + 8 * i));
         }
         if label == "_TEST_EXCEPT" || label == "_TAKE_EXCEPT" {
             // Kernel/KExcept.HC: they run with the `try` function's RBP, and the catch block ends in
@@ -1303,7 +1310,7 @@ impl<'a> Parser<'a> {
         let mut param_convs: Vec<Conv> = param_tys.iter().map(Ty::conv).collect();
         let params = n + 2 * variadic as usize;
         param_convs.resize(params, Conv::I64);
-        Ok(Func { name: name.to_string(), params, returns_value, param_convs, ret_conv, variadic, pops, body: vec![Stmt::Asm(asm)], slots: params })
+        Ok(Func { name: name.to_string(), params, returns_value, param_convs, ret_conv, variadic, pops, body: vec![Stmt::Asm(asm)], slots: variadic as usize })
     }
 
     fn call(&mut self) -> Result<Expr, Error> {
@@ -1466,8 +1473,13 @@ impl<'a> Parser<'a> {
             let (name, tail) = after.split_at(len);
             match self.lookup(name) {
                 Some(v) if !v.array && tail.to_ascii_uppercase().starts_with("[RBP]") => {
-                    if let Loc::Local(n) = v.loc {
-                        out.push_str(&format!("-{}", 8 * (n + 1)));
+                    let off = match v.loc {
+                        Loc::Local(n) => Some(format!("-{}", 8 * (n + 1))),
+                        Loc::Param(i) => Some((16 + 8 * i).to_string()),
+                        Loc::Global(_) => None,
+                    };
+                    if let Some(off) = off {
+                        out.push_str(&off);
                         rest = tail;
                         continue;
                     }
@@ -1552,8 +1564,12 @@ impl<'a> Parser<'a> {
             if !wide {
                 return Self::err(at, format!("asm uses '{name}' (bound to {reg}): only 64-bit locals can be register-bound"));
             }
-            let Loc::Local(n) = loc else { continue };
-            let (r, slot) = (reg.to_ascii_lowercase(), format!("qword ptr [rbp - {}]", 8 * (n + 1)));
+            let slot = match loc {
+                Loc::Local(n) => format!("qword ptr [rbp - {}]", 8 * (n + 1)),
+                Loc::Param(i) => format!("qword ptr [rbp + {}]", 16 + 8 * i),
+                Loc::Global(_) => continue,
+            };
+            let r = reg.to_ascii_lowercase();
             pre.push_str(&format!("    mov {r}, {slot}\n"));
             post.push_str(&format!("    mov {slot}, {r}\n"));
         }
@@ -3152,6 +3168,11 @@ impl<'a> Parser<'a> {
                     base = (base.0, Ty::F64);
                     continue;
                 }
+                // The other way, `cc->cur_f64(I64)`: an F64 member or element read as its bits.
+                if matches!(ty, Ty::I64 | Ty::U64) && base.1 == Ty::F64 && matches!(base.0, Expr::Load { .. }) {
+                    base = (base.0, ty);
+                    continue;
+                }
                 let e = self.coerce(base, &ty, t)?;
                 base = (e, ty);
                 continue;
@@ -3572,8 +3593,8 @@ mod tests {
         let prog = p("I64 Add(I64 a, I64 b) { I64 c = a + b; return c; } \"%d\", Add(1, 2);").unwrap();
         assert_eq!(prog.funcs.len(), 1);
         let f = &prog.funcs[0];
-        assert_eq!((f.name.as_str(), f.params, f.slots, f.returns_value), ("Add", 2, 3, true));
-        assert!(matches!(&f.body[0], Stmt::Decl { loc: Loc::Local(2), .. }));
+        assert_eq!((f.name.as_str(), f.params, f.slots, f.returns_value), ("Add", 2, 1, true));
+        assert!(matches!(&f.body[0], Stmt::Decl { loc: Loc::Local(0), .. }));
         assert!(matches!(&prog.stmts[0], Stmt::Print(_)));
     }
 
