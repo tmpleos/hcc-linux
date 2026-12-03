@@ -269,6 +269,9 @@ struct Gen {
     /// The program defines TempleOS's `SysTry`, `SysUntry` and `throw` (Kernel/KExcept.HC): `try`
     /// and `throw` call them, as TempleOS's compiler does.
     kexc: bool,
+    /// Every function's name, when the program defines `LinuxExportFun` (include/LinuxBoot.HC):
+    /// `LinuxExportFuns` then calls it with each name and address.
+    exports: Vec<String>,
     strings: usize,
     labels: usize,
     uses_print: bool,
@@ -290,6 +293,11 @@ pub fn generate(prog: &Program) -> String {
         loop_tries: Vec::new(),
         uses_exc: false,
         kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| prog.funcs.iter().any(|f| f.name == *n)),
+        exports: if prog.funcs.iter().any(|f| f.name == "LinuxExportFun") {
+            prog.funcs.iter().map(|f| f.name.clone()).collect()
+        } else {
+            Vec::new()
+        },
         strings: 0,
         labels: 0,
         uses_print: false,
@@ -378,6 +386,12 @@ impl Gen {
             self.emit(&format!("mov [rbp - {}], rax", 8 * (i + 1)));
         }
         self.try_depth = 0;
+        if f.name == "LinuxExportFuns" {
+            for name in std::mem::take(&mut self.exports) {
+                let args = vec![Expr::Str(name.clone().into_bytes()), Expr::FnAddr(name)];
+                self.expr(&Expr::Call { name: "LinuxExportFun".into(), args, pops: true });
+            }
+        }
         self.block(&f.body);
         self.emit("xor eax, eax");
         writeln!(self.text, ".Lret_{}:", f.name).unwrap();

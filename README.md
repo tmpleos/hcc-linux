@@ -82,6 +82,8 @@ How the pieces fit:
   calls the asm label, and TempleOS's `CALL &MemPagTaskAlloc`, `CallInd`, `CallExtNum` and
   `CallExtStr` call HolyC functions. The intrinsics `Fs`, `Gs`, `GetRSP`, `GetRBP` and
   `GetRFlags` are compiled in.
+  At boot every HolyC function is entered in Adam's hash table, so `CallExtStr("Name",...)`
+  finds it by name (default arguments are not filled in).
 - [`include/LinuxBoot.HC`](include/LinuxBoot.HC) does the boot work TempleOS's own code relies on.
   It maps TempleOS's fixed area at its address (`SYS_FIXED_AREA`, holding Adam's task and the
   initial FPU state) and, in place of the BIOS memory map, `mmap`s address space for the two

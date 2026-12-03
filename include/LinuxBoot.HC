@@ -283,4 +283,16 @@ U0 LinuxBootTasks()
   st[1]=st[3]=1000000/JIFFY_FREQ;
   LinuxSyscall(LINUX_SYS_SETITIMER,0,st,0);
 }
+U0 LinuxExportFun(U8 *name,U8 *addr)
+{//Enter a function in Adam's hash table, which every task searches, as the loader does.
+  CHashExport *e=CAlloc(sizeof(CHashExport),adam_task->data_heap);
+  e->str=StrNew(name,adam_task->data_heap);
+  e->type=HTT_EXPORT_SYS_SYM;
+  e->val=addr;
+  HashAdd(e,adam_task->hash_table);
+}
+U0 LinuxExportFuns()
+{//hcc adds a LinuxExportFun() call here for every function in the program.
+}
 LinuxBootTasks;
+LinuxExportFuns;
