@@ -86,6 +86,12 @@ def run(f, S):
     btxt = re.sub(r'^asm\s*\{.*?^\}', ' ', ''.join(rd(f'{K}/{x}.HC') for x in BASE if x != f), flags=re.M | re.S)
     btxt = re.sub(r'^(?:public\s+)?(?:_extern|extern|import)\b[^;{]*;', ' ', btxt, flags=re.M)
     own_base = set(re.findall(r'^\w[\w *]*?\b(\w+)\(', btxt, re.M)) - own
+    # A multi-line stub body (the in-memory FileWrite) of such a function counts the same: fold it
+    # to one line for proto().
+    def fold(m):
+        return m.group(1) + ' {}' if m.group(2) in own | own_base else m.group(0)
+    stubs = re.sub(r'^([A-Za-z_][\w *]*?\b(\w+)\([^\n{]*\))[ \t]*\n\{\n.*?^\}[ \t]*$', fold,
+                   '\n'.join(stubs), flags=re.M | re.S).split('\n')
     def proto(l):
         # A stub for a function the unit defines becomes a prototype so earlier calls resolve.
         for n in own | own_base:

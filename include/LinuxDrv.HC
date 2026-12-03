@@ -1,0 +1,55 @@
+// For scripts/imagerun.sh, pasted after the BlkDev files. Not TempleOS source: mount a RAM drive
+// with TempleOS's BlkDev and RedSea code (KMain.HC's BlkDevsInitAll, without the hardware) and
+// copy onto it, from Linux, the files that start-up reads. The script replaces @TEMPLEOS@.
+#define LINUX_SYS_READ	0
+#define LINUX_SYS_OPEN	2
+#define LINUX_SYS_CLOSE	3
+#define LINUX_SYS_LSEEK	8
+#define LINUX_RAM_DSK_BLKS	0x4000 //8 Meg
+
+U0 LinuxCopyFile(U8 *src,U8 *dst)
+{
+  I64 fd,size,i,n=0;
+  U8 *buf;
+  if ((fd=LinuxSyscall(LINUX_SYS_OPEN,src,0))<0) {
+    "LinuxDrv: cannot open %s\n",src;
+    LinuxSyscall(60,1);
+  }
+  size=LinuxSyscall(LINUX_SYS_LSEEK,fd,0,2);
+  LinuxSyscall(LINUX_SYS_LSEEK,fd,0,0);
+  buf=MAlloc(size+1);
+  while (n<size && (i=LinuxSyscall(LINUX_SYS_READ,fd,buf+n,size-n))>0)
+    n+=i;
+  LinuxSyscall(LINUX_SYS_CLOSE,fd);
+  FileWrite(dst,buf,n);
+  Free(buf);
+}
+
+U0 LinuxBootDrv()
+{
+  I64 i;
+  CBlkDev *bd;
+  //ADefine.HC reports where the boot loader put the Kernel's .BIN file. There is none: an empty
+  //header stands in, so DD_KERNEL and DD_KERNEL_END do not describe this program.
+  CBinFile *bfh=CAlloc(sizeof(CBinFile),adam_task->code_heap); //mem_boot_base is 32-bit.
+  bfh->file_size=sizeof(CBinFile);
+  mem_boot_base=bfh+1;
+  SysDefinesLoad; //KMain.HC: the string lists ScanFlags() and printing use.
+  blkdev.blkdevs=CAlloc(sizeof(CBlkDev)*BLKDEVS_NUM);
+  blkdev.drvs=CAlloc(sizeof(CDrv)*DRVS_NUM);
+  for (i=0;i<DRVS_NUM;i++)
+    blkdev.let_to_drv[i]=&blkdev.drvs[i];
+  blkdev.tmp_filename=AStrNew("~/Tmp.DD.Z");
+  blkdev.home_dir=AStrNew("B:/Home");
+  blkdev.boot_drv_let='B';
+  bd=BlkDevNextFreeSlot('B',BDT_RAM);
+  bd->max_blk=LINUX_RAM_DSK_BLKS-1;
+  BlkDevAdd(bd,,TRUE,FALSE);
+  Drv('B');
+  LinuxCopyFile("@TEMPLEOS@/Compiler/OpCodes.DD","B:/OpCodes.DD");
+  DirMk("B:/Adam");
+  DirMk("B:/Adam");
+  DirMk("B:/Adam/God");
+  LinuxCopyFile("@TEMPLEOS@/Adam/God/Vocab.DD","B:/Adam/God/Vocab.DD"); //HolySpirit.HC GodInit
+}
+LinuxBootDrv;

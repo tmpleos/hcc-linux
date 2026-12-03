@@ -1,8 +1,9 @@
 #!/bin/bash
-# Work in progress: link the runnable Kernel files, BlkDev, the Compiler and all of Adam into one executable and
+# Link the runnable Kernel files, BlkDev, the Compiler and all of Adam into one executable and
 # run it. LinuxBoot.HC goes right after the Kernel files, because top-level code runs in file order
 # and BlkDev and Adam need the heap and tasks. Each file's name is printed before its top-level
-# code, so the last one printed is where a crash happened.
+# code, so the last one printed is where a crash happened. LinuxDrv.HC mounts a RAM drive B: holding
+# the files start-up reads. KMain and the window manager are not run: this is start-up only.
 #
 # usage: scripts/imagerun.sh [PROG.HC [-o OUT]]   build (with PROG last) and run, or only build OUT
 # Run after `cargo build`; needs ../TempleOS next to the hcc repo.
@@ -35,7 +36,7 @@ BASE=$(sed -n 's/^CHAIN="\(.*\)"/\1/p' scripts/kernelrun.sh) SRC_DIR=$T STUBS=in
 grep -q ' OK$' "$W/try.log" || { echo "imagerun: the image does not compile:"; cat "$W/try.log"; exit 1; }
 
 python3 - "$W" "${prog:-}" "${list[@]}" <<'PY' || exit 1
-import sys
+import os, sys
 W, prog, *files = sys.argv[1:]
 rd = lambda p: open(p, encoding='latin-1').read()
 # On TempleOS this top-level code runs under the compiler, and HashPublic() reads the current
@@ -58,6 +59,9 @@ for n, f in enumerate(files):
     out.append(src[pos:i])
     if n == 0:
         out.append(rd('include/LinuxBoot.HC') + CC + '\n"[boot done]\\n";\n')
+    if f.endswith('/ImageCompiler'):
+        out.append(rd('include/LinuxDrv.HC').replace('@TEMPLEOS@', os.path.realpath('../TempleOS'))
+                   + '\n"[drive mounted]\\n";\n')
     out.append(f'"[{f}]\\n";\n')
     pos = i
 out.append(src[pos:])
