@@ -11,7 +11,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 K=$ROOT/../TempleOS/Kernel
 HCC=$ROOT/target/debug/hcc
 # In Kernel.PRJ order. The last one is compiled by try.py; the rest form its base chain.
-CHAIN="KUtils StrA KMathB StrB KHashA KDataTypes Compress KHashB KDate StrPrint StrScan KDefine KMisc QSort"
+CHAIN="KMathA KUtils StrA KMathB StrB KHashA KDataTypes Compress KHashB KDate StrPrint StrScan KDefine KMisc QSort"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 

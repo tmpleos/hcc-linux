@@ -86,7 +86,7 @@ const CHUNKS: &[(&str, &str)] = &[
         "StrIMatch",
         "U8 *StrIMatch(U8 *needle, U8 *hay) { I64 n = StrLen(needle); if (!n) return hay; while (*hay) { if (!StrNICmp(hay, needle, n)) return hay; hay++; } return 0; }",
     ),
-    ("StrNew", "U8 *StrNew(U8 *s, U8 *mem_task = 0) { return StrCpy(MAlloc(StrLen(s) + 1), s); }"),
+    ("StrNew", "U8 *StrNew(U8 *s, U8 *mem_task = 0) { U8 *r = MAlloc(StrLen(s) + 1); StrCpy(r, s); return r; }"),
     ("MemCmp", "I64 MemCmp(U8 *a, U8 *b, I64 n) { while (n > 0) { if (*a != *b) { if (*a > *b) return 1; return -1; } a++; b++; n--; } return 0; }"),
     ("MemSetU16", "U16 *MemSetU16(U16 *dst, I64 v, I64 n) { I64 i; for (i = 0; i < n; i++) dst[i] = v; return dst; }"),
     ("MemSetU32", "U32 *MemSetU32(U32 *dst, I64 v, I64 n) { I64 i; for (i = 0; i < n; i++) dst[i] = v; return dst; }"),
@@ -215,11 +215,13 @@ pub fn needed(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
     if user.iter().any(|t| t.tok == Tok::Backtick) {
         used.push("Pow".to_string());
     }
+    // TempleOS asm the program carries (`_extern _POW F64 Pow(...)` + `_POW::`) beats the prelude.
+    let asm = crate::parser::asm_backed(user);
     let mut lexed: Vec<Option<Vec<Token>>> = vec![None; CHUNKS.len()];
     loop {
         let mut grew = false;
         for (i, (name, src)) in CHUNKS.iter().enumerate() {
-            if lexed[i].is_none() && !defines(user, name) && used.iter().any(|u| u == name) {
+            if lexed[i].is_none() && !defines(user, name) && !asm.contains(*name) && used.iter().any(|u| u == name) {
                 let mut toks = crate::lexer::lex(src)?;
                 toks.pop(); // Eof
                 for t in &mut toks {

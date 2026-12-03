@@ -50,10 +50,11 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 ## TempleOS code runs
 
-The hardware-free part of the Kernel links into a Linux executable and runs: **14 files, 4,750
+The hardware-free part of the Kernel links into a Linux executable and runs: **15 files, 5,400
 lines** (strings, `StrPrint`, math, dates, hash tables, queues and FIFOs, LZW compression,
-sorting). That includes their hand-written TempleOS assembly: the hash-table search in
-`KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in `Compress.HC`.
+sorting). That includes their hand-written TempleOS assembly: the x87 floating point in
+`KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D vectors), the hash-table search in `KHashA.HC`, the
+bit fields in `KUtils.HC` and the LZW table in `Compress.HC`.
 
 ```sh
 scripts/kernelrun.sh tests/kernel/hash.HC   # your program + the Kernel files, built and run
@@ -69,11 +70,13 @@ How the pieces fit:
 
 - A TempleOS prototype such as `_extern _HASH_STR I64 HashStr(U8 *st);` names an asm label. When
   the label is in the program, hcc generates a small function that passes the arguments on the
-  stack, where TempleOS assembly expects them (`SF_ARG1[RBP]`, popped by `RET1`).
+  stack, where TempleOS assembly expects them (`SF_ARG1[RBP]`, popped by `RET1`), and saves RBX,
+  which TempleOS code may overwrite.
 - [`include/LinuxBoot.HC`](include/LinuxBoot.HC) repeats the table setup TempleOS does at boot
   (`SysGlblsInit`): bit-count tables, the powers of ten used by `%f`, the memory limit.
-- `CLI` / `STI` are dropped (a Linux process may not run them), and functions that hcc's runtime
-  also provides (`MemCpy`, `StrLen`, `Round`, …) use the runtime's version.
+- `CLI` / `STI` are dropped (a Linux process may not run them). When a function exists both in
+  TempleOS assembly and in hcc's runtime (`MemCpy`, `StrLen`, `Pow`, `Round`, …), the TempleOS
+  version is used.
 
 ## Quick start
 
@@ -127,12 +130,12 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
          DolDoc    scopes     syntax      + fix-ups  no libc
 ```
 
-- **`asm.rs`** assembles the instruction forms `codegen` emits and those TempleOS's own assembly uses (string instructions, bit tests, `cmov`, `lock`, `xchg`, scaled indexes, `fs:`/`gs:`). Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
+- **`asm.rs`** assembles the instruction forms `codegen` emits and those TempleOS's own assembly uses (string instructions, bit tests, `cmov`, `lock`, `xchg`, x87, scaled indexes, `fs:`/`gs:`). Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
 - **`tasm.rs`** translates TempleOS `asm { }` blocks (`NAME::` labels, `@@NN` local labels, `disp[reg]`, `DU8`…`DU64`, `RET1`, `SHL1`, `REP_MOVSB`, constant expressions) into the same assembler input.
 - **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program.
 
 <p align="center">
-  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 3,700 lines; the whole compiler is about 8,200 lines.">
+  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 3,700 lines; the whole compiler is about 8,400 lines.">
 </p>
 
 ## Testing
@@ -153,7 +156,7 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [x] Hardware-free Kernel code (14 files) runs on Linux, TempleOS assembly included
+- [x] Hardware-free Kernel code (15 files) runs on Linux, TempleOS assembly included
 - [ ] Link the whole Kernel and Adam into one image and run it
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting

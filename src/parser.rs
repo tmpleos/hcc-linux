@@ -1235,11 +1235,14 @@ impl<'a> Parser<'a> {
             return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, body: Vec::new(), slots: 0 });
         }
         self.defined.insert(name.to_string());
-        let mut asm = String::new();
+        // TempleOS code may clobber RBX (a scratch register there); System V callers expect it
+        // preserved, so the thunk keeps it in the slot after the arguments.
+        let mut asm = format!("    mov [rbp - {}], rbx\n", 8 * (n + 1));
         for i in (0..n).rev() {
             asm.push_str(&format!("    push qword ptr [rbp - {}]\n", 8 * (i + 1)));
         }
         asm.push_str(&format!("    call {label}\n"));
+        asm.push_str(&format!("    mov rbx, [rbp - {}]\n", 8 * (n + 1)));
         asm.push_str(match ret_conv {
             Conv::I8 => "    movsx rax, al\n",
             Conv::U8 => "    movzx eax, al\n",
@@ -1251,7 +1254,7 @@ impl<'a> Parser<'a> {
         });
         asm.push_str(&format!("    jmp .Lret_{name}\n"));
         let param_convs = param_tys.iter().map(Ty::conv).collect();
-        Ok(Func { name: name.to_string(), params: n, returns_value, param_convs, ret_conv, body: vec![Stmt::Asm(asm)], slots: n })
+        Ok(Func { name: name.to_string(), params: n, returns_value, param_convs, ret_conv, body: vec![Stmt::Asm(asm)], slots: n + 1 })
     }
 
     fn call(&mut self) -> Result<Expr, Error> {
@@ -3333,7 +3336,8 @@ fn strip_exe_blocks(text: &str) -> String {
 }
 
 /// `_extern SYM T Name(...);` prototypes that can call their asm: SYM is an exported label
-/// (`SYM::`) of a top-level asm block, and no HolyC code (program or prelude) defines Name.
+/// (`SYM::`) of a top-level asm block, and the program has no HolyC definition of Name (the
+/// prelude leaves such functions out, see `asm_backed`).
 fn bindable(tokens: &[Token], labels: &std::collections::HashSet<String>) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for i in 0..tokens.len() {
@@ -3345,6 +3349,13 @@ fn bindable(tokens: &[Token], labels: &std::collections::HashSet<String>) -> Has
         }
     }
     out
+}
+
+/// Functions declared `_extern SYM T Name(...);` where SYM is an exported label of a top-level
+/// asm block: the program brings its own (TempleOS) code for them, so the prelude's is not needed.
+pub(crate) fn asm_backed(tokens: &[Token]) -> std::collections::HashSet<String> {
+    let labels = asm_labels(tokens);
+    (0..tokens.len()).filter_map(|i| extern_proto(tokens, i)).filter(|(sym, _)| labels.contains(sym)).map(|(_, name)| name).collect()
 }
 
 /// The exported labels (`NAME::`) of the top-level asm blocks. Blocks with 16- or 32-bit code

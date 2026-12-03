@@ -145,6 +145,11 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
             // `REP_STOSB`, `REPE_CMPSB`, `REPNE_SCASB`: a prefixed string instruction.
             _ if up.starts_with("REP") && up.contains('_') && ops.is_empty() => (up.to_ascii_lowercase().replacen('_', " ", 1), ops),
             "PUSHFD" => ("pushfq".to_string(), ops),
+            // x87: `FSTSW` stores the status word in AX; `FMUL ST0,U64 [m]` is `fmul qword ptr [m]`.
+            "FSTSW" if ops.is_empty() => ("fstsw".to_string(), vec!["ax".to_string()]),
+            "FADD" | "FSUB" | "FSUBR" | "FMUL" | "FDIV" | "FDIVR" | "FCOM" | "FCOMP" if ops.len() == 2 && ops[0] == "st(0)" && ops[1].contains('[') => {
+                (up.to_ascii_lowercase(), vec![ops[1].clone()])
+            }
             "POPFD" => ("popfq".to_string(), ops),
             "SHL1" | "SHR1" | "SAR1" | "SAL1" | "ROL1" | "ROR1" | "RCL1" | "RCR1" if ops.len() == 1 => {
                 (up[..3].to_ascii_lowercase(), vec![ops[0].clone(), "1".to_string()])
@@ -241,8 +246,12 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
     let (mut depth, mut start, mut sign) = (0i32, 0usize, 1i64);
     let e = e.trim();
     let mut terms: Vec<(i64, &str)> = Vec::new();
+    let mut quote = false;
     for (i, c) in e.char_indices() {
         match c {
+            // Inside a character literal (`'-'`) nothing splits.
+            '\'' => quote = !quote,
+            _ if quote => {}
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
             '+' | '-' if depth == 0 && i > start => {
@@ -297,6 +306,10 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
             total.add += sg * acc.unwrap_or(0);
         } else if let Some(n) = parse_int(t) {
             total.add += sg * n;
+        } else if t.starts_with('\'') && let Some(b) = literal_bytes(t).filter(|b| !b.is_empty() && b.len() <= 8) {
+            let mut v = [0u8; 8];
+            v[..b.len()].copy_from_slice(&b);
+            total.add += sg * i64::from_le_bytes(v);
         } else if t.starts_with('(') && t.ends_with(')') && let Ok(v) = eval(t, resolve) {
             // A parenthesised sub-expression: `(MEM_DFT_STK)+CTaskStk.stk_base`.
             if let Some(sym) = v.sym {
@@ -412,6 +425,8 @@ fn literal_bytes(v: &str) -> Option<Vec<u8>> {
                 it.next();
                 out.push(b'$');
             }
+            // An unescaped quote ends the literal early: `'A'-'a'` is an expression, not one literal.
+            c if c == q => return None,
             c => out.push(c as u8),
         }
     }
@@ -432,8 +447,13 @@ fn split_top(s: &str) -> Vec<&str> {
         return Vec::new();
     }
     let (mut depth, mut start, mut out, mut quoted) = (0, 0, Vec::new(), false);
-    for (i, c) in s.char_indices() {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
         match c {
+            // `"a\"b"`: an escaped quote does not end the string.
+            '\\' if quoted => {
+                chars.next();
+            }
             '"' => quoted = !quoted,
             '[' if !quoted => depth += 1,
             ']' if !quoted => depth -= 1,
@@ -517,6 +537,10 @@ fn operand(o: &str, blk: usize, scope: usize, resolve: Resolver) -> Result<Strin
     if is_reg(body) {
         return Ok(body.to_ascii_lowercase());
     }
+    // `ST0`..`ST7`: x87 stack registers.
+    if let Some(i) = body.to_ascii_uppercase().strip_prefix("ST").and_then(|n| n.parse::<u8>().ok()).filter(|i| *i < 8) {
+        return Ok(format!("st({i})"));
+    }
     if let Some(n) = parse_int(body) {
         return Ok(n.to_string());
     }
@@ -575,6 +599,19 @@ mod tests {
     #[test]
     fn data_directives() {
         assert_eq!(translate("DU16 1,0x102\n", 0, &|_| None).unwrap(), "    .byte 1,0,2,1\n");
+    }
+
+    #[test]
+    fn data_string_with_escaped_quote() {
+        assert_eq!(split_top(r#""DFGHJKL:\"~",0,"|ZXCV""#), vec![r#""DFGHJKL:\"~""#, "0", r#""|ZXCV""#]);
+    }
+
+    #[test]
+    fn char_literal_arithmetic() {
+        let none: Resolver = &|_| None;
+        assert_eq!(eval("'A'-'a'", none).unwrap().add, -32);
+        assert_eq!(eval("'a'", none).unwrap().add, 97);
+        assert_eq!(eval("'-'", none).unwrap().add, 45);
     }
 
     #[test]

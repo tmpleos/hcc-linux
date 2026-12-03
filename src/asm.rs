@@ -41,6 +41,8 @@ enum Op {
     Imm(i64),
     Mem(Mem),
     Sym(String),
+    /// An x87 stack register `st(i)`.
+    St(u8),
 }
 
 #[derive(Debug)]
@@ -170,7 +172,7 @@ fn parse_op(s: &str) -> Result<Op, String> {
     let s = s.trim();
     let mut size = None;
     let mut rest = s;
-    for (p, n) in [("byte ptr", 1u8), ("word ptr", 2), ("dword ptr", 4), ("qword ptr", 8)] {
+    for (p, n) in [("byte ptr", 1u8), ("word ptr", 2), ("dword ptr", 4), ("qword ptr", 8), ("tbyte ptr", 10)] {
         if let Some(r) = s.strip_prefix(p) {
             size = Some(n);
             rest = r.trim();
@@ -192,6 +194,12 @@ fn parse_op(s: &str) -> Result<Op, String> {
     }
     if let Some(r) = parse_reg(rest) {
         return Ok(Op::Reg(r));
+    }
+    if rest == "st" {
+        return Ok(Op::St(0));
+    }
+    if let Some(i) = rest.strip_prefix("st(").and_then(|r| r.strip_suffix(')')).and_then(|n| n.parse::<u8>().ok()).filter(|i| *i < 8) {
+        return Ok(Op::St(i));
     }
     if let Some(n) = parse_num(rest) {
         return Ok(Op::Imm(n));
@@ -458,8 +466,135 @@ impl Asm {
         self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4, sym: sym.to_string(), line });
     }
 
+    /// x87 floating point. `None` when `mn` is not an x87 mnemonic.
+    fn x87(&mut self, mn: &str, ops: &[Op], line: usize) -> Option<Result<(), String>> {
+        use Op::*;
+        const NOARG: [(&str, &[u8]); 34] = [
+            ("fld1", &[0xD9, 0xE8]), ("fldl2t", &[0xD9, 0xE9]), ("fldl2e", &[0xD9, 0xEA]), ("fldpi", &[0xD9, 0xEB]),
+            ("fldlg2", &[0xD9, 0xEC]), ("fldln2", &[0xD9, 0xED]), ("fldz", &[0xD9, 0xEE]), ("fchs", &[0xD9, 0xE0]),
+            ("fabs", &[0xD9, 0xE1]), ("ftst", &[0xD9, 0xE4]), ("fxam", &[0xD9, 0xE5]), ("f2xm1", &[0xD9, 0xF0]),
+            ("fyl2x", &[0xD9, 0xF1]), ("fptan", &[0xD9, 0xF2]), ("fpatan", &[0xD9, 0xF3]), ("fxtract", &[0xD9, 0xF4]),
+            ("fprem1", &[0xD9, 0xF5]), ("fdecstp", &[0xD9, 0xF6]), ("fincstp", &[0xD9, 0xF7]), ("fprem", &[0xD9, 0xF8]),
+            ("fyl2xp1", &[0xD9, 0xF9]), ("fsqrt", &[0xD9, 0xFA]), ("fsincos", &[0xD9, 0xFB]), ("frndint", &[0xD9, 0xFC]),
+            ("fscale", &[0xD9, 0xFD]), ("fsin", &[0xD9, 0xFE]), ("fcos", &[0xD9, 0xFF]), ("fnop", &[0xD9, 0xD0]),
+            ("fcompp", &[0xDE, 0xD9]), ("fninit", &[0xDB, 0xE3]), ("finit", &[0x9B, 0xDB, 0xE3]),
+            ("fnclex", &[0xDB, 0xE2]), ("fclex", &[0x9B, 0xDB, 0xE2]), ("fwait", &[0x9B]),
+        ];
+        // Arithmetic: the /digit in D8/DC memory forms, and the row in the register forms.
+        const ARITH: [(&str, u8); 6] = [("fadd", 0), ("fmul", 1), ("fsub", 4), ("fsubr", 5), ("fdiv", 6), ("fdivr", 7)];
+        if let Some((_, b)) = NOARG.iter().find(|(n, _)| *n == mn) {
+            if !ops.is_empty() {
+                return Some(Err(format!("`{mn}` takes no operands")));
+            }
+            self.text.extend(*b);
+            return Some(Ok(()));
+        }
+        let arith = ARITH.iter().find(|(n, _)| *n == mn).map(|(_, d)| *d);
+        let arith_p = mn.strip_suffix('p').and_then(|m| ARITH.iter().find(|(n, _)| *n == m)).map(|(_, d)| *d);
+        let mem = |me: &mut Self, opcode: &[u8], digit: u8, m: &self::Mem| me.modrm(None, false, opcode, digit, Rm::Mem(m), 0, line, &[]);
+        let bad = || Some(Err(format!("unsupported operands for `{mn}`")));
+        let size = |m: &self::Mem| m.size.unwrap_or(0);
+        match (mn, ops) {
+            ("fstsw" | "fnstsw", [Reg(r)]) if r.n == 0 && r.size == 2 => {
+                if mn == "fstsw" {
+                    self.text.push(0x9B);
+                }
+                self.text.extend([0xDF, 0xE0]);
+            }
+            ("fstsw" | "fnstsw" | "fstcw" | "fnstcw", [Mem(m)]) => {
+                if !mn.starts_with("fn") {
+                    self.text.push(0x9B);
+                }
+                let (op, d) = if mn.ends_with("sw") { (0xDD, 7) } else { (0xD9, 7) };
+                mem(self, &[op], d, m);
+            }
+            ("fldcw", [Mem(m)]) => mem(self, &[0xD9], 5, m),
+            ("fxsave" | "fxrstor", [Mem(m)]) => mem(self, &[0x0F, 0xAE], (mn == "fxrstor") as u8, m),
+            ("fld" | "fst" | "fstp", [Mem(m)]) => {
+                let d = match mn {
+                    "fld" => 0,
+                    "fst" => 2,
+                    _ => 3,
+                };
+                match size(m) {
+                    4 => mem(self, &[0xD9], d, m),
+                    8 => mem(self, &[0xDD], d, m),
+                    10 if d != 2 => mem(self, &[0xDB], if d == 0 { 5 } else { 7 }, m),
+                    _ => return bad(),
+                }
+            }
+            ("fild" | "fist" | "fistp" | "fisttp", [Mem(m)]) => {
+                let (op, d) = match (mn, size(m)) {
+                    ("fild", 2) => (0xDF, 0),
+                    ("fild", 4) => (0xDB, 0),
+                    ("fild", 8) => (0xDF, 5),
+                    ("fist", 2) => (0xDF, 2),
+                    ("fist", 4) => (0xDB, 2),
+                    ("fistp", 2) => (0xDF, 3),
+                    ("fistp", 4) => (0xDB, 3),
+                    ("fistp", 8) => (0xDF, 7),
+                    ("fisttp", 2) => (0xDF, 1),
+                    ("fisttp", 4) => (0xDB, 1),
+                    ("fisttp", 8) => (0xDD, 1),
+                    _ => return bad(),
+                };
+                mem(self, &[op], d, m);
+            }
+            ("fld", [St(i)]) => self.text.extend([0xD9, 0xC0 + i]),
+            ("fxch", [St(i)]) => self.text.extend([0xD9, 0xC8 + i]),
+            ("fxch", []) => self.text.extend([0xD9, 0xC9]),
+            ("fst", [St(i)]) => self.text.extend([0xDD, 0xD0 + i]),
+            ("fstp", [St(i)]) => self.text.extend([0xDD, 0xD8 + i]),
+            ("ffree", [St(i)]) => self.text.extend([0xDD, 0xC0 + i]),
+            ("fcom", [St(i)]) => self.text.extend([0xD8, 0xD0 + i]),
+            ("fcomp", [St(i)]) => self.text.extend([0xD8, 0xD8 + i]),
+            ("fcom" | "fcomp", [Mem(m)]) => {
+                let d = if mn == "fcom" { 2 } else { 3 };
+                match size(m) {
+                    4 => mem(self, &[0xD8], d, m),
+                    8 => mem(self, &[0xDC], d, m),
+                    _ => return bad(),
+                }
+            }
+            ("fcomi" | "fcomip" | "fucomi" | "fucomip", [St(0), St(i)]) => {
+                let (op, base) = match mn {
+                    "fcomi" => (0xDB, 0xF0),
+                    "fcomip" => (0xDF, 0xF0),
+                    "fucomi" => (0xDB, 0xE8),
+                    _ => (0xDF, 0xE8),
+                };
+                self.text.extend([op, base + i]);
+            }
+            _ if arith.is_some() => {
+                let d = arith.unwrap();
+                match ops {
+                    [Mem(m)] if size(m) == 4 => mem(self, &[0xD8], d, m),
+                    [Mem(m)] if size(m) == 8 => mem(self, &[0xDC], d, m),
+                    // st(0) op= st(i)
+                    [St(0), St(i)] => self.text.extend([0xD8, 0xC0 + d * 8 + i]),
+                    // st(i) op= st(0): DC swaps the sub/subr and div/divr rows.
+                    [St(i), St(0)] => self.text.extend([0xDC, 0xC0 + (if d >= 4 { d ^ 1 } else { d }) * 8 + i]),
+                    _ => return bad(),
+                }
+            }
+            _ if arith_p.is_some() => {
+                let d = arith_p.unwrap();
+                match ops {
+                    [St(i), St(0)] => self.text.extend([0xDE, 0xC0 + (if d >= 4 { d ^ 1 } else { d }) * 8 + i]),
+                    [] => self.text.extend([0xDE, 0xC1 + (if d >= 4 { d ^ 1 } else { d }) * 8]),
+                    _ => return bad(),
+                }
+            }
+            _ => return None,
+        }
+        Some(Ok(()))
+    }
+
     fn insn(&mut self, mn: &str, ops: &[Op], line: usize) -> Result<(), String> {
         use Op::*;
+        if let Some(r) = self.x87(mn, ops, line) {
+            return r;
+        }
         let bad = || Err(format!("unsupported operands for `{mn}`"));
         let alu = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"].iter().position(|m| *m == mn && !m.is_empty());
         // Operand size prefix handling shared by many forms.
@@ -495,6 +630,9 @@ impl Asm {
                     } else if fits8(*n) {
                         self.modrm(p, w, &[0x83], code, rm, 1, line, &regs);
                         self.imm(*n, 1);
+                    } else if size == 2 && (-0x8000..=0xFFFF).contains(n) {
+                        self.modrm(p, w, &[0x81], code, rm, 2, line, &regs);
+                        self.imm(*n, 2);
                     } else if fits32(*n) && size != 2 {
                         self.modrm(p, w, &[0x81], code, rm, 4, line, &regs);
                         self.imm(*n, 4);
@@ -1017,6 +1155,59 @@ mod tests {
         ];
         for (src, want) in cases {
             assert_eq!(&enc(src), want, "{src}");
+        }
+    }
+
+    /// x87 forms, with the bytes GNU as produces for them.
+    #[test]
+    fn x87_encodings() {
+        let cases: &[(&str, &[u8])] = &[
+            ("fld qword ptr [rdx]", &[0xDD, 0x02]),
+            ("fld qword ptr [rbp + 16]", &[0xDD, 0x45, 0x10]),
+            ("fld dword ptr [rax]", &[0xD9, 0x00]),
+            ("fld st(0)", &[0xD9, 0xC0]),
+            ("fstp qword ptr [rbp + 16]", &[0xDD, 0x5D, 0x10]),
+            ("fst qword ptr [rbp + 16]", &[0xDD, 0x55, 0x10]),
+            ("fstp st(1)", &[0xDD, 0xD9]),
+            ("fmul st(0), st(0)", &[0xD8, 0xC8]),
+            ("fmul qword ptr [rbx + 16]", &[0xDC, 0x4B, 0x10]),
+            ("fsub qword ptr [rbx + 8]", &[0xDC, 0x63, 0x08]),
+            ("fsubr qword ptr [rbx]", &[0xDC, 0x2B]),
+            ("fdivr qword ptr [rax + 8]", &[0xDC, 0x78, 0x08]),
+            ("fadd qword ptr [rax]", &[0xDC, 0x00]),
+            ("faddp st(1), st(0)", &[0xDE, 0xC1]),
+            ("fsubp st(1), st(0)", &[0xDE, 0xE9]),
+            ("fsubrp st(1), st(0)", &[0xDE, 0xE1]),
+            ("fmulp st(1), st(0)", &[0xDE, 0xC9]),
+            ("fdivp st(2), st(0)", &[0xDE, 0xFA]),
+            ("fdivrp st(1), st(0)", &[0xDE, 0xF1]),
+            ("fsub st(0), st(3)", &[0xD8, 0xE3]),
+            ("fsub st(3), st(0)", &[0xDC, 0xEB]),
+            ("fdiv st(2), st(0)", &[0xDC, 0xFA]),
+            ("fcomip st(0), st(1)", &[0xDF, 0xF1]),
+            ("fucomip st(0), st(2)", &[0xDF, 0xEA]),
+            ("fcomi st(0), st(1)", &[0xDB, 0xF1]),
+            ("ffree st(0)", &[0xDD, 0xC0]),
+            ("fxch st(1)", &[0xD9, 0xC9]),
+            ("fstsw ax", &[0x9B, 0xDF, 0xE0]),
+            ("fnstsw ax", &[0xDF, 0xE0]),
+            ("fstcw word ptr [rbp - 8]", &[0x9B, 0xD9, 0x7D, 0xF8]),
+            ("fldcw word ptr [rbp - 8]", &[0xD9, 0x6D, 0xF8]),
+            ("fisttp qword ptr [rbp - 16]", &[0xDD, 0x4D, 0xF0]),
+            ("fild qword ptr [rbp - 16]", &[0xDF, 0x6D, 0xF0]),
+            ("fistp qword ptr [rbp - 16]", &[0xDF, 0x7D, 0xF0]),
+            ("fxsave [rax]", &[0x0F, 0xAE, 0x00]),
+            ("fxrstor [rax]", &[0x0F, 0xAE, 0x08]),
+            ("fld1", &[0xD9, 0xE8]),
+            ("fldl2t", &[0xD9, 0xE9]),
+            ("fsqrt", &[0xD9, 0xFA]),
+            ("fninit", &[0xDB, 0xE3]),
+            ("fclex", &[0x9B, 0xDB, 0xE2]),
+            // GNU as picks the shorter accumulator form `66 25 iw`; this one is equivalent.
+            ("and ax, -3073", &[0x66, 0x81, 0xE0, 0xFF, 0xF3]),
+        ];
+        for (line, want) in cases {
+            assert_eq!(enc(line), *want, "{line}");
         }
     }
 
