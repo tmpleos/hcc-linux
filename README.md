@@ -43,8 +43,9 @@ With `--release` on a Ryzen 7 5800X, the joined Adam chain (33k lines plus the k
 compiles to 327k lines of assembly in about **0.17 s**.
 
 > [!NOTE]
-> Here "compiles" means "becomes x86-64 assembly". The whole build is not yet linked into one
-> image or booted (the hardware-free part runs, see below). Functions defined in another unit
+> Here "compiles" means "becomes x86-64 assembly". The parts that can run on Linux are also linked
+> into one image that goes through start-up (`scripts/imagerun.sh`); `KMain` and the window manager
+> are not run. Functions defined in another unit
 > come from stub headers in [`include/`](include). Files outside TempleOS's build (`Adam/Opt/`,
 > `Snd/`, `FileSysISO.HC`, …) have not been tried.
 
@@ -190,8 +191,9 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [x] Hardware-free Kernel code (38 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
-- [ ] Link the whole Kernel and Adam into one image and run it
+- [x] Hardware-free Kernel code (41 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
+- [x] Link the runnable Kernel, Compiler and Adam into one image and run its start-up
+- [ ] Run the window manager and use the system interactively (screen and keyboard on Linux)
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS
