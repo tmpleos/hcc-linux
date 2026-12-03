@@ -1,0 +1,10 @@
+ChkOnStk 1 0 0
+Caller is in Outer: 1
+00000000 00 24 0A 0F 14 19 1E 23 28 2D 32 37 3C 41 46 4B .$$.....#(-27<AFK
+00000010 50 55 5A 5F                                     PUZ_
+regs 1 1 1 1
+BptS 0 1 find 1 0 code 90
+BptR 1 0
+B 0 1
+B2 2 then 0
+live CC 91

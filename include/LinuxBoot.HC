@@ -274,7 +274,7 @@ U0 LinuxBootAdamStk()
   stk=(GetRSP-size)&~15;
   stk->next_stk=NULL;
   stk->stk_ptr=NULL;
-  stk->stk_size=size;
+  stk->stk_size=size+0x1000; //Reaches over the frames of LinuxBootAdamStk()'s callers.
   Free(adam_task->stk);
   adam_task->stk=stk;
 }
