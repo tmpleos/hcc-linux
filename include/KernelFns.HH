@@ -19,8 +19,7 @@ U0 Yield() { }
 Bool FarCall32(U8 *fp_addr) { return FALSE; }
 U0 MPInt(U8 num,I64 cpu_num=1) { }
 U0 AdamErr(U8 *fmt,...) { }
-Bool LBEqu(
-	U8 *bit_field,I64 bit,Bool val) { return 0; }
+Bool LBEqu(U8 *bit_field,I64 bit,Bool val) { return 0; }
 CScrnCastGlbls scrncast;
 U8 *ACAlloc(I64 size) { return CAlloc(size); }
 U0 QueIns(CQue *entry, CQue *pred) { CQue *n = pred->next; entry->last = pred; entry->next = n; pred->next = entry; n->last = entry; }

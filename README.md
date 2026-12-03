@@ -50,14 +50,16 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 ## TempleOS code runs
 
-The hardware-free part of the Kernel links into a Linux executable and runs: **26 files, 7,900
-lines** (tasks and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables,
+The hardware-free part of the Kernel links into a Linux executable and runs: **28 files, 8,500
+lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables,
 queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). That
 includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
 in `Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
 vectors), the hash-table search in `KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in
 `Compress.HC`. `Spawn` starts tasks, `Yield` switches between them round-robin, `Sleep` idles the
-core until a task is due, and a task that returns ends through `Exit`.
+core until a task is due, and a task that returns ends through `Exit`. Tasks post each other
+messages (`PostMsg`, `GetMsg`), queue calls to CPU 0's Seth task (`JobQue`, `JobResGet`), and
+wait for each other's birth and death (`BirthWait`, `DeathWait`, `Kill`).
 
 ```sh
 scripts/kernelrun.sh tests/kernel/hash.HC   # your program + the Kernel files, built and run
@@ -79,16 +81,19 @@ How the pieces fit:
   `CALL &MemPagTaskAlloc`, `CallInd` and `CallExtNum` call HolyC functions.
 - [`include/LinuxBoot.HC`](include/LinuxBoot.HC) does the boot work TempleOS's own code relies on.
   It maps TempleOS's fixed area at its address (`SYS_FIXED_AREA`, holding Adam's task and the
-  initial FPU state) and `mmap`s 4 GB of address space as the heap's block pool, in place of the
-  BIOS memory map. As `KStart64.HC` and `Core0Init` do, it sets up Adam with `TaskInit` and CPU 0
+  initial FPU state) and, in place of the BIOS memory map, `mmap`s address space for the two
+  block pools: the code heap from 16 MB to 2 GB, as in `BlkPoolsInit` (tasks are allocated
+  there, and `TaskValidate` expects them below 2 GB), and 4 GB above it for the data heap. As `KStart64.HC` and `Core0Init` do, it sets up Adam with `TaskInit` and CPU 0
   with an idle task; FS points to the current task and GS to the CPU (`Fs` and `Gs` read them
   there, as in TempleOS). It also repeats `SysGlblsInit`'s tables: bit counts, the powers of ten
   used by `%f`, the memory limit.
 - TempleOS runs in ring 0, a Linux process in ring 3. The privileged instructions the scheduler
   uses, `HLT`, `IRETQ` and `WRMSR` (FS/GS base), fault; LinuxBoot's SIGSEGV handler does what
   they would have done and continues after them, so `Sched.HC` runs unchanged. `HLT` sleeps one
-  jiffy and advances `cnts.jiffies`, the timer interrupt's job. `CLI` / `STI` are dropped. When a function exists both in
-  TempleOS assembly and in hcc's runtime (`MemCpy`, `StrLen`, `Pow`, `Round`, …), the TempleOS
+  jiffy. A `SIGALRM` every jiffy advances `cnts.jiffies`, the timer interrupt's job, so time also
+  passes while tasks run. `CLI` / `STI` are dropped, and asm blocks with 16- or 32-bit code
+  (`USE16` / `USE32`, such as the other cores' startup in `MultiProc.HC`) are left out. When a
+  function exists both in TempleOS assembly and in hcc's runtime (`MemCpy`, `StrLen`, `Pow`, `Round`, …), the TempleOS
   version is used.
 
 ## Quick start
@@ -169,7 +174,7 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [x] Hardware-free Kernel code (26 files: tasks, scheduler, heap) runs on Linux, TempleOS assembly included
+- [x] Hardware-free Kernel code (28 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
 - [ ] Link the whole Kernel and Adam into one image and run it
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting

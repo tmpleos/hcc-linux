@@ -1,8 +1,8 @@
 #!/bin/bash
-# Run real TempleOS Kernel code on Linux: the hardware-free Kernel files (tasks and the scheduler,
-# heap, strings, printing, math, dates, hashing, queues and FIFOs, compression, sorting, kernel
-# globals, fonts), compiled by hcc together with include/LinuxBoot.HC (the heap, task and table
-# setup from TempleOS's boot) and your program, as one executable.
+# Run real TempleOS Kernel code on Linux: the hardware-free Kernel files (tasks, jobs, messages
+# and the scheduler, heap, strings, printing, math, dates, hashing, queues and FIFOs, compression,
+# sorting, kernel globals, fonts), compiled by hcc together with include/LinuxBoot.HC (the heap,
+# task and table setup from TempleOS's boot) and your program, as one executable.
 #
 # usage: scripts/kernelrun.sh PROG.HC [-o OUT]   build PROG with the Kernel files and run it
 #        scripts/kernelrun.sh --test             run tests/kernel/*.HC, compare with *.expected
@@ -12,7 +12,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 K=$ROOT/../TempleOS/Kernel
 HCC=$ROOT/target/debug/hcc
 # In Kernel.PRJ order. The last one is compiled by try.py; the rest form its base chain.
-CHAIN="KMathA KUtils KExts StrA KGlbls KMathB Sched Mem/MemPag Mem/BlkPool Mem/MAllocFree Mem/HeapCtrl FontStd FontCyrillic StrB KHashA KDataTypes Compress KHashB KDate StrPrint StrScan KDefine KMisc QSort KTask Job"
+CHAIN="KMathA KUtils KExts StrA KGlbls KMathB Sched Mem/MemPag Mem/BlkPool Mem/MAllocFree Mem/HeapCtrl FontStd FontCyrillic StrB KHashA KDataTypes Compress KHashB KDate StrPrint StrScan KDefine KMisc SerialDev/Message QSort KTask Job MultiProc"
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 

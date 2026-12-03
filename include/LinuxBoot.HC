@@ -31,11 +31,15 @@ LINUX_SYSCALL::
 _extern LINUX_SYSCALL I64 LinuxSyscall(I64 n,I64 a1=0,I64 a2=0,I64 a3=0,I64 a4=0,I64 a5=0,I64 a6=0);
 
 // The heap (Kernel/Mem): TempleOS hands BlkPoolsInit() the physical memory the BIOS reports; here
-// one BlkPool covers an mmap'd region (address space only: Linux backs pages as they are touched).
-// As in KStart64.HC, Adam's CTask and CHeapCtrl and the FPU state every task starts with are in
-// the CSysFixedArea at SYS_FIXED_AREA (0x100000, below the program at 0x400000). FS points to
-// the current task: MAlloc() and Fs read it there (`MOV RDX,U64 FS:CTask.addr[RBX]` in _MALLOC).
-#define LINUX_HEAP_SIZE	(1<<32)
+// the two BlkPools cover mmap'd regions (address space only: Linux backs pages as they are
+// touched). As in BlkPoolsInit, the code heap is the memory from 16 MB to 2 GB, so a CTask (Spawn
+// allocates it there) passes TaskValidate's `0<task<=I32_MAX`; the data heap lies above it.
+// As in KStart64.HC, Adam's CTask and CHeapCtrl, the code heap's CBlkPool and the FPU state every
+// task starts with are in the CSysFixedArea at SYS_FIXED_AREA (0x100000, below the program at
+// 0x400000). FS points to the current task: MAlloc() and Fs read it there
+// (`MOV RDX,U64 FS:CTask.addr[RBX]` in _MALLOC).
+#define LINUX_CODE_HEAP_LIMIT	0x80000000
+#define LINUX_DATA_HEAP_SIZE	(1<<32)
 #define LINUX_SYS_MMAP	9
 #define LINUX_SYS_ARCH_PRCTL	158
 #define LINUX_ARCH_SET_GS	0x1001
@@ -54,6 +58,7 @@ U0 LinuxBootHeap()
 {
   CSysFixedArea *sfa;
   CBlkPool *bp;
+  CMemBlk *m;
   CTask *task;
   //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE
   sfa=LinuxSyscall(LINUX_SYS_MMAP,SYS_FIXED_AREA,sizeof(CSysFixedArea),3,0x100022,-1,0);
@@ -62,20 +67,31 @@ U0 LinuxBootHeap()
     LinuxSyscall(60,1);
   }
   LinuxFPUInit;
-  //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
-  bp=LinuxSyscall(LINUX_SYS_MMAP,0,LINUX_HEAP_SIZE,3,0x4022,-1,0);
-  if (bp(I64)<0) {
-    "LinuxBoot: no memory for the heap\n";
+  //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE
+  m=LinuxSyscall(LINUX_SYS_MMAP,SYS_16MEG_AREA_LIMIT,
+	LINUX_CODE_HEAP_LIMIT-SYS_16MEG_AREA_LIMIT,3,0x104022,-1,0);
+  if (m!=SYS_16MEG_AREA_LIMIT) {
+    "LinuxBoot: cannot map the code heap\n";
     LinuxSyscall(60,1);
   }
-  BlkPoolInit(bp,LINUX_HEAP_SIZE>>MEM_PAG_BITS);
-  sys_code_bp=sys_data_bp=bp;
+  sys_code_bp=&sfa->sys_code_bp;
+  BlkPoolAdd(sys_code_bp,m,(LINUX_CODE_HEAP_LIMIT-SYS_16MEG_AREA_LIMIT)>>MEM_PAG_BITS);
+  mem_heap_limit=LINUX_CODE_HEAP_LIMIT-1;
   task=&sfa->adam;
   task->addr=task;
   task->task_signature=TASK_SIGNATURE_VAL;
-  task->code_heap=task->data_heap=HeapCtrlInit(&sfa->adam_hc,task,bp);
+  task->code_heap=task->data_heap=HeapCtrlInit(&sfa->adam_hc,task,sys_code_bp);
   adam_task=task;
   LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_FS,task);
+  //PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+  bp=LinuxSyscall(LINUX_SYS_MMAP,0,LINUX_DATA_HEAP_SIZE,3,0x4022,-1,0);
+  if (bp(I64)<0) {
+    "LinuxBoot: no memory for the data heap\n";
+    LinuxSyscall(60,1);
+  }
+  BlkPoolInit(bp,LINUX_DATA_HEAP_SIZE>>MEM_PAG_BITS);
+  sys_data_bp=bp;
+  task->data_heap=HeapCtrlInit(,task,sys_data_bp);
   LBts(&sys_run_level,RLf_FULL_HEAPS);
 }
 LinuxBootHeap;
@@ -110,12 +126,18 @@ U0 Reboot()
 // TempleOS runs in ring 0; a Linux process may not run HLT, IRETQ or WRMSR, which Sched.HC uses
 // to idle, switch to a task and set the FS/GS base. They fault (SIGSEGV), and LinuxTrap does
 // what they would have done, then the task continues after the instruction. (CLI and STI are
-// left out by hcc.) The handler runs on its own stack, as task stacks are small.
+// left out by hcc.) TempleOS's timer interrupt (IRQ_TIMER, IntCore0TimerHndlr) counts jiffies
+// and returns to the interrupted task; here a SIGALRM every jiffy does the same, so time passes
+// while tasks run, not only while the core idles. The handler runs on its own stack, as task
+// stacks are small.
 #define LINUX_SYS_RT_SIGACTION	13
 #define LINUX_SYS_NANOSLEEP	35
+#define LINUX_SYS_SETITIMER	38
 #define LINUX_SYS_SIGALTSTACK	131
 #define LINUX_SYS_CLOCK_GETTIME	228
 #define LINUX_SYS_EXIT_GROUP	231
+#define LINUX_SIGSEGV	11
+#define LINUX_SIGALRM	14
 //ucontext_t: uc_mcontext.gregs[] starts at byte 40; register numbers from <sys/ucontext.h>.
 #define LINUX_UC_GREGS	40
 #define LG_RDX		12
@@ -141,8 +163,9 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
 {//Called by LINUX_TRAP_ENTRY with the signal's ucontext.
   I64 *g=uc+LINUX_UC_GREGS,*s,msr,val,ts[2];
   U8 *rip=g[LG_RIP];
-  no_warn sig;
-  if (rip[0]==0xF4) {//HLT: the core idles until the timer interrupt, which counts a jiffy.
+  if (sig==LINUX_SIGALRM) //The timer interrupt.
+    cnts.jiffies=(LinuxNs-linux_boot_ns)*JIFFY_FREQ/1000000000;
+  else if (rip[0]==0xF4) {//HLT: the core idles until the timer interrupt, which counts a jiffy.
     ts[0]=0;
     ts[1]=1000000000/JIFFY_FREQ;
     LinuxSyscall(LINUX_SYS_NANOSLEEP,ts);
@@ -177,7 +200,9 @@ LINUX_TRAP_ENTRY:: //Signal handler: RDI=signal, RSI=siginfo, RDX=ucontext (Syst
 LINUX_SIGRETURN::
 	MOV	EAX,15	//rt_sigreturn
 	SYSCALL
-LINUX_TRAP_INIT:: //rt_sigaction(SIGSEGV,{handler,flags,restorer,mask},NULL,8)
+LINUX_TRAP_INIT:: //rt_sigaction(sig,{handler,flags,restorer,mask},NULL,8)
+	PUSH	RBP
+	MOV	RBP,RSP
 	PUSH	RSI
 	PUSH	RDI
 	PUSH	R10
@@ -185,11 +210,11 @@ LINUX_TRAP_INIT:: //rt_sigaction(SIGSEGV,{handler,flags,restorer,mask},NULL,8)
 	PUSH	0
 	MOV	RAX,LINUX_SIGRETURN
 	PUSH	RAX
-	PUSH	0x0C000004	//SA_SIGINFO|SA_RESTORER|SA_ONSTACK
+	PUSH	0x1C000004	//SA_SIGINFO|SA_RESTORER|SA_ONSTACK|SA_RESTART
 	MOV	RAX,LINUX_TRAP_ENTRY
 	PUSH	RAX
 	MOV	EAX,LINUX_SYS_RT_SIGACTION
-	MOV	EDI,11
+	MOV	RDI,U64 SF_ARG1[RBP]
 	MOV	RSI,RSP
 	XOR	EDX,EDX
 	MOV	R10,8
@@ -199,21 +224,22 @@ LINUX_TRAP_INIT:: //rt_sigaction(SIGSEGV,{handler,flags,restorer,mask},NULL,8)
 	POP	R10
 	POP	RDI
 	POP	RSI
-	RET
+	POP	RBP
+	RET1	8
 }
-_extern LINUX_TRAP_INIT I64 LinuxTrapInit();
+_extern LINUX_TRAP_INIT I64 LinuxTrapInit(I64 sig);
 
 U0 LinuxBootTasks()
 {//KStart64.HC's TaskInit of Adam, then MultiProc.HC's Core0Init and CPUStructInit for CPU 0.
   CCPU *c;
-  I64 st[3];
+  I64 st[4];
   linux_boot_ns=LinuxNs;
   st[0]=MAlloc(LINUX_TRAP_STK);
   st[1]=0;
   st[2]=LINUX_TRAP_STK;
   LinuxSyscall(LINUX_SYS_SIGALTSTACK,st,0);
-  if (LinuxTrapInit) {
-    "LinuxBoot: no SIGSEGV handler\n";
+  if (LinuxTrapInit(LINUX_SIGSEGV) || LinuxTrapInit(LINUX_SIGALRM)) {
+    "LinuxBoot: no signal handlers\n";
     LinuxSyscall(60,1);
   }
   TaskInit(adam_task,0);
@@ -226,8 +252,13 @@ U0 LinuxBootTasks()
   c->idle_factor=0.01;
   QueInit(&c->next_dying);
   c->seth_task=adam_task;
+  //KStart32.HC's start values: one core, until Core0StartMP counts the others.
+  mp_cnt=mp_cnt_initial=mp_cnt_lock=1;
   LinuxSyscall(LINUX_SYS_ARCH_PRCTL,LINUX_ARCH_SET_GS,c);
   c->idle_task=Spawn(0,NULL,"Idle Task",,adam_task,,0);
   LBts(&c->idle_task->task_flags,TASKf_IDLE);
+  st[0]=st[2]=0; //setitimer(ITIMER_REAL): a SIGALRM every jiffy.
+  st[1]=st[3]=1000000/JIFFY_FREQ;
+  LinuxSyscall(LINUX_SYS_SETITIMER,0,st,0);
 }
 LinuxBootTasks;
