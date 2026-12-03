@@ -109,6 +109,13 @@ U0 LinuxBootTables()
     }
   // Top of the mapped address space; ExpandBuf() rejects sizes above it.
   mem_mapped_space=1<<47;
+  // ChkCodePtr() asks the page tables whether code is mapped.  Linux's own are out of reach:
+  // this level 2 table (2 Meg pages) marks the program and code heap present, 4 Meg and up.
+  U64 *pml2=CAlloc(sizeof(U64)*(LINUX_CODE_HEAP_LIMIT>>21));
+  for (i=2;i<LINUX_CODE_HEAP_LIMIT>>21;i++)
+    pml2[i]=1;
+  *MEM_PML2(U64 *)=pml2;
+  dbg.fun_seg_cache=CAlloc(FUN_SEG_CACHE_SIZE*sizeof(CFunSegCache));
   pow10_I64=CAlloc(sizeof(F64)*(308+308+1));
   for (i=-308;i<309;i++)
     pow10_I64[i+309]=Pow10(i);
