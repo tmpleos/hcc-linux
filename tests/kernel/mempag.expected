@@ -1,0 +1,13 @@
+pags 3
+alloc used 3
+sig 1 hashed 1
+free used 0
+reused 1 hash empty 1
+large pags 1026 extra 2
+large reused 1 pags 1026
+large used 0
+task pags 5 linked 1 sig 1 alloced 5
+unlinked 1 alloced 0
+task used 0
+too big 1
+end used 0
