@@ -204,6 +204,10 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         } else if let Tok::Asm(text) = p.peek().tok.clone() {
             let t = p.peek().clone();
             p.next();
+            if not_64bit(&text) {
+                notes.push(Error::new(t.line, t.col, "asm block with 16- or 32-bit code left out".to_string()));
+                continue;
+            }
             let keeps_bound = p.bound.values().any(|b| text.contains(&format!("{b}::")));
             if !keeps_bound && let Some(sym) = externs.iter().find(|x| text.contains(&format!("{x}::"))) {
                 notes.push(Error::new(t.line, t.col, format!("asm block defining {sym} replaced by library code")));
@@ -3363,15 +3367,19 @@ pub(crate) fn asm_backed(tokens: &[Token]) -> std::collections::HashSet<String> 
 /// the current CPU (`CCPU.addr`) through GS.
 const SEG_INTRINSICS: [(&str, &str); 2] = [("IC_FS", "fs"), ("IC_GS", "gs")];
 
+/// A top-level asm block with 16- or 32-bit code (`USE16`/`USE32`: boot, BIOS calls, other
+/// cores' startup) cannot run in a Linux process: it is neither bound nor compiled.
+fn not_64bit(text: &str) -> bool {
+    text.contains("USE16") || text.contains("USE32")
+}
+
 /// The exported labels (`NAME::`) of the top-level asm blocks, and the intrinsics above. Blocks
-/// with 16- or 32-bit code (`USE16`/`USE32`: boot and BIOS calls) cannot run in a Linux process
-/// and are left out.
+/// that are `not_64bit` are left out.
 fn asm_labels(tokens: &[Token]) -> std::collections::HashSet<String> {
     let mut labels: std::collections::HashSet<String> = SEG_INTRINSICS.iter().map(|(l, _)| l.to_string()).collect();
     for t in tokens {
         if let Tok::Asm(text) = &t.tok
-            && !text.contains("USE16")
-            && !text.contains("USE32")
+            && !not_64bit(text)
         {
             for l in text.lines() {
                 let l = l.trim_start();

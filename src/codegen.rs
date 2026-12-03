@@ -416,11 +416,37 @@ impl Gen {
     fn stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Print(pieces) => {
+                // As TempleOS's Print() call, every argument is evaluated before anything is
+                // printed (an argument may itself print). When something comes before an
+                // argument, the values are pushed first and each piece loads its own.
+                let args: Vec<&Expr> = pieces
+                    .iter()
+                    .filter_map(|p| match p {
+                        Piece::Lit(_) => None,
+                        Piece::Int(e, _) | Piece::Str(e, _) | Piece::Char(e, _) | Piece::Float(e, _, _) => Some(e),
+                    })
+                    .collect();
+                let early = args.len() > 1 || (!args.is_empty() && matches!(pieces.first(), Some(Piece::Lit(_))));
+                if early {
+                    for e in &args {
+                        self.expr(e);
+                        self.emit("push rax");
+                    }
+                }
+                let mut k = 0;
+                let mut expr = |g: &mut Self, e: &Expr| {
+                    if early {
+                        g.emit(&format!("mov rax, [rsp + {}]", 8 * (args.len() - 1 - k)));
+                    } else {
+                        g.expr(e);
+                    }
+                    k += 1;
+                };
                 for piece in pieces {
                     match piece {
                         Piece::Lit(bytes) => self.print_bytes(bytes),
                         Piece::Int(e, sp) => {
-                            self.expr(e);
+                            expr(self, e);
                             self.uses_print = true;
                             self.emit(&format!("mov ecx, {}", sp.base));
                             self.emit(&format!("mov r9d, {}", sp.flags()));
@@ -428,14 +454,14 @@ impl Gen {
                             self.emit("call _print_num");
                         }
                         Piece::Str(e, sp) => {
-                            self.expr(e);
+                            expr(self, e);
                             self.uses_print = true;
                             self.emit(&format!("mov r9d, {}", sp.flags() & 4));
                             self.emit(&format!("mov r10d, {}", sp.width));
                             self.emit("call _print_str");
                         }
                         Piece::Float(e, sp, prec) => {
-                            self.expr(e);
+                            expr(self, e);
                             self.uses_print = true;
                             self.emit(&format!("mov ecx, {prec}"));
                             self.emit(&format!("mov r9d, {}", sp.flags() & 12));
@@ -443,7 +469,7 @@ impl Gen {
                             self.emit("call _print_flt");
                         }
                         Piece::Char(e, sp) => {
-                            self.expr(e);
+                            expr(self, e);
                             self.uses_print = true;
                             self.emit("push rax");
                             self.emit("mov rsi, rsp");
@@ -454,6 +480,9 @@ impl Gen {
                             self.emit("pop rax");
                         }
                     }
+                }
+                if early {
+                    self.emit(&format!("add rsp, {}", 8 * args.len()));
                 }
             }
             Stmt::Decl { loc, init, slots, conv } => {
