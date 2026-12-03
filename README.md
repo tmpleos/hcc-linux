@@ -176,6 +176,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 cargo test                  # unit tests + all 109 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
+scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)
 scripts/kernelrun.sh --test # TempleOS Kernel code run on Linux: tests/kernel/*.HC  (needs ../TempleOS)
 ```
 

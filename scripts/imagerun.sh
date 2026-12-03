@@ -6,8 +6,17 @@
 # the files start-up reads. KMain and the window manager are not run: this is start-up only.
 #
 # usage: scripts/imagerun.sh [PROG.HC [-o OUT]]   build (with PROG last) and run, or only build OUT
+#        scripts/imagerun.sh --test               check tests/image/start.HC against its .expected
 # Run after `cargo build`; needs ../TempleOS next to the hcc repo.
 set -u
+if [ "${1:-}" = --test ]; then
+  dir=$(cd "$(dirname "$0")/.." && pwd)
+  # Only what the test program prints: start-up's own output holds file markers and heap addresses.
+  got=$("$0" "$dir/tests/image/start.HC") || { printf '%s\nimage start FAILED\n' "$got"; exit 1; }
+  diff <(sed '1,/^\[image started\]$/d' <<<"$got") "$dir/tests/image/start.expected" &&
+    { echo 'image start OK'; exit 0; }
+  echo 'image start FAILED'; exit 1
+fi
 prog=${1:+$(realpath "$1")}
 out=; [ "${2:-}" = -o ] && out=$(realpath -m "$3")
 cd "$(dirname "$0")/.."

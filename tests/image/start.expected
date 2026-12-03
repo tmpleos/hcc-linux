@@ -1,0 +1,5 @@
+words=7569 first=a
+OpCodes=1 Vocab=1
+Make Directory:B:/Test
+dir=1
+read=hello size=6
