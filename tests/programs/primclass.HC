@@ -12,3 +12,13 @@ a += 1;
 "%d\n", a.lo;
 a = 0x600000001;
 "%d %d\n", a.lo, a.hi;
+// As a whole value in bit operations, unary operators and conditions.
+a = 6;
+"%d %d %d %d\n", a & 3, a | 1, a ^ 2, a << 1;
+"%d %d %d\n", -a, ~a, !a;
+a = 0;
+if (a) "set\n"; else "clear\n";
+// String literals are writable.
+U8 *w = "red";
+*w = 'b';
+"%s\n", w;

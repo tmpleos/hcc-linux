@@ -1907,7 +1907,8 @@ impl<'a> Parser<'a> {
     }
 
     /// A value used as a condition: an `F64` is true when it is not 0.0.
-    fn truthy(&self, (e, ty): Typed) -> Expr {
+    fn truthy(&self, v: Typed) -> Expr {
+        let (e, ty) = self.prim_value(v);
         if ty == Ty::F64 { Expr::FBin(FOp::Ne, Box::new(e), Box::new(Expr::FNum(0))) } else { e }
     }
 
@@ -2987,7 +2988,8 @@ impl<'a> Parser<'a> {
                 continue;
             }
             // An F64 operand of an integer-only operator (`<<`, `&`, ...) is used as its integer value.
-            let (a, b) = (self.coerce(lhs, &Ty::I64, t)?, self.coerce(r, &Ty::I64, t)?);
+            let (l, r) = (self.prim_value(lhs), self.prim_value(r));
+            let (a, b) = (self.coerce(l, &Ty::I64, t)?, self.coerce(r, &Ty::I64, t)?);
             lhs = (Expr::Bin(op, Box::new(a), Box::new(b)), Ty::I64);
         }
     }
@@ -3032,7 +3034,8 @@ impl<'a> Parser<'a> {
         match t.tok {
             Tok::Minus => {
                 self.next();
-                let (e, ty) = self.unary()?;
+                let v = self.unary()?;
+                let (e, ty) = self.prim_value(v);
                 if ty == Ty::F64 {
                     return Ok((
                         match e {
@@ -3052,7 +3055,8 @@ impl<'a> Parser<'a> {
             }
             Tok::Tilde => {
                 self.next();
-                let (e, _) = self.unary()?;
+                let v = self.unary()?;
+                let (e, _) = self.prim_value(v);
                 Ok((Expr::Bin(BinOp::BitXor, Box::new(e), Box::new(Expr::Num(-1))), Ty::I64))
             }
             Tok::Bang => {
