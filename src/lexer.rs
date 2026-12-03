@@ -283,8 +283,9 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
     // Adjacent string literals concatenate (`"a" MACRO "b"`).
     let mut merged: Vec<Token> = Vec::with_capacity(out.len());
     for t in out {
-        // `public` only controls symbol visibility in TempleOS's hash table.
-        if matches!(&t.tok, Tok::Ident(n) if matches!(n.as_str(), "public" | "argpop" | "noargpop" | "interrupt" | "haserrcode")) {
+        // `public` only controls symbol visibility in TempleOS's hash table. (`argpop` and
+        // `noargpop` are kept: they decide who pops a call's arguments.)
+        if matches!(&t.tok, Tok::Ident(n) if matches!(n.as_str(), "public" | "interrupt" | "haserrcode")) {
             continue;
         }
         if let (Tok::Str(b), Some(Token { tok: Tok::Str(a), .. })) = (&t.tok, merged.last_mut()) {

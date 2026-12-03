@@ -35,6 +35,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         reg_hint: None,
         bound: HashMap::new(),
         bind: None,
+        pop_mod: None,
     };
     let mut stmts = Vec::new();
     let mut funcs = Vec::new();
@@ -56,6 +57,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     let mut var_labels = Vec::new();
     p.prescan = true;
     while p.peek().tok != Tok::Eof {
+        p.pop_modifiers();
         // `_extern SYM I64 name;` binds a variable to an asm label: here it is a plain global.
         if p.extern_class() || p.skip_int_union() {
             continue;
@@ -117,6 +119,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     p.cur = None;
     p.pending.clear();
     while p.peek().tok != Tok::Eof {
+        p.pop_modifiers();
         if p.extern_class() || p.skip_int_union() {
             continue;
         }
@@ -240,6 +243,8 @@ struct Sig {
     ret: Option<Ty>,
     /// `...`: extra arguments arrive as hidden `argc` and `argv` parameters.
     variadic: bool,
+    /// The callee pops the arguments (see `Func::pops`).
+    pops: bool,
 }
 
 /// State of the function currently being parsed.
@@ -286,6 +291,8 @@ struct Parser<'a> {
     bound: HashMap<String, String>,
     /// Set while parsing a bound prototype: the asm label its generated body calls.
     bind: Option<String>,
+    /// `argpop` (true) or `noargpop` (false) before the declaration being parsed.
+    pop_mod: Option<bool>,
     defined: std::collections::HashSet<String>,
     /// A redefined function's name → the symbol of its latest definition (`DrawIt` → `DrawIt.7`).
     alias: HashMap<String, String>,
@@ -793,6 +800,17 @@ impl<'a> Parser<'a> {
         matches!(&t.tok, Tok::Ident(id) if id == name)
     }
 
+    /// Reads `argpop` / `noargpop` before a declaration into `pop_mod`.
+    fn pop_modifiers(&mut self) {
+        self.pop_mod = None;
+        while let Tok::Ident(n) = &self.peek().tok
+            && (n == "argpop" || n == "noargpop")
+        {
+            self.pop_mod = Some(n == "argpop");
+            self.next();
+        }
+    }
+
     /// `I64 name (`, `U8 *name (` or `U0 name (`
     fn is_func_def(&self) -> bool {
         let t = self.peek();
@@ -912,6 +930,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_decl(&mut self) {
+        self.pop_mod = None;
         let mut depth = 0i32;
         let mut parens = 0i32;
         loop {
@@ -963,6 +982,7 @@ impl<'a> Parser<'a> {
     }
 
     fn func(&mut self) -> Result<Func, Error> {
+        let pop_mod = self.pop_mod.take();
         let ret = if Self::is_ident(self.peek(), "U0") {
             self.next();
             None
@@ -1096,9 +1116,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Tok::RParen, "')' after parameters")?;
+        // As TempleOS (Ff_RET1, Ff_ARGPOP, Ff_NOARGPOP): a function pops its own arguments unless
+        // it is `noargpop`; a `...` function leaves them to the caller unless it is `argpop`.
+        let pops = pop_mod.unwrap_or(!variadic);
         let hidden = matches!(ret_ty, Some(Ty::Class(_))) as usize;
         if let Some(label) = self.bind.take() {
-            return self.bound_func(nt, name, label, names, defaults, ret, variadic);
+            return self.bound_func(nt, name, label, names, defaults, ret, variadic, pops);
         }
         if variadic && hidden == 1 {
             return Self::err(nt, "a variadic function cannot return a class");
@@ -1110,7 +1133,7 @@ impl<'a> Parser<'a> {
             }
         }
         let param_tys = names.iter().map(|(_, ty)| ty.clone()).collect();
-        self.funcs.insert(name.clone(), Sig { params: names.len(), defaults, param_tys, ret, variadic });
+        self.funcs.insert(name.clone(), Sig { params: names.len(), defaults, param_tys, ret, variadic, pops });
 
         if self.prescan {
             // Signature only: skip the body.
@@ -1127,7 +1150,7 @@ impl<'a> Parser<'a> {
                     _ => {}
                 }
             }
-            return Ok(Func { name: name.clone(), params: 0, returns_value, param_convs: Vec::new(), ret_conv: Conv::I64, variadic: false, body: Vec::new(), slots: 0 });
+            return Ok(Func { name: name.clone(), params: 0, returns_value, param_convs: Vec::new(), ret_conv: Conv::I64, variadic: false, pops, body: Vec::new(), slots: 0 });
         }
         self.defined.insert(name.clone());
         self.cur_name = sym.clone();
@@ -1179,7 +1202,7 @@ impl<'a> Parser<'a> {
         let mut param_convs: Vec<Conv> = names.iter().map(|(_, ty)| ty.conv()).collect();
         param_convs.extend(std::iter::repeat_n(Conv::I64, hidden + 2 * variadic as usize));
         let ret_conv = ret_ty.as_ref().map_or(Conv::I64, Ty::conv);
-        Ok(Func { name: sym, params: names.len() + hidden + 2 * variadic as usize, returns_value, param_convs, ret_conv, variadic, body, slots: ctx.slots })
+        Ok(Func { name: sym, params: names.len() + hidden + 2 * variadic as usize, returns_value, param_convs, ret_conv, variadic, pops, body, slots: ctx.slots })
     }
 
     /// After a function pointer's `(`: skips its parameters and the closing `)`. Gives the
@@ -1220,6 +1243,7 @@ impl<'a> Parser<'a> {
         defaults: Vec<Option<Expr>>,
         ret: Option<Ty>,
         variadic: bool,
+        pops: bool,
     ) -> Result<Func, Error> {
         if names.iter().any(|(_, ty)| matches!(ty, Ty::Class(_))) || matches!(ret, Some(Ty::Class(_))) {
             return Self::err(nt, format!("cannot call asm label {label} for '{name}': class parameters"));
@@ -1228,15 +1252,15 @@ impl<'a> Parser<'a> {
         let param_tys: Vec<Ty> = names.iter().map(|(_, ty)| ty.clone()).collect();
         let ret_conv = ret.as_ref().map_or(Conv::I64, Ty::conv);
         let returns_value = ret.is_some();
-        self.funcs.insert(name.to_string(), Sig { params: names.len(), defaults, param_tys: param_tys.clone(), ret, variadic });
+        self.funcs.insert(name.to_string(), Sig { params: names.len(), defaults, param_tys: param_tys.clone(), ret, variadic, pops });
         let n = names.len();
         if self.prescan {
-            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, body: Vec::new(), slots: 0 });
+            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, pops, body: Vec::new(), slots: 0 });
         }
         self.defined.insert(name.to_string());
-        if let Some((_, seg)) = SEG_INTRINSICS.iter().find(|(l, _)| *l == label) {
-            let asm = format!("    xor eax, eax\n    mov rax, qword ptr {seg}:[rax]\n    jmp .Lret_{name}\n");
-            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, body: vec![Stmt::Asm(asm)], slots: 0 });
+        if let Some((_, body)) = INTRINSICS.iter().find(|(l, _)| *l == label) {
+            let asm = format!("{body}    jmp .Lret_{name}\n");
+            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, pops, body: vec![Stmt::Asm(asm)], slots: 0 });
         }
         let mut asm = String::new();
         if variadic {
@@ -1264,7 +1288,7 @@ impl<'a> Parser<'a> {
         let mut param_convs: Vec<Conv> = param_tys.iter().map(Ty::conv).collect();
         let params = n + 2 * variadic as usize;
         param_convs.resize(params, Conv::I64);
-        Ok(Func { name: name.to_string(), params, returns_value, param_convs, ret_conv, variadic, body: vec![Stmt::Asm(asm)], slots: params })
+        Ok(Func { name: name.to_string(), params, returns_value, param_convs, ret_conv, variadic, pops, body: vec![Stmt::Asm(asm)], slots: params })
     }
 
     fn call(&mut self) -> Result<Expr, Error> {
@@ -1300,7 +1324,7 @@ impl<'a> Parser<'a> {
         let Some(sig) = self.funcs.get(name) else {
             return Self::err(t, format!("call to undefined function '{name}'"));
         };
-        let (params, param_tys, ret, variadic) = (sig.params, sig.param_tys.clone(), sig.ret.clone(), sig.variadic);
+        let (params, param_tys, ret, variadic, pops) = (sig.params, sig.param_tys.clone(), sig.ret.clone(), sig.variadic, sig.pops);
         let mut args = args;
         let extra: Vec<Expr> = if variadic && args.len() > params {
             let mut rest = Vec::new();
@@ -1396,9 +1420,9 @@ impl<'a> Parser<'a> {
         }
         let name = self.sym(name);
         if variadic {
-            return Ok(Expr::CallVar { name, args: out, extra });
+            return Ok(Expr::CallVar { name, args: out, extra, pops });
         }
-        Ok(Expr::Call { name, args: out })
+        Ok(Expr::Call { name, args: out, pops })
     }
 
     // ---- statements ---------------------------------------------------------------------
@@ -3362,10 +3386,18 @@ pub(crate) fn asm_backed(tokens: &[Token]) -> std::collections::HashSet<String> 
     (0..tokens.len()).filter_map(|i| extern_proto(tokens, i)).filter(|(sym, _)| labels.contains(sym)).map(|(_, name)| name).collect()
 }
 
-/// TempleOS compiler intrinsics hcc binds like asm labels: `_intern IC_FS CTask *Fs();` reads
-/// the current task through the FS segment (FS:0 holds `CTask.addr`, its own address), `Gs()`
-/// the current CPU (`CCPU.addr`) through GS.
-const SEG_INTRINSICS: [(&str, &str); 2] = [("IC_FS", "fs"), ("IC_GS", "gs")];
+/// TempleOS compiler intrinsics hcc binds like asm labels, as functions without arguments (the
+/// label, then the body that leaves the result in RAX): `_intern IC_FS CTask *Fs();` reads the
+/// current task through the FS segment (FS:0 holds `CTask.addr`, its own address), `Gs()` the
+/// current CPU (`CCPU.addr`) through GS. `GetRSP()` and `GetRBP()` give the caller's registers:
+/// its RSP as it is after the call returns, and its RBP.
+const INTRINSICS: [(&str, &str); 5] = [
+    ("IC_FS", "    xor eax, eax\n    mov rax, qword ptr fs:[rax]\n"),
+    ("IC_GS", "    xor eax, eax\n    mov rax, qword ptr gs:[rax]\n"),
+    ("IC_GET_RSP", "    lea rax, [rbp + 16]\n"),
+    ("IC_GET_RBP", "    mov rax, [rbp]\n"),
+    ("IC_GET_RFLAGS", "    pushfq\n    pop rax\n"),
+];
 
 /// A top-level asm block with 16- or 32-bit code (`USE16`/`USE32`: boot, BIOS calls, other
 /// cores' startup) cannot run in a Linux process: it is neither bound nor compiled.
@@ -3376,7 +3408,7 @@ fn not_64bit(text: &str) -> bool {
 /// The exported labels (`NAME::`) of the top-level asm blocks, and the intrinsics above. Blocks
 /// that are `not_64bit` are left out.
 fn asm_labels(tokens: &[Token]) -> std::collections::HashSet<String> {
-    let mut labels: std::collections::HashSet<String> = SEG_INTRINSICS.iter().map(|(l, _)| l.to_string()).collect();
+    let mut labels: std::collections::HashSet<String> = INTRINSICS.iter().map(|(l, _)| l.to_string()).collect();
     for t in tokens {
         if let Tok::Asm(text) = &t.tok
             && !not_64bit(text)

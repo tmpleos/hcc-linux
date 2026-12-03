@@ -22,8 +22,10 @@ pub struct Func {
     /// Narrowing applied to each parameter on entry, and to the returned value.
     pub param_convs: Vec<Conv>,
     pub ret_conv: Conv,
-    /// Declared with `...`: `params` then counts `argc` and `argv` too, and the caller pops.
+    /// Declared with `...`: `params` then counts `argc` and `argv` too.
     pub variadic: bool,
+    /// The function pops its arguments on return: true unless it is `noargpop`, or `...` without `argpop`.
+    pub pops: bool,
     pub body: Vec<Stmt>,
     /// Number of 8-byte local slots (parameters included).
     pub slots: usize,
@@ -286,11 +288,13 @@ pub enum Expr {
     /// Copy `size` bytes from the address `src` to the address `dst` (whole-class assignment);
     /// the result is `dst`.
     Copy { dst: Box<Expr>, src: Box<Expr>, size: usize },
-    /// A call: the first 6 arguments go in the System V integer argument registers, the rest on the stack.
-    Call { name: String, args: Vec<Expr> },
+    /// A call: the arguments are pushed, last first. `pops`: the callee pops them (TempleOS's
+    /// default; not for a `noargpop` function).
+    Call { name: String, args: Vec<Expr>, pops: bool },
     /// A call to a variadic function: `extra` arguments are pushed on the stack and passed as
-    /// two hidden trailing arguments, their count and the address of the first.
-    CallVar { name: String, args: Vec<Expr>, extra: Vec<Expr> },
+    /// two hidden trailing arguments, their count and the address of the first. `pops`: the
+    /// callee pops all of them (an `argpop` function); otherwise the caller does.
+    CallVar { name: String, args: Vec<Expr>, extra: Vec<Expr>, pops: bool },
     /// Evaluate the first expression for its effect, then yield the second.
     Seq(Box<Expr>, Box<Expr>),
     /// A call through a function pointer.

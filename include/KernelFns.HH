@@ -27,12 +27,9 @@ U0 QueRem(CQue *entry) { CQue *p = entry->last, *n = entry->next; p->next = n; n
 U0 QueInit(CQue *head) { head->next = head; head->last = head; }
 U8 *AStrNew(U8 *buf) { return StrNew(buf); }
 U0 VGAFlush() { }
-I64 CallExtStr(
-	/*argpop*/ U8 *name,...) { return 0; }
+I64 CallExtStr(U8 *name,...) { return 0; }
 CProgress sys_progresses[PROGRESS_BARS_NUM];
-U8 *GetRBP() { return 0; }
 U0 SetRBP(U8 *rbp) { }
-I64 GetRFlags() { return 0; }
 U0 SaveExceptRegs(CExcept *t) { }
 U0 AdamLog(U8 *fmt,...) { }
 U0 TestExcept() { }
@@ -60,7 +57,6 @@ U8 *SYS_IDLE_PT;
 Bool EdLiteFileLine(U8 *fl_file_line, I64 edf_dof_flags=0) { return FALSE; }
 Bool Ed(U8 *link_st, I64 edf_dof_flags=0) { return FALSE; }
 I64 *MemPageTable(U8 *a) {return NULL;}
-U8 *GetRSP() {return 0;}
 I64 _RET;
 U8 *Ui(U8 *buf,I64 *_rip,I64 seg_size=64,I64 *_jmp_dst=NULL,Bool just_ins=FALSE) {return NULL;}
 I64 GetS(U8 *buf,I64 size,Bool allow_ext=TRUE) {return 0;}

@@ -76,9 +76,12 @@ How the pieces fit:
 - hcc compiles HolyC functions with TempleOS's own calling convention: arguments pushed last
   first (the first at `SF_ARG1[RBP]`), popped by the callee (`RET1`), RSI, RDI and R10-R15 kept
   across calls; a `...` function gets its extra arguments and their count and the caller pops
-  them. So TempleOS assembly and HolyC call each other directly, both ways and through function
-  pointers: `_extern _HASH_STR I64 HashStr(U8 *st);` calls the asm label, and TempleOS's
-  `CALL &MemPagTaskAlloc`, `CallInd` and `CallExtNum` call HolyC functions.
+  them. `argpop` and `noargpop` change who pops, as in TempleOS: `CallStkGrow`, an `argpop`
+  `...` function, pops everything itself. So TempleOS assembly and HolyC call each other
+  directly, both ways and through function pointers: `_extern _HASH_STR I64 HashStr(U8 *st);`
+  calls the asm label, and TempleOS's `CALL &MemPagTaskAlloc`, `CallInd`, `CallExtNum` and
+  `CallExtStr` call HolyC functions. The intrinsics `Fs`, `Gs`, `GetRSP`, `GetRBP` and
+  `GetRFlags` are compiled in.
 - [`include/LinuxBoot.HC`](include/LinuxBoot.HC) does the boot work TempleOS's own code relies on.
   It maps TempleOS's fixed area at its address (`SYS_FIXED_AREA`, holding Adam's task and the
   initial FPU state) and, in place of the BIOS memory map, `mmap`s address space for the two

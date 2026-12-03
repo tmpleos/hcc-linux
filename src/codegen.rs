@@ -381,8 +381,18 @@ impl Gen {
             self.emit(&format!("mov {r}, [rbp - {}]", 8 * (f.slots + k + 1)));
         }
         self.emit("leave");
-        let pop = if f.variadic { 0 } else { f.params };
-        self.emit(&if pop == 0 { "ret".to_string() } else { format!("ret {}", 8 * pop) });
+        if f.pops && f.variadic {
+            // `argpop` with `...`: pop the fixed arguments, argc and the argc extra ones.
+            let fixed = f.params - 2;
+            self.emit("pop rcx");
+            self.emit(&format!("mov rdx, [rsp + {}]", 8 * fixed));
+            self.emit(&format!("lea rsp, [rsp + rdx*8 + {}]", 8 * (fixed + 1)));
+            self.emit("jmp rcx");
+        } else if f.pops && f.params > 0 {
+            self.emit(&format!("ret {}", 8 * f.params));
+        } else {
+            self.emit("ret");
+        }
         let body = std::mem::replace(&mut self.text, main_text);
         self.funcs.push_str(&body);
     }
@@ -851,18 +861,22 @@ impl Gen {
                 self.emit("rep movsb");
                 self.emit("mov rax, rdx");
             }
-            Expr::Call { name, args } => {
-                // The callee pops its arguments.
+            Expr::Call { name, args, pops } => {
                 self.push_args(args);
                 self.emit(&format!("call hcf_{name}"));
+                if !pops && !args.is_empty() {
+                    self.emit(&format!("add rsp, {}", 8 * args.len()));
+                }
             }
-            Expr::CallVar { name, args, extra } => {
-                // The extra arguments, their count, then the fixed ones; the caller pops them all.
+            Expr::CallVar { name, args, extra, pops } => {
+                // The extra arguments, their count, then the fixed ones.
                 self.push_args(extra);
                 self.emit(&format!("push {}", extra.len()));
                 self.push_args(args);
                 self.emit(&format!("call hcf_{name}"));
-                self.emit(&format!("add rsp, {}", 8 * (extra.len() + 1 + args.len())));
+                if !pops {
+                    self.emit(&format!("add rsp, {}", 8 * (extra.len() + 1 + args.len())));
+                }
             }
             Expr::Seq(first, last) => {
                 self.expr(first);
