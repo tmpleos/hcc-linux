@@ -3359,6 +3359,15 @@ impl<'a> Parser<'a> {
                     base = (base.0, ty);
                     continue;
                 }
+                // A cast on a memory operand changes the width of the access itself: `b[2](I64) = v`
+                // stores 8 bytes at `&b[2]` (SysGrInit), and reading it loads 8.
+                let int_or_ptr = |ty: &Ty| {
+                    matches!(ty, Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::Ptr(_))
+                };
+                if int_or_ptr(&ty) && int_or_ptr(&base.1) && let Expr::Load { addr, .. } = base.0 {
+                    base = Self::place_of(*addr, ty, false);
+                    continue;
+                }
                 let e = self.coerce(base, &ty, t)?;
                 base = (e, ty);
                 continue;
