@@ -163,6 +163,14 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
         // one, `PUSHFD`/`POPFD` push and pop the 64-bit flags.
         let (mn, ops) = match up.as_str() {
             "RET1" => ("ret".to_string(), ops),
+            // `IMUL2` is the two-operand multiply; with a constant it is `imul r,r,imm`.
+            "IMUL2" if ops.len() == 2 => {
+                let mut ops = ops;
+                if ops[1].parse::<i64>().is_ok() {
+                    ops.insert(1, ops[0].clone());
+                }
+                ("imul".to_string(), ops)
+            }
             // `REP_STOSB`, `REPE_CMPSB`, `REPNE_SCASB`: a prefixed string instruction.
             _ if up.starts_with("REP") && up.contains('_') && ops.is_empty() => (up.to_ascii_lowercase().replacen('_', " ", 1), ops),
             "PUSHFD" => ("pushfq".to_string(), ops),
@@ -617,6 +625,12 @@ mod tests {
         );
         let t = translate("#assert 1==1\n\tADD RSP,((((1<<9))*512))+8\n\tTEST RAX,1<<1|\n1<<2\n", 0, &|_| None).unwrap();
         assert_eq!(t, "    add rsp, 262152\n    test rax, 6\n");
+    }
+
+    #[test]
+    fn imul2() {
+        let t = translate("\tIMUL2\tRAX,80\n\tIMUL2\tRAX,RCX\n", 0, &|_| None).unwrap();
+        assert_eq!(t, "    imul rax, rax, 80\n    imul rax, rcx\n");
     }
 
     #[test]

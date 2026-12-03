@@ -1,0 +1,72 @@
+#!/bin/bash
+# Work in progress: link the runnable Kernel files, BlkDev, the Compiler and all of Adam into one executable and
+# run it. LinuxBoot.HC goes right after the Kernel files, because top-level code runs in file order
+# and BlkDev and Adam need the heap and tasks. Each file's name is printed before its top-level
+# code, so the last one printed is where a crash happened.
+#
+# usage: scripts/imagerun.sh [PROG.HC [-o OUT]]   build (with PROG last) and run, or only build OUT
+# Run after `cargo build`; needs ../TempleOS next to the hcc repo.
+set -u
+prog=${1:+$(realpath "$1")}
+out=; [ "${2:-}" = -o ] && out=$(realpath -m "$3")
+cd "$(dirname "$0")/.."
+T=../TempleOS
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+
+inc() { grep -o '#include "[^"]*"' "$T/$1.HC" | sed 's/#include "//;s/"//;s/\.HC$//;s#^::/Adam/##' | grep -v '\.HH$'; }
+list=()
+for x in $(inc Kernel/BlkDev/MakeBlkDev); do list+=("Kernel/BlkDev/$x"); done
+# The Compiler, before Adam: Adam's start-up lexes at run time (DocInit).
+list+=("../hcc/include/ImageCompiler")
+for x in $(grep -o '#include "[^"]*"' $T/Compiler/Compiler.PRJ | cut -d'"' -f2 | grep -v '/\|\.HH'); do
+  list+=("Compiler/$x")
+done
+for l in $(inc Adam/MakeAdam); do
+  case $l in
+    */Make*) for x in $(inc "Adam/$l"); do list+=("Adam/${l%/*}/$x"); done;;
+    *) list+=("Adam/$l");;
+  esac
+done
+
+join=$(IFS=+; echo "${list[*]}")
+BASE=$(sed -n 's/^CHAIN="\(.*\)"/\1/p' scripts/kernelrun.sh) SRC_DIR=$T STUBS=include/AdamFns.HH \
+  HDRS=$T/Compiler/CompilerA.HH:$T/Adam/Gr/Gr.HH KEEP=$W python3 scripts/try.py "$join" > "$W/try.log"
+grep -q ' OK$' "$W/try.log" || { echo "imagerun: the image does not compile:"; cat "$W/try.log"; exit 1; }
+
+python3 - "$W" "${prog:-}" "${list[@]}" <<'PY' || exit 1
+import sys
+W, prog, *files = sys.argv[1:]
+rd = lambda p: open(p, encoding='latin-1').read()
+# On TempleOS this top-level code runs under the compiler, and HashPublic() reads the current
+# file and line from Fs->last_cc. Give it that much of one.
+CC = '''
+Fs->last_cc=CAlloc(sizeof(CCmpCtrl));
+Fs->last_cc->lex_include_stk=CAlloc(sizeof(CLexFile));
+Fs->last_cc->lex_include_stk->full_name=StrNew("::/Adam/MakeAdam.HC");
+'''
+src, out, pos = rd(f'{W}/t_JOIN.HC'), [], 0
+for n, f in enumerate(files):
+    body = rd(f'../TempleOS/{f}.HC')
+    # try.py pastes the file, or `#include`s it when it has binary data.
+    i = src.find(body.split('\0')[0], pos)
+    if i < 0:
+        i = src.find(f'/TempleOS/{f}.HC"', pos)
+        i = src.rfind('#include', pos, i) if i >= 0 else -1
+    if i < 0:
+        sys.exit(f'imagerun: cannot find {f} in the joined source')
+    out.append(src[pos:i])
+    if n == 0:
+        out.append(rd('include/LinuxBoot.HC') + CC + '\n"[boot done]\\n";\n')
+    out.append(f'"[{f}]\\n";\n')
+    pos = i
+out.append(src[pos:])
+out.append('\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
+open(f'{W}/prog.HC', 'w', encoding='latin-1').write(''.join(out))
+PY
+
+K=$T/Kernel
+./target/debug/hcc build "$W/prog.HC" -o "${out:-$W/image}" -i $K/KernelA.HH -i $T/Compiler/CompilerA.HH -i $T/Adam/Gr/Gr.HH \
+  -i $K/KernelB.HH -i $K/KernelC.HH -i "$W/kf_JOIN.HH" 2>&1 | grep -v ': note: '
+[ "${PIPESTATUS[0]}" = 0 ] || exit 1
+[ -n "$out" ] || timeout 10 "$W/image"
