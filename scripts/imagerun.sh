@@ -84,7 +84,7 @@ U0 LinuxDeclGlbls()
 {
   CLinuxGlbl *g;
   for (g=linux_glbls;g;g=g->next)
-    if (!HashFind(g->name,adam_task->hash_table,HTT_GLBL_VAR) &&
+    if (!HashFind(g->name,adam_task->hash_table,HTT_GLBL_VAR|HTT_FUN) &&
 	  (!*g->class_name || HashFind(g->class_name,adam_task->hash_table,HTT_CLASS)))
       ExePrint("%s",g->decl);
 }''')

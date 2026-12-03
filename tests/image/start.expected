@@ -16,5 +16,8 @@ Make Directory:/Tmp
 registry_version=5.030
 once=1 1
 mouse scale=0.5
+Make Directory:Test2
+Copying B:/Test/A.TXT to B:/Test2/A.TXT
+copied=1
 served=42
 from adam

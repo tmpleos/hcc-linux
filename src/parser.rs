@@ -229,7 +229,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         all.extend(st);
     }
     all.extend(stmts);
-    let globals = if funcs.iter().any(|f| f.name == "LinuxExportGlbl") { p.global_decls() } else { Vec::new() };
+    let globals = if funcs.iter().any(|f| f.name == "LinuxExportGlbl") { p.global_decls().into_iter().chain(p.func_decls(&funcs)).collect() } else { Vec::new() };
     Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals })
 }
 
@@ -244,6 +244,51 @@ struct Sig {
     variadic: bool,
     /// The callee pops the arguments (see `Func::pops`).
     pops: bool,
+}
+
+fn is_ident_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The HolyC name of a primitive type.
+fn prim_name(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::I8 => "I8",
+        Ty::U8 => "U8",
+        Ty::I16 => "I16",
+        Ty::U16 => "U16",
+        Ty::I32 => "I32",
+        Ty::U32 => "U32",
+        Ty::I64 => "I64",
+        Ty::U64 => "U64",
+        Ty::F64 => "F64",
+        _ => unreachable!("not a primitive type"),
+    }
+}
+
+/// HolyC source for a constant default argument.
+fn literal(e: &Expr) -> Option<String> {
+    Some(match e {
+        Expr::Num(n) => n.to_string(),
+        Expr::FNum(b) if f64::from_bits(*b).is_finite() => format!("{:?}", f64::from_bits(*b)),
+        Expr::Neg(e) => format!("-({})", literal(e)?),
+        Expr::Str(s) => {
+            let mut out = String::from("\"");
+            for &c in s.strip_suffix(&[0]).unwrap_or(s) {
+                match c {
+                    b'"' => out += "\\\"",
+                    b'\\' => out += "\\\\",
+                    b'\n' => out += "\\n",
+                    b'\t' => out += "\\t",
+                    b'$' => out += "$$",
+                    b' '..=b'~' => out.push(c as char),
+                    _ => return None,
+                }
+            }
+            out + "\""
+        }
+        _ => return None,
+    })
 }
 
 /// State of the function currently being parsed.
@@ -376,7 +421,6 @@ impl<'a> Parser<'a> {
     /// `(name, class or "", "extern T name[N];")` for each global that HolyC can name, by name.
     /// Function pointers become `U8 *`; arrays of unknown size and unnamed classes are left out.
     fn global_decls(&self) -> Vec<(String, String, String)> {
-        let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         let mut out = Vec::new();
         for (name, v) in &self.scopes[0] {
             if !matches!(&v.loc, Loc::Global(g) if g == name) {
@@ -409,24 +453,83 @@ impl<'a> Parser<'a> {
                     class = &self.classes[*id].name;
                     class
                 }
-                Ty::I8 => "I8",
-                Ty::U8 => "U8",
-                Ty::I16 => "I16",
-                Ty::U16 => "U16",
-                Ty::I32 => "I32",
-                Ty::U32 => "U32",
-                Ty::I64 => "I64",
-                Ty::U64 => "U64",
-                Ty::F64 => "F64",
                 Ty::Func(..) => {
                     stars.push('*');
                     "U8"
                 }
                 Ty::Ptr(_) | Ty::Arr(..) => continue,
+                t => prim_name(t),
             };
-            if ident(base) && ident(name) {
+            if is_ident_name(base) && is_ident_name(name) {
                 out.push((name.clone(), class.to_string(), format!("extern {base} {stars}{name}{dims};")));
             }
+        }
+        out.sort();
+        out
+    }
+
+    /// `(name, return class or "", "extern T name(...);")` for each function run-time code can
+    /// call. Left out: redefined functions (the export is the first definition), a calling
+    /// convention other than the default, and class values, which hcc passes by address and
+    /// TempleOS does not. A default that is not a literal is left out; calls must then give it.
+    fn func_decls(&self, funcs: &[Func]) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for f in funcs {
+            let name = &f.name;
+            let Some(sig) = self.funcs.get(name) else { continue };
+            if !is_ident_name(name) || self.alias.contains_key(name) || sig.pops == sig.variadic {
+                continue;
+            }
+            // `T *`, with the class that must exist for it.
+            let spell = |ty: &Ty| -> Option<(String, String)> {
+                let mut ty = ty;
+                let mut stars = String::new();
+                while let Ty::Ptr(e) = ty {
+                    stars.push('*');
+                    ty = e;
+                }
+                let mut class = String::new();
+                let base = match ty {
+                    Ty::Class(id) if !stars.is_empty() => {
+                        class = self.classes[*id].name.clone();
+                        &class
+                    }
+                    Ty::Class(_) | Ty::Arr(..) | Ty::Ptr(_) => return None,
+                    Ty::Func(..) => {
+                        stars.push('*');
+                        "U8"
+                    }
+                    t => prim_name(t),
+                };
+                is_ident_name(base).then(|| (format!("{base} {stars}"), class.clone()))
+            };
+            let (ret, class) = match &sig.ret {
+                None => ("U0 ".to_string(), String::new()),
+                Some(ty) => match spell(ty) {
+                    Some(r) => r,
+                    None => continue,
+                },
+            };
+            let params: Option<Vec<String>> = sig
+                .param_tys
+                .iter()
+                .zip(&sig.defaults)
+                .enumerate()
+                .map(|(i, (ty, default))| {
+                    // Parameter classes need not exist: any pointer will do.
+                    let ty = match ty {
+                        Ty::Ptr(_) => "U8 *".to_string(),
+                        ty => spell(ty)?.0,
+                    };
+                    let default = default.as_ref().and_then(literal).map_or(String::new(), |d| format!("={d}"));
+                    Some(format!("{ty}_a{i}{default}"))
+                })
+                .collect();
+            let Some(mut params) = params else { continue };
+            if sig.variadic {
+                params.push("...".to_string());
+            }
+            out.push((name.clone(), class, format!("extern {ret}{name}({});", params.join(","))));
         }
         out.sort();
         out

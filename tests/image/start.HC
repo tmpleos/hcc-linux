@@ -35,12 +35,16 @@ LBts(&sys_run_level,RLf_HOME);
 RegInit;
 "registry_version=%5.3f\n",registry_version;
 // Once.HC's and MakeHome.HC's steps. /Home is empty, so "~/HomeLocalize" is the root's copy. The
-// other home files call Adam functions that no header declares, so run-time code cannot yet.
+// other home files do not load yet: HomeWrappers.HC needs Find.HC, whose run-time include leads to
+// heap corruption; HomeKeyPlugIns.HC needs #defines; HomeSys.HC needs the window manager.
 OnceExe;
 "once=%d %d\n",Bt(&sys_run_level,RLf_ONCE_ADAM),Bt(&sys_run_level,RLf_ONCE_USER);
 ms_hard.scale.x=0;
 ExePrint("Cd(\"/Home\");;\n#include \"~/HomeLocalize\"\n");
 "mouse scale=%3.1f\n",ms_hard.scale.x;
+// Functions are declared too, with their default arguments.
+ExePrint("CopyTree(\"B:/Test\",\"B:/Test2\");;");
+"copied=%d\n",FileFind("B:/Test2/A.TXT");
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 U0 ImageProbe(I64)
 {

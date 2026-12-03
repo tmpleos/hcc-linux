@@ -440,7 +440,9 @@ impl Gen {
                 self.expr(&Expr::Call { name: "LinuxExportFun".into(), args, pops: true });
             }
             for (name, class, decl) in std::mem::take(&mut self.glbl_exports) {
-                self.emit(&format!("lea rax, [rip + hc_{name}]"));
+                // A function's declaration ends in `);`; its address is its own symbol.
+                let sym = if decl.ends_with(");") { "hcf_" } else { "hc_" };
+                self.emit(&format!("lea rax, [rip + {sym}{name}]"));
                 self.emit("push rax");
                 for s in [decl, class, name] {
                     self.expr(&Expr::Str(s.into_bytes()));
