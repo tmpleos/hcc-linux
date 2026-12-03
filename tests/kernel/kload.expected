@@ -1,0 +1,7 @@
+Unresolved Reference:LdSym
+import: 1 1
+imm: 12345678 1234
+abs: 1
+heap: 1 0 1
+Unresolved Reference:LdMissing
+main: 1
