@@ -5,3 +5,6 @@ pos 325,237,0 bttns 00 evt 1
 100,50 text 12,6 l 1
 snap 96,48
 clamp 0,479
+set 200,120 hard 200,120
+kept 200,120 l 1 r 0
+evt time 5 12

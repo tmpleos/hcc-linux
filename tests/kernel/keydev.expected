@@ -1,0 +1,9 @@
+captured [abcdgfe]
+replaced [X]
+desc to plain []
+desc to desc dev [y]
+silent []
+Cmd /Test 7
+cb 1 plain shifted irq 1
+cleared 1 1 1 irq 0
+flags 1 1 1 1

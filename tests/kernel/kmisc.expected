@@ -1,0 +1,12 @@
+EndianI64: 8877665544332211
+Endian twice: DEADBEEF 1234
+Ona2Freq: 440.00 880.00 220.00 0.00
+Freq2Ona: 60 72 1 0 0
+Silent: 0 1 1 0
+SysDbg: 0 1 1 0
+SingleUser: 0 1 1 0
+DbgMode: 0 1 1 0
+Raw: 1 1
+Mute: 0 0
+Blink(0): 0
+progress: 0 0

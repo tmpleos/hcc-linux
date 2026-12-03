@@ -28,3 +28,12 @@ MsUpdate(101,53,0,FALSE,FALSE);
 ms_grid.snap=FALSE;
 MsUpdate(-5,100000,0,FALSE,FALSE);
 "clamp %d,%d\n",ms.pos.x,ms.pos.y;
+//MsSet() moves both the screen and the hardware position; omitted values are kept.
+MsSet(200,120);
+"set %d,%d hard %d,%d\n",ms.pos.x,ms.pos.y,ms_hard.pos.x,ms_hard.pos.y;
+MsSet(,,,TRUE);
+"kept %d,%d l %d r %d\n",ms.pos.x,ms.pos.y,ms.lb,ms.rb;
+ms_hard.timestamp=5; kbd.new_key_timestamp=9;
+I64 t1=KbdMsEvtTime;
+ms_hard.timestamp=12;
+"evt time %d %d\n",t1,KbdMsEvtTime;
