@@ -47,5 +47,4 @@ I64 i;
 for (i=-8;i<=8;i++)
   " %d",DayOfWeek(i);
 "\n";
-//Digits 8 and 9 are left out: hcc shifts U64 right as signed (src/ast.rs), so Bcd2Bin gets them wrong.
-"bcd %d %d %d %d\n",Bcd2Bin(0),Bcd2Bin(0x57),Bcd2Bin(0x2026),Bcd2Bin(0x1234567);
+"bcd %d %d %d %d\n",Bcd2Bin(0),Bcd2Bin(0x59),Bcd2Bin(0x2026),Bcd2Bin(0x1234567890);

@@ -1,0 +1,10 @@
+shr 9 0
+div 900000000000000 mod 2
+cmp 1 1 0 0
+signed shr -7 div -7 cmp 0
+mixed 9 1
+compound 9 4800000000000000 4
+array 1 ptr 1
+return 1 neg 1 not 7
+chain 1
+narrow -7

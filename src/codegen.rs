@@ -1046,17 +1046,38 @@ impl Gen {
                     BinOp::BitXor => self.emit("xor rax, rcx"),
                     BinOp::Shl => self.emit("shl rax, cl"),
                     BinOp::Shr => self.emit("sar rax, cl"),
+                    BinOp::UShr => self.emit("shr rax, cl"),
+                    BinOp::UDiv | BinOp::URem => {
+                        self.emit("xor edx, edx");
+                        self.emit("div rcx");
+                        if *op == BinOp::URem {
+                            self.emit("mov rax, rdx");
+                        }
+                    }
                     BinOp::Div => {
                         self.emit("cqo");
                         self.emit("idiv rcx");
                     }
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::ULt
+                    | BinOp::ULe
+                    | BinOp::UGt
+                    | BinOp::UGe => {
                         let cc = match op {
                             BinOp::Eq => "sete",
                             BinOp::Ne => "setne",
                             BinOp::Lt => "setl",
                             BinOp::Le => "setle",
                             BinOp::Gt => "setg",
+                            BinOp::ULt => "setb",
+                            BinOp::ULe => "setbe",
+                            BinOp::UGt => "seta",
+                            BinOp::UGe => "setae",
                             _ => "setge",
                         };
                         self.emit("cmp rax, rcx");

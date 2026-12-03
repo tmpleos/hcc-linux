@@ -57,7 +57,7 @@ impl Conv {
 
 /// A value type. Every variable occupies whole 8-byte slots; narrow types only matter for
 /// loads/stores through pointers and for truncation on assignment.
-/// (`U64` is stored like `I64`: comparisons, division and `>>` on it are still signed.)
+/// (`U64` is stored like `I64`; an operator with a `U64` operand picks the unsigned `BinOp`.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     I8,
@@ -239,11 +239,41 @@ pub enum BinOp {
     BitAnd,
     BitOr,
     BitXor,
-    /// `<<`, and `>>` (arithmetic, as `I64` is signed).
+    /// `<<`, and `>>` (arithmetic).
     Shl,
     Shr,
     /// `` ` ``: integer power (an exponent <= 0 gives 1).
     Pow,
+    /// The forms for a `U64` operand: `/ % >> < <= > >=`.
+    UDiv,
+    URem,
+    UShr,
+    ULt,
+    ULe,
+    UGt,
+    UGe,
+}
+
+impl BinOp {
+    /// The operator to use when an operand is `U64`.
+    pub fn unsigned(self) -> BinOp {
+        match self {
+            BinOp::Div => BinOp::UDiv,
+            BinOp::Rem => BinOp::URem,
+            BinOp::Shr => BinOp::UShr,
+            BinOp::Lt => BinOp::ULt,
+            BinOp::Le => BinOp::ULe,
+            BinOp::Gt => BinOp::UGt,
+            BinOp::Ge => BinOp::UGe,
+            op => op,
+        }
+    }
+
+    /// Whether the result is a truth value, which is signed whatever the operands are.
+    pub fn is_compare(self) -> bool {
+        use BinOp::*;
+        matches!(self, Eq | Ne | Lt | Le | Gt | Ge | ULt | ULe | UGt | UGe)
+    }
 }
 
 /// What an assignment writes to.

@@ -1864,7 +1864,7 @@ impl<'a> Parser<'a> {
         let (e, _) = self.expr_t()?;
         let tail = if let Expr::Seq(_, b) = &e { &**b } else { &e };
         // A comparison statement (`a==b;`) has no effect, but HolyC accepts it.
-        if !matches!(tail, Expr::Set { .. } | Expr::Copy { .. } | Expr::CallPtr { .. } | Expr::Bin(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..)) {
+        if !matches!(tail, Expr::Set { .. } | Expr::Copy { .. } | Expr::CallPtr { .. }) && !matches!(tail, Expr::Bin(op, ..) if op.is_compare()) {
             return Self::err(t, "expected an assignment (`=`, `+=`, `++`, ...) here");
         }
         Ok(Stmt::Expr(e))
@@ -1937,15 +1937,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// An integer operator: unsigned, with a `U64` result, if either operand is `U64`.
+    fn int_bin(op: BinOp, l: Typed, r: Typed) -> Typed {
+        let unsigned = l.1 == Ty::U64 || r.1 == Ty::U64;
+        let op = if unsigned { op.unsigned() } else { op };
+        let ty = if unsigned && !op.is_compare() { Ty::U64 } else { Ty::I64 };
+        (Expr::Bin(op, Box::new(l.0), Box::new(r.0)), ty)
+    }
+
     fn arith(&self, op: BinOp, l: Typed, r: Typed, t: &Token) -> Result<Typed, Error> {
         let (l, r) = (self.prim_value(l), self.prim_value(r));
         if l.1 != Ty::F64 && r.1 != Ty::F64 {
-            return Ok((Expr::Bin(op, Box::new(l.0), Box::new(r.0)), Ty::I64));
+            return Ok(Self::int_bin(op, l, r));
         }
         let Some(f) = Self::fop(op) else {
             // Integer-only operators (`<<`, `&`, ...) take an F64 operand as its integer value.
             let (a, b) = (self.coerce(l, &Ty::I64, t)?, self.coerce(r, &Ty::I64, t)?);
-            return Ok((Expr::Bin(op, Box::new(a), Box::new(b)), Ty::I64));
+            return Ok(Self::int_bin(op, (a, Ty::I64), (b, Ty::I64)));
         };
         // A pointer operand mixed with an F64 counts as its integer value (CPURep.HC `I64 **swaps`:
         // `cr.swaps[i]/(tf-t0)`).
@@ -2102,6 +2110,9 @@ impl<'a> Parser<'a> {
                     BinOp::BitXor => a ^ b,
                     BinOp::Shl if (0..64).contains(&b) => a << b,
                     BinOp::Shr if (0..64).contains(&b) => a >> b,
+                    BinOp::UDiv if b != 0 => (a as u64 / b as u64) as i64,
+                    BinOp::URem if b != 0 => (a as u64 % b as u64) as i64,
+                    BinOp::UShr if (0..64).contains(&b) => (a as u64 >> b) as i64,
                     _ => return None,
                 }
             }
@@ -2962,7 +2973,7 @@ impl<'a> Parser<'a> {
             }
             // `int - ptr` is plain address arithmetic.
             (_, _, Ty::Ptr(_)) => (Expr::Bin(op, Box::new(le), Box::new(re)), Ty::I64),
-            _ => (Expr::Bin(op, Box::new(le), Box::new(re)), Ty::I64),
+            _ => Self::int_bin(op, (le, lt), (re, rt)),
         })
     }
 
@@ -2989,8 +3000,10 @@ impl<'a> Parser<'a> {
             }
             // An F64 operand of an integer-only operator (`<<`, `&`, ...) is used as its integer value.
             let (l, r) = (self.prim_value(lhs), self.prim_value(r));
+            let keep = |ty: &Ty| if *ty == Ty::U64 { Ty::U64 } else { Ty::I64 };
+            let (lt, rt) = (keep(&l.1), keep(&r.1));
             let (a, b) = (self.coerce(l, &Ty::I64, t)?, self.coerce(r, &Ty::I64, t)?);
-            lhs = (Expr::Bin(op, Box::new(a), Box::new(b)), Ty::I64);
+            lhs = Self::int_bin(op, (a, lt), (b, rt));
         }
     }
 
@@ -3050,14 +3063,14 @@ impl<'a> Parser<'a> {
                         Expr::Num(n) => Expr::Num(n.wrapping_neg()),
                         e => Expr::Neg(Box::new(e)),
                     },
-                    Ty::I64,
+                    if ty == Ty::U64 { Ty::U64 } else { Ty::I64 },
                 ))
             }
             Tok::Tilde => {
                 self.next();
                 let v = self.unary()?;
-                let (e, _) = self.prim_value(v);
-                Ok((Expr::Bin(BinOp::BitXor, Box::new(e), Box::new(Expr::Num(-1))), Ty::I64))
+                let (e, ty) = self.prim_value(v);
+                Ok(Self::int_bin(BinOp::BitXor, (e, ty), (Expr::Num(-1), Ty::I64)))
             }
             Tok::Bang => {
                 self.next();
