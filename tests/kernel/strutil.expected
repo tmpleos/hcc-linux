@@ -1,0 +1,10 @@
+PutHex: 1234ABCD 000F
+First: /b.c/d
+Last: /d
+None: 1
+Rem: a/b.c | d
+Rem without marker: '' | a/b.c
+Spaces2Tabs: 13 \ta\tb  c
+Scale down:   x
+Scale up: \t\t    x
+MStrUtil: 'HI THERE'

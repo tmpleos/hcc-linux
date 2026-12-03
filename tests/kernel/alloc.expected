@@ -1,0 +1,8 @@
+Adam heap: 1 1 1
+Zeroed: 0
+AStrNew: adam
+Ident: adam 1 1
+Adam ident: adam 1
+NULL ident: 1
+Aligned: 0 0
+Misaligned: 8
