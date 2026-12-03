@@ -4,15 +4,20 @@
 //! left side, push it, evaluate the right side, then combine.
 //!
 //! Globals are 8-byte `.bss` cells. Functions use `rbp` frames with one 8-byte slot per
-//! local; the first six integer arguments travel in rdi, rsi, rdx, rcx, r8, r9 and the
-//! result comes back in rax (System V registers; stack alignment is not maintained yet
-//! because nothing here calls into libc).
+//! local. Calls follow TempleOS's convention, so HolyC and TempleOS assembly call each other
+//! directly: arguments are pushed last first (the first is at `[rbp + 16]`, TempleOS's
+//! `SF_ARG1`), a function with fixed parameters pops them itself (`ret 8*n`, TempleOS's `RET1`),
+//! and a `...` function is called with the extra arguments, then their count, then the fixed
+//! ones pushed, all popped by the caller. The result comes back in rax. A callee may clobber
+//! rax, rbx, rcx, rdx, r8 and r9 and keeps rsi, rdi and r10-r15, which TempleOS code holds
+//! variables in. Stack alignment is not maintained, as nothing here calls into libc.
 use crate::ast::{BinOp, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
 use std::fmt::Write;
 
 const SYS_WRITE: u32 = 1;
 const SYS_EXIT: u32 = 60;
-const ARG_REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+/// Registers TempleOS callers expect kept that hcc code uses (r12 holds a pointer call's target).
+const SAVED: [&str; 5] = ["rsi", "rdi", "r10", "r11", "r12"];
 
 /// Printing runtime. `_print_num`: rax = value, ecx = base, r9d = flags (1 signed, 2 uppercase,
 /// 4 left-justify, 8 zero-pad), r10d = minimum width. `_print_str`: rax = string, r9d/r10d as above.
@@ -308,8 +313,6 @@ pub fn generate(prog: &Program) -> String {
     for blk in &prog.asm {
         out.push_str(blk);
     }
-    let entries = stack_entries(&out, &prog.funcs);
-    out.push_str(&entries);
     if g.uses_print {
         out.push_str(PRINT_RT);
     }
@@ -320,58 +323,6 @@ pub fn generate(prog: &Program) -> String {
         out.push_str(POW_I64);
     }
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
-    out
-}
-
-/// Stack-argument entries for HolyC functions that TempleOS asm calls (`CALL &Foo` becomes
-/// `call hcs_Foo`). The asm pushes the arguments last first and expects the callee to pop them
-/// (`RET1`) and to keep RSI, RDI and R10-R15, which TempleOS code holds values in; hcc functions
-/// take System V register arguments and keep none of those. `hcs_Foo` moves the arguments into
-/// registers (the seventh and later are pushed again, as hcc expects them), calls `hcf_Foo` with
-/// the stack 16-byte aligned, restores the registers and returns with `ret 8*n`.
-fn stack_entries(text: &str, funcs: &[Func]) -> String {
-    const SAVED: [&str; 8] = ["rsi", "rdi", "r10", "r11", "r12", "r13", "r14", "r15"];
-    let mut names: Vec<&str> = text
-        .match_indices("hcs_")
-        .map(|(i, _)| {
-            let rest = &text[i + 4..];
-            &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())]
-        })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    let mut out = String::new();
-    for name in names {
-        // An unknown name is left undefined, so the assembler reports it.
-        let Some(f) = funcs.iter().find(|f| f.name == name) else { continue };
-        let n = f.params;
-        writeln!(out, "hcs_{name}:\n    push rbp\n    mov rbp, rsp").unwrap();
-        for r in SAVED {
-            writeln!(out, "    push {r}").unwrap();
-        }
-        let extra = n.saturating_sub(ARG_REGS.len());
-        // 8 saved registers keep RSP 16-aligned only if the caller's was; align explicitly.
-        out.push_str("    and rsp, -16\n");
-        if extra % 2 == 1 {
-            out.push_str("    sub rsp, 8\n");
-        }
-        for i in (ARG_REGS.len()..n).rev() {
-            writeln!(out, "    push qword ptr [rbp + {}]", 16 + 8 * i).unwrap();
-        }
-        for (i, reg) in ARG_REGS.iter().enumerate().take(n) {
-            writeln!(out, "    mov {reg}, [rbp + {}]", 16 + 8 * i).unwrap();
-        }
-        writeln!(out, "    call hcf_{name}\n    lea rsp, [rbp - {}]", 8 * SAVED.len()).unwrap();
-        for r in SAVED.iter().rev() {
-            writeln!(out, "    pop {r}").unwrap();
-        }
-        out.push_str("    pop rbp\n");
-        if n == 0 {
-            out.push_str("    ret\n");
-        } else {
-            writeln!(out, "    ret {}", 8 * n).unwrap();
-        }
-    }
     out
 }
 
@@ -387,22 +338,12 @@ impl Gen {
         }
     }
 
-    /// Evaluates call arguments: the seventh and later are pushed (last first) and stay on the
-    /// stack for the callee; the first six end up in registers. Returns the stack-argument count.
-    fn push_args(&mut self, args: &[Expr]) -> usize {
-        let nreg = args.len().min(ARG_REGS.len());
-        for a in args[nreg..].iter().rev() {
+    /// Pushes call arguments, last first.
+    fn push_args(&mut self, args: &[Expr]) {
+        for a in args.iter().rev() {
             self.expr(a);
             self.emit("push rax");
         }
-        for a in &args[..nreg] {
-            self.expr(a);
-            self.emit("push rax");
-        }
-        for reg in ARG_REGS.iter().take(nreg).rev() {
-            self.emit(&format!("pop {reg}"));
-        }
-        args.len() - nreg
     }
 
     fn func(&mut self, f: &Func) {
@@ -412,22 +353,21 @@ impl Gen {
         writeln!(self.text, "hcf_{}:", f.name).unwrap();
         self.emit("push rbp");
         self.emit("mov rbp, rsp");
-        let frame = (f.slots * 8 + 15) & !15;
-        if frame > 0 {
-            self.emit(&format!("sub rsp, {frame}"));
+        // The saved registers sit below the locals.
+        let frame = ((f.slots + SAVED.len()) * 8 + 15) & !15;
+        self.emit(&format!("sub rsp, {frame}"));
+        for (k, r) in SAVED.iter().enumerate() {
+            self.emit(&format!("mov [rbp - {}], {r}", 8 * (f.slots + k + 1)));
         }
-        for (i, reg) in ARG_REGS.iter().enumerate().take(f.params) {
-            if f.param_convs[i] == Conv::I64 {
-                self.emit(&format!("mov [rbp - {}], {reg}", 8 * (i + 1)));
+        // Parameters are copied from the caller's stack into their local slots. A `...` function
+        // ends with `argc` (pushed after the extra arguments) and `argv`, the extras' address.
+        let fixed = if f.variadic { f.params - 1 } else { f.params };
+        for i in 0..f.params {
+            if i < fixed {
+                self.emit(&format!("mov rax, [rbp + {}]", 16 + 8 * i));
             } else {
-                self.emit(&format!("mov rax, {reg}"));
-                self.narrow(f.param_convs[i]);
-                self.emit(&format!("mov [rbp - {}], rax", 8 * (i + 1)));
+                self.emit(&format!("lea rax, [rbp + {}]", 16 + 8 * i));
             }
-        }
-        // Parameters past the sixth arrive on the caller's stack, above the return address.
-        for i in ARG_REGS.len()..f.params {
-            self.emit(&format!("mov rax, [rbp + {}]", 16 + 8 * (i - ARG_REGS.len())));
             if f.param_convs[i] != Conv::I64 {
                 self.narrow(f.param_convs[i]);
             }
@@ -437,8 +377,12 @@ impl Gen {
         self.block(&f.body);
         self.emit("xor eax, eax");
         writeln!(self.text, ".Lret_{}:", f.name).unwrap();
+        for (k, r) in SAVED.iter().enumerate() {
+            self.emit(&format!("mov {r}, [rbp - {}]", 8 * (f.slots + k + 1)));
+        }
         self.emit("leave");
-        self.emit("ret");
+        let pop = if f.variadic { 0 } else { f.params };
+        self.emit(&if pop == 0 { "ret".to_string() } else { format!("ret {}", 8 * pop) });
         let body = std::mem::replace(&mut self.text, main_text);
         self.funcs.push_str(&body);
     }
@@ -879,55 +823,37 @@ impl Gen {
                 self.emit("mov rax, rdx");
             }
             Expr::Call { name, args } => {
-                let nstack = self.push_args(args);
+                // The callee pops its arguments.
+                self.push_args(args);
                 self.emit(&format!("call hcf_{name}"));
-                if nstack > 0 {
-                    self.emit(&format!("add rsp, {}", 8 * nstack));
-                }
             }
             Expr::CallVar { name, args, extra } => {
-                // The extra arguments go on the stack first (last first), so they lie in order
-                // above everything pushed after them. The parameter list is then `args`, `argc`,
-                // `argv`: its first six entries go in registers, the rest on the stack as for
-                // any call. `pushed` counts slots pushed since the extras, to locate them.
-                for a in extra.iter().rev() {
-                    self.expr(a);
-                    self.emit("push rax");
-                }
-                let total = args.len() + 2;
-                let nreg = total.min(ARG_REGS.len());
-                let order = (nreg..total).rev().chain(0..nreg);
-                for (pushed, i) in order.enumerate() {
-                    if i < args.len() {
-                        self.expr(&args[i]);
-                    } else if i == args.len() {
-                        self.emit(&format!("mov rax, {}", extra.len()));
-                    } else {
-                        self.emit(&format!("lea rax, [rsp + {}]", 8 * pushed));
-                    }
-                    self.emit("push rax");
-                }
-                for reg in ARG_REGS.iter().take(nreg).rev() {
-                    self.emit(&format!("pop {reg}"));
-                }
+                // The extra arguments, their count, then the fixed ones; the caller pops them all.
+                self.push_args(extra);
+                self.emit(&format!("push {}", extra.len()));
+                self.push_args(args);
                 self.emit(&format!("call hcf_{name}"));
-                let nstack = extra.len() + total - nreg;
-                if nstack > 0 {
-                    self.emit(&format!("add rsp, {}", 8 * nstack));
-                }
+                self.emit(&format!("add rsp, {}", 8 * (extra.len() + 1 + args.len())));
             }
             Expr::Seq(first, last) => {
                 self.expr(first);
                 self.expr(last);
             }
-            Expr::CallPtr { target, args } => {
+            Expr::CallPtr { target, args, extra } => {
+                // Whether the callee pops the arguments depends on it (a `...` function does
+                // not), so r12, which callees keep, holds the target's slot just above them.
                 self.expr(target);
                 self.emit("push rax");
-                let nstack = self.push_args(args);
-                // The target sits just below the stack arguments.
-                self.emit(&format!("mov r11, [rsp + {}]", 8 * nstack));
-                self.emit("call r11");
-                self.emit(&format!("add rsp, {}", 8 * (nstack + 1)));
+                let mut n = args.len();
+                if let Some(extra) = extra {
+                    self.push_args(extra);
+                    self.emit(&format!("push {}", extra.len()));
+                    n += extra.len() + 1;
+                }
+                self.push_args(args);
+                self.emit(&format!("lea r12, [rsp + {}]", 8 * n));
+                self.emit("call qword ptr [r12]");
+                self.emit("lea rsp, [r12 + 8]");
             }
             Expr::FnAddr(name) => self.emit(&format!("lea rax, [rip + hcf_{name}]")),
             Expr::Neg(inner) => {

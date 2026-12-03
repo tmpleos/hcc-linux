@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="107 test programs" src="https://img.shields.io/badge/test%20programs-107-AA5500?style=flat-square">
+  <img alt="108 test programs" src="https://img.shields.io/badge/test%20programs-108-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -69,12 +69,12 @@ OS -> 103                  ← HashAdd / HashFind on a real CHashTable
 
 How the pieces fit:
 
-- A TempleOS prototype such as `_extern _HASH_STR I64 HashStr(U8 *st);` names an asm label. When
-  the label is in the program, hcc generates a small function that passes the arguments on the
-  stack, where TempleOS assembly expects them (`SF_ARG1[RBP]`, popped by `RET1`), and saves RBX,
-  which TempleOS code may overwrite. The other way, TempleOS assembly's `CALL &MemPagTaskAlloc`
-  goes through a stub that moves the stack arguments into registers and keeps RSI, RDI and
-  R10-R15, which TempleOS code expects to survive a call.
+- hcc compiles HolyC functions with TempleOS's own calling convention: arguments pushed last
+  first (the first at `SF_ARG1[RBP]`), popped by the callee (`RET1`), RSI, RDI and R10-R15 kept
+  across calls; a `...` function gets its extra arguments and their count and the caller pops
+  them. So TempleOS assembly and HolyC call each other directly, both ways and through function
+  pointers: `_extern _HASH_STR I64 HashStr(U8 *st);` calls the asm label, and TempleOS's
+  `CALL &MemPagTaskAlloc`, `CallInd` and `CallExtNum` call HolyC functions.
 - [`include/LinuxBoot.HC`](include/LinuxBoot.HC) does the boot work TempleOS's own code relies on.
   It `mmap`s 4 GB of address space as the heap's block pool, in place of the BIOS memory map, and
   makes a task for it. The FS register points to that task, as `_MALLOC` reads the current task
@@ -147,7 +147,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 107 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all 108 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/kernelrun.sh --test # TempleOS Kernel code run on Linux: tests/kernel/*.HC  (needs ../TempleOS)

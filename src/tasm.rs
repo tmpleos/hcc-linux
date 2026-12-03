@@ -166,9 +166,6 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
             // `REP_STOSB`, `REPE_CMPSB`, `REPNE_SCASB`: a prefixed string instruction.
             _ if up.starts_with("REP") && up.contains('_') && ops.is_empty() => (up.to_ascii_lowercase().replacen('_', " ", 1), ops),
             "PUSHFD" => ("pushfq".to_string(), ops),
-            // `CALL &Foo` passes Foo's arguments on the stack, the TempleOS way: it goes through
-            // `hcs_Foo`, the stack-argument entry codegen makes for Foo (see `stack_entries`).
-            "CALL" if ops.len() == 1 && ops[0].starts_with("hcf_") => ("call".to_string(), vec![ops[0].replacen("hcf_", "hcs_", 1)]),
             // x87: `FSTSW` stores the status word in AX; `FMUL ST0,U64 [m]` is `fmul qword ptr [m]`.
             "FSTSW" if ops.is_empty() => ("fstsw".to_string(), vec!["ax".to_string()]),
             "FADD" | "FSUB" | "FSUBR" | "FMUL" | "FDIV" | "FDIVR" | "FCOM" | "FCOMP" if ops.len() == 2 && ops[0] == "st(0)" && ops[1].contains('[') => {
@@ -628,7 +625,7 @@ mod tests {
         let t = translate("F::\n\tPUSH RBP\n\tMOV RAX,U64 8[RBP]\n@@05:\tJNZ @@05\n\tCALL &Foo\n\tRET\n", 3, &|_| None).unwrap();
         assert_eq!(
             t,
-            ".globl F\nF:\n    push rbp\n    mov rax, qword ptr [rbp + 8]\n.Lasm3_1_05:\n    jnz .Lasm3_1_05\n    call hcs_Foo\n    ret\n"
+            ".globl F\nF:\n    push rbp\n    mov rax, qword ptr [rbp + 8]\n.Lasm3_1_05:\n    jnz .Lasm3_1_05\n    call hcf_Foo\n    ret\n"
         );
     }
 

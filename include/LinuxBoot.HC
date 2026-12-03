@@ -4,10 +4,15 @@
 // rely on.
 
 // A Linux system call from HolyC: number, then up to six arguments. Returns RAX (-errno on error).
+// Keeps RSI, RDI, R10 and R11 (SYSCALL overwrites R11), as TempleOS callers expect.
 asm {
 LINUX_SYSCALL::
 	PUSH	RBP
 	MOV	RBP,RSP
+	PUSH	RSI
+	PUSH	RDI
+	PUSH	R10
+	PUSH	R11
 	MOV	RAX,U64 SF_ARG1[RBP]
 	MOV	RDI,U64 SF_ARG2[RBP]
 	MOV	RSI,U64 SF_ARG3[RBP]
@@ -16,6 +21,10 @@ LINUX_SYSCALL::
 	MOV	R8,U64 SF_ARG6[RBP]
 	MOV	R9,U64 SF_ARG7[RBP]
 	SYSCALL
+	POP	R11
+	POP	R10
+	POP	RDI
+	POP	RSI
 	POP	RBP
 	RET1	56
 }
@@ -59,6 +68,7 @@ LinuxBootHeap;
 U0 LinuxBootTables()
 {
   I64 i,j;
+  ext=CAlloc(EXT_EXTS_NUM*sizeof(U8 *)); //As in KMain.HC: the table CallExtNum() calls through.
   rev_bits_table=CAlloc(256);
   set_bits_table=CAlloc(256);
   for (i=0;i<256;i++)

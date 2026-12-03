@@ -566,16 +566,8 @@ impl<'a> Parser<'a> {
                         if fnptr {
                             self.expect(Tok::RParen, "')' after the function pointer name")?;
                             self.expect(Tok::LParen, "'(' for the function pointer arguments")?;
-                            let mut depth = 1;
-                            while depth > 0 {
-                                match self.next().tok {
-                                    Tok::LParen => depth += 1,
-                                    Tok::RParen => depth -= 1,
-                                    Tok::Eof => return Self::err(mt, "unclosed function pointer arguments"),
-                                    _ => {}
-                                }
-                            }
-                            ty = Ty::Func(Some(Box::new(ty)));
+                            let va = self.skip_fn_params(mt, "unclosed function pointer arguments")?;
+                            ty = Ty::Func(Some(Box::new(ty)), va);
                         }
                         let mut bytes = self.size_of(&ty);
                         let (mut array, mut len) = (false, 0);
@@ -643,16 +635,8 @@ impl<'a> Parser<'a> {
                 if fnptr {
                     self.expect(Tok::RParen, "')' after the function pointer name")?;
                     self.expect(Tok::LParen, "'(' for the function pointer arguments")?;
-                    let mut depth = 1;
-                    while depth > 0 {
-                        match self.next().tok {
-                            Tok::LParen => depth += 1,
-                            Tok::RParen => depth -= 1,
-                            Tok::Eof => return Self::err(mt, "unclosed function pointer arguments"),
-                            _ => {}
-                        }
-                    }
-                    ty = Ty::Func(if is_u0 { None } else { Some(Box::new(ty)) });
+                    let va = self.skip_fn_params(mt, "unclosed function pointer arguments")?;
+                    ty = Ty::Func(if is_u0 { None } else { Some(Box::new(ty)) }, va);
                     // `(**name)` is a pointer to a function pointer.
                     for _ in 1..fn_stars {
                         ty = Ty::Ptr(Box::new(ty));
@@ -821,7 +805,7 @@ impl<'a> Parser<'a> {
     // ---- scopes -------------------------------------------------------------------------
 
     fn is_fnptr(&self, name: &str) -> bool {
-        self.lookup(name).is_some_and(|v| matches!(v.ty, Ty::Func(_)))
+        self.lookup(name).is_some_and(|v| matches!(v.ty, Ty::Func(..)))
     }
 
     /// The symbol a function name refers to here: its latest definition so far.
@@ -1043,16 +1027,8 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(Tok::RParen, "')' after function pointer name")?;
                     self.expect(Tok::LParen, "'(' for function pointer parameters")?;
-                    let mut depth = 1;
-                    while depth > 0 {
-                        match self.next().tok {
-                            Tok::LParen => depth += 1,
-                            Tok::RParen => depth -= 1,
-                            Tok::Eof => return Self::err(self.peek(), "unterminated function pointer parameters"),
-                            _ => {}
-                        }
-                    }
-                    ty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) });
+                    let va = self.skip_fn_params(self.peek(), "unterminated function pointer parameters")?;
+                    ty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) }, va);
                     for _ in 1..stars {
                         ty = Ty::Ptr(Box::new(ty));
                     }
@@ -1147,7 +1123,7 @@ impl<'a> Parser<'a> {
                     _ => {}
                 }
             }
-            return Ok(Func { name: name.clone(), params: 0, returns_value, param_convs: Vec::new(), ret_conv: Conv::I64, body: Vec::new(), slots: 0 });
+            return Ok(Func { name: name.clone(), params: 0, returns_value, param_convs: Vec::new(), ret_conv: Conv::I64, variadic: false, body: Vec::new(), slots: 0 });
         }
         self.defined.insert(name.clone());
         self.cur_name = sym.clone();
@@ -1199,7 +1175,25 @@ impl<'a> Parser<'a> {
         let mut param_convs: Vec<Conv> = names.iter().map(|(_, ty)| ty.conv()).collect();
         param_convs.extend(std::iter::repeat_n(Conv::I64, hidden + 2 * variadic as usize));
         let ret_conv = ret_ty.as_ref().map_or(Conv::I64, Ty::conv);
-        Ok(Func { name: sym, params: names.len() + hidden + 2 * variadic as usize, returns_value, param_convs, ret_conv, body, slots: ctx.slots })
+        Ok(Func { name: sym, params: names.len() + hidden + 2 * variadic as usize, returns_value, param_convs, ret_conv, variadic, body, slots: ctx.slots })
+    }
+
+    /// After a function pointer's `(`: skips its parameters and the closing `)`. Gives the
+    /// number of fixed parameters if the list ends in `...`.
+    fn skip_fn_params(&mut self, at: &Token, msg: &str) -> Result<Option<usize>, Error> {
+        let (mut depth, mut commas, mut va, mut empty) = (1, 0, None, true);
+        while depth > 0 {
+            match self.next().tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => depth -= 1,
+                Tok::Comma if depth == 1 => commas += 1,
+                Tok::Ellipsis if depth == 1 => va = Some(if empty { 0 } else { commas }),
+                Tok::Eof => return Self::err(at, msg),
+                _ => {}
+            }
+            empty = false;
+        }
+        Ok(va)
     }
 
     /// At `_extern SYM ...`: SYM, if this prototype is bound to asm (and not generated yet).
@@ -1208,9 +1202,10 @@ impl<'a> Parser<'a> {
         (self.bound.get(&name) == Some(&sym) && !self.defined.contains(&name) && (!self.prescan || !self.funcs.contains_key(&name))).then_some(sym)
     }
 
-    /// The function behind a bound `_extern SYM T Name(params);`: it pushes the arguments (last
-    /// first, so the first is at `SF_ARG1[RBP]` in the callee), calls SYM and returns its RAX.
-    /// The callee pops the arguments itself (`RET1`); `leave` restores RSP either way.
+    /// The function behind a bound `_extern SYM T Name(params);`: it pushes its arguments again
+    /// (for `...`: the extras, their count, then the fixed ones), calls SYM and returns its RAX,
+    /// narrowed to the return type. hcc and TempleOS share the calling convention, so this only
+    /// adds the narrowing; `leave` restores RSP whether SYM popped the arguments or not.
     #[allow(clippy::too_many_arguments)]
     fn bound_func(
         &mut self,
@@ -1222,8 +1217,8 @@ impl<'a> Parser<'a> {
         ret: Option<Ty>,
         variadic: bool,
     ) -> Result<Func, Error> {
-        if variadic || names.iter().any(|(_, ty)| matches!(ty, Ty::Class(_))) || matches!(ret, Some(Ty::Class(_))) {
-            return Self::err(nt, format!("cannot call asm label {label} for '{name}': class or variadic parameters"));
+        if names.iter().any(|(_, ty)| matches!(ty, Ty::Class(_))) || matches!(ret, Some(Ty::Class(_))) {
+            return Self::err(nt, format!("cannot call asm label {label} for '{name}': class parameters"));
         }
         self.expect(Tok::Semi, "';' after the prototype")?;
         let param_tys: Vec<Ty> = names.iter().map(|(_, ty)| ty.clone()).collect();
@@ -1232,17 +1227,22 @@ impl<'a> Parser<'a> {
         self.funcs.insert(name.to_string(), Sig { params: names.len(), defaults, param_tys: param_tys.clone(), ret, variadic });
         let n = names.len();
         if self.prescan {
-            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, body: Vec::new(), slots: 0 });
+            return Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv, variadic: false, body: Vec::new(), slots: 0 });
         }
         self.defined.insert(name.to_string());
-        // TempleOS code may clobber RBX (a scratch register there); System V callers expect it
-        // preserved, so the thunk keeps it in the slot after the arguments.
-        let mut asm = format!("    mov [rbp - {}], rbx\n", 8 * (n + 1));
+        let mut asm = String::new();
+        if variadic {
+            // argc is in slot n+1, argv in slot n+2 (see `func` in codegen).
+            asm.push_str(&format!(
+                "    mov rcx, [rbp - {c}]\n    mov rdx, [rbp - {v}]\n.Lva_{name}:\n    test rcx, rcx\n    jz .Lvb_{name}\n    dec rcx\n    push qword ptr [rdx + rcx*8]\n    jmp .Lva_{name}\n.Lvb_{name}:\n    push qword ptr [rbp - {c}]\n",
+                c = 8 * (n + 1),
+                v = 8 * (n + 2)
+            ));
+        }
         for i in (0..n).rev() {
             asm.push_str(&format!("    push qword ptr [rbp - {}]\n", 8 * (i + 1)));
         }
         asm.push_str(&format!("    call {label}\n"));
-        asm.push_str(&format!("    mov rbx, [rbp - {}]\n", 8 * (n + 1)));
         asm.push_str(match ret_conv {
             Conv::I8 => "    movsx rax, al\n",
             Conv::U8 => "    movzx eax, al\n",
@@ -1253,8 +1253,10 @@ impl<'a> Parser<'a> {
             Conv::I64 => "",
         });
         asm.push_str(&format!("    jmp .Lret_{name}\n"));
-        let param_convs = param_tys.iter().map(Ty::conv).collect();
-        Ok(Func { name: name.to_string(), params: n, returns_value, param_convs, ret_conv, body: vec![Stmt::Asm(asm)], slots: n + 1 })
+        let mut param_convs: Vec<Conv> = param_tys.iter().map(Ty::conv).collect();
+        let params = n + 2 * variadic as usize;
+        param_convs.resize(params, Conv::I64);
+        Ok(Func { name: name.to_string(), params, returns_value, param_convs, ret_conv, variadic, body: vec![Stmt::Asm(asm)], slots: params })
     }
 
     fn call(&mut self) -> Result<Expr, Error> {
@@ -2318,16 +2320,8 @@ impl<'a> Parser<'a> {
             }
             self.expect(Tok::RParen, "')' after function pointer name")?;
             self.expect(Tok::LParen, "'(' for function pointer parameters")?;
-            let mut depth = 1;
-            while depth > 0 {
-                match self.next().tok {
-                    Tok::LParen => depth += 1,
-                    Tok::RParen => depth -= 1,
-                    Tok::Eof => return Self::err(self.peek(), "unterminated function pointer parameters"),
-                    _ => {}
-                }
-            }
-            let mut fty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) });
+            let va = self.skip_fn_params(self.peek(), "unterminated function pointer parameters")?;
+            let mut fty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) }, va);
             for _ in 0..extra {
                 fty = Ty::Ptr(Box::new(fty));
             }
@@ -3025,7 +3019,7 @@ impl<'a> Parser<'a> {
             Tok::Star => {
                 self.next();
                 let (e, ty) = self.unary()?;
-                if matches!(ty, Ty::Func(_)) {
+                if matches!(ty, Ty::Func(..)) {
                     return Ok((e, ty));
                 }
                 let elem = match ty {
@@ -3046,9 +3040,10 @@ impl<'a> Parser<'a> {
                     && let Some(sig) = self.funcs.get(n)
                 {
                     let ret = sig.ret.clone().map(Box::new);
+                    let va = sig.variadic.then_some(sig.params);
                     let n = self.sym(n);
                     self.next();
-                    return Ok((Expr::FnAddr(n), Ty::Func(ret)));
+                    return Ok((Expr::FnAddr(n), Ty::Func(ret, va)));
                 }
                 let (e, ty) = self.unary()?;
                 if matches!(ty, Ty::Class(_)) {
@@ -3094,7 +3089,7 @@ impl<'a> Parser<'a> {
                 base = (e, ty);
                 continue;
             }
-            if self.peek().tok == Tok::LParen && matches!(base.1, Ty::Func(_)) {
+            if self.peek().tok == Tok::LParen && matches!(base.1, Ty::Func(..)) {
                 self.next();
                 let mut args = Vec::new();
                 if self.peek().tok != Tok::RParen {
@@ -3108,9 +3103,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(Tok::RParen, "')' after arguments")?;
-                let Ty::Func(ret) = base.1 else { unreachable!() };
+                let Ty::Func(ret, va) = base.1 else { unreachable!() };
                 let rty = ret.map(|b| *b).unwrap_or(Ty::I64);
-                base = (Expr::CallPtr { target: Box::new(base.0), args }, rty);
+                let extra = va.map(|k| args.split_off(k.min(args.len())));
+                base = (Expr::CallPtr { target: Box::new(base.0), args, extra }, rty);
                 continue;
             }
             if !matches!(self.peek().tok, Tok::LBracket | Tok::Dot | Tok::Arrow) {
@@ -3382,7 +3378,7 @@ fn asm_labels(tokens: &[Token]) -> std::collections::HashSet<String> {
 }
 
 /// At `tokens[i]`: `_extern SYM T Name(params);` gives (SYM, Name). Variables (`T (*fp)(...)` too)
-/// and variadic prototypes (their asm takes arguments differently) give `None`.
+/// give `None`.
 fn extern_proto(tokens: &[Token], i: usize) -> Option<(String, String)> {
     let (Tok::Ident(kw), Some(Tok::Ident(sym))) = (&tokens.get(i)?.tok, tokens.get(i + 1).map(|t| &t.tok)) else { return None };
     if kw != "_extern" {
@@ -3390,7 +3386,7 @@ fn extern_proto(tokens: &[Token], i: usize) -> Option<(String, String)> {
     }
     let decl: Vec<&Token> = tokens[i + 2..].iter().take_while(|t| !matches!(t.tok, Tok::Semi | Tok::LBrace | Tok::Eof)).collect();
     let p = decl.iter().position(|t| t.tok == Tok::LParen)?;
-    if decl.get(p + 1).is_some_and(|t| t.tok == Tok::Star) || decl.iter().any(|t| t.tok == Tok::Ellipsis) {
+    if decl.get(p + 1).is_some_and(|t| t.tok == Tok::Star) {
         return None;
     }
     // The name is the identifier right before the first `(`.

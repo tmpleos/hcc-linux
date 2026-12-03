@@ -22,6 +22,8 @@ pub struct Func {
     /// Narrowing applied to each parameter on entry, and to the returned value.
     pub param_convs: Vec<Conv>,
     pub ret_conv: Conv,
+    /// Declared with `...`: `params` then counts `argc` and `argv` too, and the caller pops.
+    pub variadic: bool,
     pub body: Vec<Stmt>,
     /// Number of 8-byte local slots (parameters included).
     pub slots: usize,
@@ -70,7 +72,9 @@ pub enum Ty {
     Class(usize),
     Ptr(Box<Ty>),
     /// A pointer to a function returning this type (`None` = U0), from `I64 (*fp)(...)`.
-    Func(Option<Box<Ty>>),
+    /// A function pointer: its return type (`None` for U0) and, for a `...` function, the number
+    /// of fixed parameters (a call then pushes the argument count, as for a direct call).
+    Func(Option<Box<Ty>>, Option<usize>),
     /// `n` elements of a type, laid out contiguously: the row type of a multi-dimensional array
     /// (`I64 a[2][3]` is a `Ptr(Arr(I64, 3))`). As a value it decays to a pointer to its first element.
     Arr(Box<Ty>, usize),
@@ -100,7 +104,7 @@ impl Ty {
             Ty::U16 => Conv::U16,
             Ty::I32 => Conv::I32,
             Ty::U32 => Conv::U32,
-            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Class(_) | Ty::Ptr(_) | Ty::Func(_) | Ty::Arr(..) => Conv::I64,
+            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Class(_) | Ty::Ptr(_) | Ty::Func(..) | Ty::Arr(..) => Conv::I64,
         }
     }
 
@@ -290,7 +294,9 @@ pub enum Expr {
     /// Evaluate the first expression for its effect, then yield the second.
     Seq(Box<Expr>, Box<Expr>),
     /// A call through a function pointer.
-    CallPtr { target: Box<Expr>, args: Vec<Expr> },
+    /// A call through a function pointer; `extra` holds the arguments past the fixed ones when
+    /// the pointer's type ends in `...`.
+    CallPtr { target: Box<Expr>, args: Vec<Expr>, extra: Option<Vec<Expr>> },
     /// `&Name`: the address of a function.
     FnAddr(String),
 }

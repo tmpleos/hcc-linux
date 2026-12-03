@@ -1,0 +1,5 @@
+CallInd 3 args: 123
+pointer call: 456
+variadic pointer call: 60
+direct variadic: 8
+CallExtNum: 789
