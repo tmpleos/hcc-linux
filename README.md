@@ -55,8 +55,8 @@ lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `
 queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). `Print` goes
 through TempleOS's StdOut devices (`KeyDev.HC`) to Linux's stdout. Tests also run the
 loader's patch passes, `DEFINE` lists (`KDefine.HC`), symbol lookup from a code address (`FunSeg.HC`), and the
-keyboard and mouse decoding, without the hardware. The display, editor, paging and PCI BIOS files link in too, but no
-test runs them yet. The code that runs includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
+keyboard and mouse decoding and the text-mode raw screen output (`Display.HC`), without the hardware. The editor, paging
+and PCI BIOS files link in too, but no test runs them yet. The code that runs includes their hand-written TempleOS assembly: the task switch in `Sched.HC`, `MAlloc` / `Free`
 in `Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
 vectors), the hash-table search in `KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in
 `Compress.HC`. `Spawn` starts tasks, `Yield` switches between them round-robin, `Sleep` idles the
@@ -157,7 +157,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ```
  .HC ──► lexer ──► parser ──► codegen ──► asm ──► ELF
          CP437,    AST,       x86-64      own        static, 3 segments
-         #define,  types,     Intel       assembler  .text / .data   / .bss
+         #define,  types,     Intel       assembler  .text / .data / .bss
          DolDoc    scopes     syntax      + fix-ups  no libc
 ```
 

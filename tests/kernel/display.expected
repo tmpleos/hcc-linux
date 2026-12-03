@@ -1,0 +1,27 @@
+|ab      |
+|c       |
+|df......|
+col 18
+attr 0F
+|xy$z....|
+|........|
+|........|
+col 4
+|x$FG$y..|
+|........|
+|........|
+col 6
+|two     |
+|three   |
+|four....|
+col 20
+|four    |
+|two     |
+|three   |
+col 28
+win 10,4 pix 16..95,8..39 80x32
+in 1 0 1 0
+border 1 0
+no border 0
+hidden 0
+flush 1
