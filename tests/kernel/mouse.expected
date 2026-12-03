@@ -1,0 +1,7 @@
+pos 330,235,0 bttns 00 evt 1
+pos 325,237,0 bttns 10 evt 1
+pos 325,237,1 bttns 01 evt 1
+pos 325,237,0 bttns 00 evt 1
+100,50 text 12,6 l 1
+snap 96,48
+clamp 0,479
