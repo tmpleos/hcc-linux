@@ -5,6 +5,7 @@ dir=1
 read=hello size=6
 exe=14
 adam=30
+gr=512
 glbl=13
 glbl seen=5
 typed=42

@@ -102,6 +102,17 @@ defs = [m.group(0).rstrip() for f in adam + [f for f in files if f.startswith('A
         if not m.group(0).rstrip().endswith('\\')]
 out.append('\nU0 LinuxDeclDefines()\n{\n'
            + ''.join(f'  ExePrint("%s\\n","{lit(d.strip())}");\n' for d in defs) + '}\n')
+# Likewise the classes that Adam's .HC files define along with a global (`class CGrGlbls {...} gr;`):
+# no header has them, and LinuxDeclGlbls() leaves out a global whose class is unknown.
+classes = []
+for f in files:
+    if f.startswith('Adam/'):
+        body = re.sub(r'//.*|(?m:^[ \t]*#define.*$)', '', rd(f'../TempleOS/{f}.HC').split('\0')[0])
+        classes += re.findall(r'(?ms)^(?:public[ \t]+)?class[ \t]+(\w+)\s*(\{(?:(?!^\}).)*^\})[ \t]*\**\w', body)
+out.append('\nU0 LinuxDeclClasses()\n{\n'
+           + ''.join(f'  if (!HashFind("{n}",adam_task->hash_table,HTT_CLASS))\n'
+                     f'    ExePrint("%s\\n","' + lit(f'class {n} {b};').replace('\n', '\\n') + '");\n'
+                     for n, b in classes) + '}\n')
 text = ''.join(out)
 # hcc takes default arguments from the definition; TempleOS callers compile against the headers.
 # Where the two differ and it matters, give the definition the header's: without CompilerB.HH's

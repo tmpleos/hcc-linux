@@ -55,9 +55,20 @@ U0 LinuxBootDrv()
   //HomeWrappers.HC, HomeKeyPlugIns.HC and the Find() the wrappers call.
   DirMk("B:/Adam/Opt");
   DirMk("B:/Adam/Opt/Utils");
-  LinuxCopyFile("@TEMPLEOS@/Adam/Opt/Utils/Find.HC","B:/Adam/Opt/Utils/Find.HC");
   LinuxCopyFile("@TEMPLEOS@/HomeWrappers.HC","B:/HomeWrappers.HC");
   LinuxCopyFile("@TEMPLEOS@/HomeKeyPlugIns.HC","B:/HomeKeyPlugIns.HC");
+  //MakeUtils.HC.
+  U8 *utils="MakeUtils\0Diff\0Find\0HeapLog\0LineRep\0LinkChk\0MemRep\0Merge\0Profiler\0"
+	"StrUtils\0DocUtils\0ToDolDoc\0ToTXT\0TOS\0",*src,*dst;
+  for (;*utils;utils+=StrLen(utils)+1) {
+    src=MStrPrint("@TEMPLEOS@/Adam/Opt/Utils/%s.HC",utils);
+    dst=MStrPrint("B:/Adam/Opt/Utils/%s.HC",utils);
+    LinuxCopyFile(src,dst);
+    Free(src);
+    Free(dst);
+  }
+  DirMk("B:/Adam/Gr");
+  LinuxCopyFile("@TEMPLEOS@/Adam/Gr/Gr.HH","B:/Adam/Gr/Gr.HH");
   //The headers StartOS.HC includes, for the run-time compiler.
   DirMk("B:/Kernel");
   DirMk("B:/Compiler");

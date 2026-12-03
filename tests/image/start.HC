@@ -16,9 +16,12 @@ st=FileRead("B:/Test/A.TXT",&size);
 ExePrint("#include \"/Kernel/KernelA.HH\"\n#include \"/Compiler/CompilerA.HH\"\n"
       "#include \"/Kernel/KernelB.HH\"\n#include \"/Kernel/KernelC.HH\"\n"
       "#include \"/Compiler/CompilerB.HH\"\n");
+ExePrint("#include \"/Adam/Gr/Gr.HH\"\n");
 // Adam's own globals, with their types.
-LinuxDeclGlbls;
 LinuxDeclDefines;
+LinuxDeclClasses;
+LinuxDeclGlbls;
+"gr=%d\n",ExePrint("sizeof(gr.pen_brushes);");
 "glbl=%d\n",ExePrint("sys_msg_flags[0]=5;sizeof(sys_msg_flags)+sys_msg_flags[0];");
 "glbl seen=%d\n",sys_msg_flags[0];
 "typed=%d\n",ExePrint("I64 x=6;x*7;");
@@ -29,6 +32,7 @@ ExePrint("F64 r=Sqrt(16.0)+Abs(-2.5);\"%%5.2f\\n\",r;");
 // The rest of the boot that needs no hardware (the window manager is left out), ending in server
 // mode; another task has Adam compile and print.
 LBts(&sys_run_level,RLf_COMPILER);
+LBts(&sys_run_level,RLf_DOC); //As MakeAdam.HC: #include reads files as DolDocs.
 HomeSet("/Home");
 DirMk("/Home");
 DirMk("/Tmp");
