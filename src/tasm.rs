@@ -41,9 +41,30 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
         // An operand list or expression may continue on the next line after `,` or a binary operator.
         open = joined.ends_with([',', '|', '&', '+']);
     }
+    // `#if COND` ... `#else` ... `#endif` inside the block (MAllocFree's `#if _CFG_HEAP_DBG`): one
+    // entry per open `#if`, true while its lines are kept.
+    let mut cond: Vec<bool> = Vec::new();
     for (n, raw) in lines.iter().map(|(n, r)| (*n, r.as_str())) {
         let err = |m: String| format!("asm line {}: {m}", n + 1);
         let mut line = raw.split("//").next().unwrap_or("").trim().trim_end_matches(';').trim_end();
+        let outer = cond.iter().all(|&c| c);
+        if let Some(e) = line.strip_prefix("#if").filter(|e| e.starts_with(char::is_whitespace)) {
+            let v = eval(e.trim(), resolve).map_err(|m| err(format!("bad #if '{}': {m}", e.trim())))?;
+            cond.push(v.sym.is_none() && v.add != 0);
+            continue;
+        }
+        if line == "#else" {
+            let c = cond.last_mut().ok_or_else(|| err("#else without #if".into()))?;
+            *c = !*c;
+            continue;
+        }
+        if line == "#endif" {
+            cond.pop().ok_or_else(|| err("#endif without #if".into()))?;
+            continue;
+        }
+        if !outer {
+            continue;
+        }
         // `#assert` is a compile-time check, not an instruction.
         if line.starts_with("#assert") {
             continue;
@@ -145,6 +166,9 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
             // `REP_STOSB`, `REPE_CMPSB`, `REPNE_SCASB`: a prefixed string instruction.
             _ if up.starts_with("REP") && up.contains('_') && ops.is_empty() => (up.to_ascii_lowercase().replacen('_', " ", 1), ops),
             "PUSHFD" => ("pushfq".to_string(), ops),
+            // `CALL &Foo` passes Foo's arguments on the stack, the TempleOS way: it goes through
+            // `hcs_Foo`, the stack-argument entry codegen makes for Foo (see `stack_entries`).
+            "CALL" if ops.len() == 1 && ops[0].starts_with("hcf_") => ("call".to_string(), vec![ops[0].replacen("hcf_", "hcs_", 1)]),
             // x87: `FSTSW` stores the status word in AX; `FMUL ST0,U64 [m]` is `fmul qword ptr [m]`.
             "FSTSW" if ops.is_empty() => ("fstsw".to_string(), vec!["ax".to_string()]),
             "FADD" | "FSUB" | "FSUBR" | "FMUL" | "FDIV" | "FDIVR" | "FCOM" | "FCOMP" if ops.len() == 2 && ops[0] == "st(0)" && ops[1].contains('[') => {
@@ -161,6 +185,9 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
         } else {
             out.push_str(&format!("    {mn} {}\n", ops.join(", ")));
         }
+    }
+    if !cond.is_empty() {
+        return Err("#if without #endif".into());
     }
     Ok(out)
 }
@@ -339,7 +366,7 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
             if total.sym.is_some() || sg < 0 {
                 return Err("only one positive symbol is supported".into());
             }
-            total.sym = Some(format!("hcf_{name}"));
+            total.sym = Some(fn_sym(name));
         } else if is_ident(t) {
             if total.sym.is_some() || sg < 0 {
                 return Err("only one positive symbol is supported".into());
@@ -400,6 +427,12 @@ fn strip_block_comments(text: &str) -> String {
         }
     }
     out
+}
+
+/// The symbol of HolyC function `name`. The kernel's `throw()` is compiled as `_throw_fn`, since
+/// `throw` is the built-in statement (see the parser).
+fn fn_sym(name: &str) -> String {
+    format!("hcf_{}", if name == "throw" { "_throw_fn" } else { name })
 }
 
 fn is_ident(s: &str) -> bool {
@@ -545,7 +578,7 @@ fn operand(o: &str, blk: usize, scope: usize, resolve: Resolver) -> Result<Strin
         return Ok(n.to_string());
     }
     if let Some(name) = body.strip_prefix('&') {
-        return Ok(format!("hcf_{name}"));
+        return Ok(fn_sym(name));
     }
     if let Some(num) = body.strip_prefix("@@") {
         return Ok(format!(".Lasm{blk}_{scope}_{num}"));
@@ -569,6 +602,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn if_else_endif() {
+        let t = translate("#if 0\n\tNOP\n#if 1\n\tHLT\n#endif\n#else\n\tRET\n#endif\n#if 2-1\n\tLEAVE\n#endif\n", 0, &|_| None).unwrap();
+        assert_eq!(t, "    ret\n    leave\n");
+        assert!(translate("#if 1\n\tRET\n", 0, &|_| None).is_err());
+        assert!(translate("#endif\n", 0, &|_| None).is_err());
+    }
+
+    #[test]
     fn bitwise_constants_ret1_and_block_comments() {
         let t = translate("/* U0 F()\n{ x=a*b; } */\nG::\n\tAND EBX,~0xFF000000&0xFFFFFFFF\n\tOR EAX,1|6^2\n\tRET1 8 // done\n", 0, &|_| None).unwrap();
         assert_eq!(t, ".globl G\nG:\n    and ebx, 16777215\n    or eax, 5\n    ret 8\n");
@@ -587,7 +628,7 @@ mod tests {
         let t = translate("F::\n\tPUSH RBP\n\tMOV RAX,U64 8[RBP]\n@@05:\tJNZ @@05\n\tCALL &Foo\n\tRET\n", 3, &|_| None).unwrap();
         assert_eq!(
             t,
-            ".globl F\nF:\n    push rbp\n    mov rax, qword ptr [rbp + 8]\n.Lasm3_1_05:\n    jnz .Lasm3_1_05\n    call hcf_Foo\n    ret\n"
+            ".globl F\nF:\n    push rbp\n    mov rax, qword ptr [rbp + 8]\n.Lasm3_1_05:\n    jnz .Lasm3_1_05\n    call hcs_Foo\n    ret\n"
         );
     }
 

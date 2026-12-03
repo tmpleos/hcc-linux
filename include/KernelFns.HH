@@ -12,6 +12,7 @@ U8 *FileRead(U8 *filename, I64 *_size=NULL, I64 *_attr=NULL) { return NULL; }
 U8 *DefineSub(I64 sub, U8 *dname) { return NULL; }
 U0 StrPrintFunSeg(U8 *buf, I64 addr, I64 field_len, I64 flags) { }
 U0 PutS(U8 *st) { "%s", st; }
+U0 throw(I64 ch=0,Bool no_log=FALSE) { no_log=no_log; throw(ch); }
 U0 PutChars(U64 ch) { U8 buf[9]; I64 i = 0; while (ch) { buf[i++] = ch & 255; ch >>= 8; } buf[i] = 0; "%s", buf; }
 I64 Caller(I64 num=1) { return 0; }
 I64 DefineMatch(U8 *needle, U8 *haystack_lst_dname, I64 flags=0) { return -1; }

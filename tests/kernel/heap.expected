@@ -1,0 +1,11 @@
+size=16 heap=1 task=1
+reused=1
+distinct=1
+zeroed=1
+big=1 last=7
+big reused=1
+aligned=0 size=368
+used same=1
+stress=1
+TempleOS heap
+caught OutMem

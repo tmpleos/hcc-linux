@@ -308,6 +308,8 @@ pub fn generate(prog: &Program) -> String {
     for blk in &prog.asm {
         out.push_str(blk);
     }
+    let entries = stack_entries(&out, &prog.funcs);
+    out.push_str(&entries);
     if g.uses_print {
         out.push_str(PRINT_RT);
     }
@@ -318,6 +320,58 @@ pub fn generate(prog: &Program) -> String {
         out.push_str(POW_I64);
     }
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+    out
+}
+
+/// Stack-argument entries for HolyC functions that TempleOS asm calls (`CALL &Foo` becomes
+/// `call hcs_Foo`). The asm pushes the arguments last first and expects the callee to pop them
+/// (`RET1`) and to keep RSI, RDI and R10-R15, which TempleOS code holds values in; hcc functions
+/// take System V register arguments and keep none of those. `hcs_Foo` moves the arguments into
+/// registers (the seventh and later are pushed again, as hcc expects them), calls `hcf_Foo` with
+/// the stack 16-byte aligned, restores the registers and returns with `ret 8*n`.
+fn stack_entries(text: &str, funcs: &[Func]) -> String {
+    const SAVED: [&str; 8] = ["rsi", "rdi", "r10", "r11", "r12", "r13", "r14", "r15"];
+    let mut names: Vec<&str> = text
+        .match_indices("hcs_")
+        .map(|(i, _)| {
+            let rest = &text[i + 4..];
+            &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())]
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut out = String::new();
+    for name in names {
+        // An unknown name is left undefined, so the assembler reports it.
+        let Some(f) = funcs.iter().find(|f| f.name == name) else { continue };
+        let n = f.params;
+        writeln!(out, "hcs_{name}:\n    push rbp\n    mov rbp, rsp").unwrap();
+        for r in SAVED {
+            writeln!(out, "    push {r}").unwrap();
+        }
+        let extra = n.saturating_sub(ARG_REGS.len());
+        // 8 saved registers keep RSP 16-aligned only if the caller's was; align explicitly.
+        out.push_str("    and rsp, -16\n");
+        if extra % 2 == 1 {
+            out.push_str("    sub rsp, 8\n");
+        }
+        for i in (ARG_REGS.len()..n).rev() {
+            writeln!(out, "    push qword ptr [rbp + {}]", 16 + 8 * i).unwrap();
+        }
+        for (i, reg) in ARG_REGS.iter().enumerate().take(n) {
+            writeln!(out, "    mov {reg}, [rbp + {}]", 16 + 8 * i).unwrap();
+        }
+        writeln!(out, "    call hcf_{name}\n    lea rsp, [rbp - {}]", 8 * SAVED.len()).unwrap();
+        for r in SAVED.iter().rev() {
+            writeln!(out, "    pop {r}").unwrap();
+        }
+        out.push_str("    pop rbp\n");
+        if n == 0 {
+            out.push_str("    ret\n");
+        } else {
+            writeln!(out, "    ret {}", 8 * n).unwrap();
+        }
+    }
     out
 }
 

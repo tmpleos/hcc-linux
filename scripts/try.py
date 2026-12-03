@@ -81,11 +81,16 @@ def run(f, S):
         elif l.startswith('}'):
             skip = False
     stubs = kept
+    # Functions the base chain defines (Mem/MAllocFree.HC's MAllocAligned, ...): their stubs must
+    # not be compiled, or code before the definition (and asm's `CALL &Name`) would bind to them.
+    btxt = re.sub(r'^asm\s*\{.*?^\}', ' ', ''.join(rd(f'{K}/{x}.HC') for x in BASE if x != f), flags=re.M | re.S)
+    btxt = re.sub(r'^(?:public\s+)?(?:_extern|extern|import)\b[^;{]*;', ' ', btxt, flags=re.M)
+    own_base = set(re.findall(r'^\w[\w *]*?\b(\w+)\(', btxt, re.M)) - own
     def proto(l):
         # A stub for a function the unit defines becomes a prototype so earlier calls resolve.
-        for n in own:
+        for n in own | own_base:
             if re.match(r'^[\w *]+\b' + n + r'\(.*\{.*\}\s*$', l):
-                return 'extern ' + re.sub(r'\)\s*\{.*\}\s*$', ');', l) if len(fs) > 1 else None
+                return 'extern ' + re.sub(r'\)\s*\{.*\}\s*$', ');', l) if len(fs) > 1 or n in own_base else None
         return l
     out = [x for x in map(proto, stubs) if x is not None]
     pre = ''.join(x + '\n' for x in out if x.startswith('extern ') and '(' in x)

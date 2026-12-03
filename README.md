@@ -50,11 +50,12 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 ## TempleOS code runs
 
-The hardware-free part of the Kernel links into a Linux executable and runs: **15 files, 5,400
-lines** (strings, `StrPrint`, math, dates, hash tables, queues and FIFOs, LZW compression,
-sorting). That includes their hand-written TempleOS assembly: the x87 floating point in
-`KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D vectors), the hash-table search in `KHashA.HC`, the
-bit fields in `KUtils.HC` and the LZW table in `Compress.HC`.
+The hardware-free part of the Kernel links into a Linux executable and runs: **19 files, 6,100
+lines** (the heap, strings, `StrPrint`, math, dates, hash tables, queues and FIFOs, LZW
+compression, sorting). That includes their hand-written TempleOS assembly: `MAlloc` / `Free` in
+`Mem/MAllocFree.HC`, the x87 floating point in `KMathA.HC` (`Pow`, `Exp`, `Ln`, rounding, 3D
+vectors), the hash-table search in `KHashA.HC`, the bit fields in `KUtils.HC` and the LZW table in
+`Compress.HC`.
 
 ```sh
 scripts/kernelrun.sh tests/kernel/hash.HC   # your program + the Kernel files, built and run
@@ -71,9 +72,14 @@ How the pieces fit:
 - A TempleOS prototype such as `_extern _HASH_STR I64 HashStr(U8 *st);` names an asm label. When
   the label is in the program, hcc generates a small function that passes the arguments on the
   stack, where TempleOS assembly expects them (`SF_ARG1[RBP]`, popped by `RET1`), and saves RBX,
-  which TempleOS code may overwrite.
-- [`include/LinuxBoot.HC`](include/LinuxBoot.HC) repeats the table setup TempleOS does at boot
-  (`SysGlblsInit`): bit-count tables, the powers of ten used by `%f`, the memory limit.
+  which TempleOS code may overwrite. The other way, TempleOS assembly's `CALL &MemPagTaskAlloc`
+  goes through a stub that moves the stack arguments into registers and keeps RSI, RDI and
+  R10-R15, which TempleOS code expects to survive a call.
+- [`include/LinuxBoot.HC`](include/LinuxBoot.HC) does the boot work TempleOS's own code relies on.
+  It `mmap`s 4 GB of address space as the heap's block pool, in place of the BIOS memory map, and
+  makes a task for it. The FS register points to that task, as `_MALLOC` reads the current task
+  through FS. It also repeats `SysGlblsInit`'s tables: bit counts, the powers of ten used by `%f`,
+  the memory limit.
 - `CLI` / `STI` are dropped (a Linux process may not run them). When a function exists both in
   TempleOS assembly and in hcc's runtime (`MemCpy`, `StrLen`, `Pow`, `Round`, …), the TempleOS
   version is used.
@@ -156,7 +162,7 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] HolyC language core, classes, floats, exceptions, `asm { }`
 - [x] Built-in assembler and ELF writer
 - [x] TempleOS Kernel, Compiler and Adam compile
-- [x] Hardware-free Kernel code (15 files) runs on Linux, TempleOS assembly included
+- [x] Hardware-free Kernel code (19 files, the heap included) runs on Linux, TempleOS assembly included
 - [ ] Link the whole Kernel and Adam into one image and run it
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [ ] `%e` / `%g` formatting
