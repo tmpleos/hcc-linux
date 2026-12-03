@@ -15,6 +15,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         fp_void: false,
         prescan: false,
         defined: std::collections::HashSet::new(),
+        prescanned: std::collections::HashSet::new(),
         alias: HashMap::new(),
         extern_decl: false,
         deferred_defaults: std::collections::HashSet::new(),
@@ -297,6 +298,9 @@ struct Parser<'a> {
     /// `argpop` (true) or `noargpop` (false) before the declaration being parsed.
     pop_mod: Option<bool>,
     defined: std::collections::HashSet<String>,
+    /// Functions whose definition the prescan has seen: code before a redefinition is checked
+    /// against the first signature, so a later one must not replace it there.
+    prescanned: std::collections::HashSet<String>,
     /// A redefined function's name → the symbol of its latest definition (`DrawIt` → `DrawIt.7`).
     alias: HashMap<String, String>,
     /// Parsing an `extern T name;` declaration (no storage of its own).
@@ -1136,7 +1140,10 @@ impl<'a> Parser<'a> {
             }
         }
         let param_tys = names.iter().map(|(_, ty)| ty.clone()).collect();
-        self.funcs.insert(name.clone(), Sig { params: names.len(), defaults, param_tys, ret, variadic, pops });
+        // The main pass inserts every definition in turn; the prescan keeps the first.
+        if !self.prescan || self.prescanned.insert(name.clone()) {
+            self.funcs.insert(name.clone(), Sig { params: names.len(), defaults, param_tys, ret, variadic, pops });
+        }
 
         if self.prescan {
             // Signature only: skip the body.
@@ -3565,6 +3572,8 @@ mod tests {
     #[test]
     fn function_errors() {
         assert!(p("I64 F() { return 1; } I64 F() { return 2; }").is_ok()); // HolyC redefinition replaces it
+        // A call before the redefinition keeps the first signature.
+        assert!(p("U0 F() {} U0 G() { F; } U0 F(I64 x) {} F(1);").is_ok());
         assert!(p("I64 F(I64 a) { return a; } \"%d\", F();").is_err()); // arity
         assert!(p("\"%d\", G(1);").is_err()); // undefined
         assert!(p("U0 F() { return; } \"%d\", F();").is_err()); // U0 as value
