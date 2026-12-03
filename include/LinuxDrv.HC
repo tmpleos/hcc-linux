@@ -78,6 +78,8 @@ U0 LinuxBootDrv()
     Free(src);
     Free(dst);
   }
+  DirMk("B:/Home");
+  LinuxCopyFile("@TEMPLEOS@/HomeSys.HC","B:/Home/HomeSys.HC"); //StartOS.HC
   DirMk("B:/Adam/Gr");
   LinuxCopyFile("@TEMPLEOS@/Adam/Gr/Gr.HH","B:/Adam/Gr/Gr.HH");
   //The headers StartOS.HC includes, for the run-time compiler.

@@ -40,12 +40,20 @@ LBts(&sys_run_level,RLf_HOME);
 RegInit;
 "registry_version=%5.3f\n",registry_version;
 // Once.HC's and MakeHome.HC's steps. /Home is empty, so "~/HomeLocalize" is the root's copy.
-// HomeSys.HC is left out: it needs the window manager.
 OnceExe;
 "once=%d %d\n",Bt(&sys_run_level,RLf_ONCE_ADAM),Bt(&sys_run_level,RLf_ONCE_USER);
 ms_hard.scale.x=0;
 ExePrint("Cd(\"/Home\");;\n#include \"~/HomeLocalize\"\n");
 "mouse scale=%3.1f\n",ms_hard.scale.x;
+// HomeSys.HC spawns two user tasks and tiles them. WinTileVert() walks the task ring from the
+// window manager's task, which is not run, so Adam stands in. Its "/Doc" files are not on B:.
+// --test skips
+// what is printed between the markers: listings and the boot time.
+sys_winmgr_task=adam_task;
+"[homesys]\n";
+ExePrint("#include \"~/HomeSys\"\n");
+"\n[/homesys]\n";
+"homesys=%d\n",HashFind("StartUpTasks",Fs->hash_table,HTT_FUN)!=0;
 // Functions are declared too, with their default arguments.
 ExePrint("CopyTree(\"B:/Test\",\"B:/Test2\");;");
 "copied=%d\n",FileFind("B:/Test2/A.TXT");

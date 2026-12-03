@@ -13,7 +13,7 @@ if [ "${1:-}" = --test ]; then
   dir=$(cd "$(dirname "$0")/.." && pwd)
   # Only what the test program prints: start-up's own output holds file markers and heap addresses.
   got=$("$0" "$dir/tests/image/start.HC") || { printf '%s\nimage start FAILED\n' "$got"; exit 1; }
-  diff <(sed '1,/^\[image started\]$/d' <<<"$got") "$dir/tests/image/start.expected" &&
+  diff <(sed '1,/^\[image started\]$/d;/^\[homesys\]$/,/^\[\/homesys\]$/d' <<<"$got") "$dir/tests/image/start.expected" &&
     { echo 'image start OK'; exit 0; }
   echo 'image start FAILED'; exit 1
 fi

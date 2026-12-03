@@ -12,11 +12,11 @@ typed=42
 run time len=8
 templates=359
  6.50
-Make Directory:/Home
 Make Directory:/Tmp
 registry_version=5.030
 once=1 1
 mouse scale=0.5
+homesys=1
 Make Directory:Test2
 Copying B:/Test/A.TXT to B:/Test2/A.TXT
 copied=1
