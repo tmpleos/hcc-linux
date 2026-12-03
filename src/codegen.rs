@@ -330,7 +330,8 @@ pub fn generate(prog: &Program) -> String {
 
     let mut out = String::new();
     out.push_str(".intel_syntax noprefix\n");
-    out.push_str(".section .rodata\n");
+    // Writable: HolyC code edits string literals in place (`StrFirstRem("red",...)`).
+    out.push_str(".data\n");
     out.push_str(&g.data);
     out.push_str(".section .bss\n.balign 8\nhc__exc_top: .zero 8\nhc__exc_val: .zero 8\n");
     out.push_str(&g.bss);

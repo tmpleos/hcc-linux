@@ -306,6 +306,7 @@ impl Asm {
             match name {
                 "intel_syntax" | "globl" => {}
                 "text" => *sec = Sec::Text,
+                "data" => *sec = Sec::Rodata,
                 "section" => {
                     *sec = match args.split(',').next().unwrap_or("").trim() {
                         ".text" => Sec::Text,
@@ -997,7 +998,7 @@ impl Asm {
     }
 
     /// Resolve every symbol reference and lay the sections out as a static ELF executable:
-    /// `.text` (R+X), `.rodata` (R) and `.bss` (RW), each in its own page-aligned segment.
+    /// `.text` (R+X), data (`.data` and `.rodata`, RW) and `.bss` (RW), each in its own page-aligned segment.
     fn link(mut self) -> Result<Vec<u8>, String> {
         const BASE: u64 = 0x40_0000;
         const PAGE: usize = 0x1000;
@@ -1037,7 +1038,7 @@ impl Asm {
         };
         let mut loads = vec![(text_off, self.text.len(), self.text.len(), 5u32)];
         if !self.rodata.is_empty() {
-            loads.push((ro_off, self.rodata.len(), self.rodata.len(), 4));
+            loads.push((ro_off, self.rodata.len(), self.rodata.len(), 6));
         }
         if self.bss > 0 {
             loads.push((bss_off, 0, self.bss, 6));
