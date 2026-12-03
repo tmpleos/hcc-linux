@@ -280,6 +280,10 @@ struct Gen {
     var_labels: Vec<(String, String)>,
     /// `hcf_X` names that top-level asm uses and no function defines: `&X` of a global variable.
     asm_addrs: HashSet<String>,
+    /// The translated top-level asm blocks.
+    asm_text: Vec<String>,
+    /// Globals that are asm labels: `hc_X` goes beside `X:` in the asm block.
+    asm_globals: Vec<String>,
 }
 
 pub fn generate(prog: &Program) -> String {
@@ -306,6 +310,8 @@ pub fn generate(prog: &Program) -> String {
         uses_print: false,
         uses_pow: false,
         var_labels: prog.var_labels.clone(),
+        asm_text: prog.asm.clone(),
+        asm_globals: Vec::new(),
         asm_addrs: prog
             .asm
             .iter()
@@ -334,7 +340,12 @@ pub fn generate(prog: &Program) -> String {
     out.push_str("    xor edi, edi\n    syscall\n");
     out.push_str(&g.funcs);
     for blk in &prog.asm {
-        out.push_str(blk);
+        let mut blk = blk.clone();
+        for sym in &g.asm_globals {
+            let label = format!(".globl {sym}\n{sym}:\n");
+            blk = blk.replacen(&label, &format!("{label}hc_{sym}:\n"), 1);
+        }
+        out.push_str(&blk);
     }
     if g.uses_print {
         out.push_str(PRINT_RT);
@@ -534,6 +545,13 @@ impl Gen {
             }
             Stmt::Decl { loc, init, slots, conv } => {
                 if let Loc::Global(sym) = loc {
+                    // A header's declaration of an asm label (`U8 INT_WAKE[8];` for `INT_WAKE::`):
+                    // the name is the label, so no storage and nothing to zero.
+                    let label = format!(".globl {sym}\n{sym}:\n");
+                    if init.is_none() && self.asm_text.iter().any(|a| a.contains(&label)) {
+                        self.asm_globals.push(sym.clone());
+                        return;
+                    }
                     for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
                         writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
                     }
