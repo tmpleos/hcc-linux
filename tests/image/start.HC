@@ -29,7 +29,7 @@ ExePrint("F64 r=Sqrt(16.0)+Abs(-2.5);\"%%5.2f\\n\",r;");
 // registry are left out), ending in server mode; another task has Adam compile and print.
 LBts(&sys_run_level,RLf_COMPILER);
 HomeSet("/Home");
-DirMk("~");
+DirMk("/Home");
 DirMk("/Tmp");
 LBts(&sys_run_level,RLf_HOME);
 RegInit;
