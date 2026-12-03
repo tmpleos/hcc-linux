@@ -16,3 +16,19 @@ for (i = 3; i >= 0; i--) {
 }
 "missing: %d\n", HashFind("Linux", t, HTT_FRAME_PTR);
 "wrong type: %d\n", HashFind("Terry", t, HTT_GLBL_VAR);
+//Task symbol table: frame pointers, define lists and deletion.
+FramePtrAdd("depth", 5);
+"frame: %d %d\n", FramePtr("depth"), FramePtr("absent");
+"set: %d %d\n", FramePtrSet("depth", 9), FramePtr("depth");
+"type %d val %d\n", HashTypeNum(HashFind("depth", Fs->hash_table, HTT_FRAME_PTR)) == HTt_FRAME_PTR,
+	HashVal(HashFind("depth", Fs->hash_table, HTT_FRAME_PTR));
+"del: %d %d %d\n", FramePtrDel("depth"), FramePtr("depth"), FramePtrDel("depth");
+"null: %d %d\n", HashTypeNum(NULL), HashVal(NULL);
+CHashTable *t2 = HashTableNew(16);
+"added: %d\n", HashLstAdd("Red\0@Crimson\0Green\0Blue\0", HTT_FRAME_PTR, t2);
+U8 *colors[4] = {"Red", "Crimson", "Green", "Blue"};
+for (i = 0; i < 4; i++)
+  "%s=%d ", colors[i], HashVal(HashFind(colors[i], t2, HTT_FRAME_PTR));
+"\n";
+HashTableDel(t2);
+"done\n";

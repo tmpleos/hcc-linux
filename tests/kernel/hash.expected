@@ -5,3 +5,11 @@ Davis -> 101
 Terry -> 100
 missing: 0
 wrong type: 0
+frame: 5 0
+set: 5 9
+type 1 val 9
+del: 9 0 0
+null: -1 0
+added: 3
+Red=0 Crimson=0 Green=1 Blue=2 
+done
