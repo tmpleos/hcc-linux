@@ -11,6 +11,7 @@
 //! ones pushed, all popped by the caller. The result comes back in rax. A callee may clobber
 //! rax, rbx, rcx, rdx, r8 and r9 and keeps rsi, rdi and r10-r15, which TempleOS code holds
 //! variables in. Stack alignment is not maintained, as nothing here calls into libc.
+use std::collections::HashSet;
 use crate::ast::{BinOp, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
 use std::fmt::Write;
 
@@ -277,6 +278,8 @@ struct Gen {
     uses_print: bool,
     uses_pow: bool,
     var_labels: Vec<(String, String)>,
+    /// `hcf_X` names that top-level asm uses and no function defines: `&X` of a global variable.
+    asm_addrs: HashSet<String>,
 }
 
 pub fn generate(prog: &Program) -> String {
@@ -303,6 +306,14 @@ pub fn generate(prog: &Program) -> String {
         uses_print: false,
         uses_pow: false,
         var_labels: prog.var_labels.clone(),
+        asm_addrs: prog
+            .asm
+            .iter()
+            .flat_map(|a| a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+            .filter_map(|w| w.strip_prefix("hcf_"))
+            .filter(|n| !prog.funcs.iter().any(|f| f.name == *n))
+            .map(str::to_string)
+            .collect(),
     };
     for stmt in &prog.stmts {
         g.stmt(stmt);
@@ -525,6 +536,9 @@ impl Gen {
                 if let Loc::Global(sym) = loc {
                     for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
                         writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
+                    }
+                    if self.asm_addrs.contains(sym) {
+                        writeln!(self.bss, "hcf_{sym}:").unwrap();
                     }
                     writeln!(self.bss, "hc_{sym}: .zero {}", 8 * slots).unwrap();
                 }

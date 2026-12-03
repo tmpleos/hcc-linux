@@ -53,6 +53,9 @@ struct Fixup {
     end: usize,
     sym: String,
     line: usize,
+    /// 0 for a displacement; else the width of a `.short`/`.long`/`.quad` field that takes the
+    /// symbol's address.
+    abs: usize,
 }
 
 #[derive(Default, Debug)]
@@ -341,6 +344,37 @@ impl Asm {
                     }
                     self.sec_mut(*sec).ok_or(".byte outside text/rodata")?.extend(bytes);
                 }
+                "short" | "long" | "quad" => {
+                    let size = match name {
+                        "short" => 2,
+                        "long" => 4,
+                        _ => 8,
+                    };
+                    for p in args.split(',').map(str::trim) {
+                        // A number, or `sym`, `sym+n`, `sym-n`.
+                        let (sym, n) = match parse_num(p) {
+                            Some(n) => (None, n),
+                            None => {
+                                let cut = p.find(['+', '-']).unwrap_or(p.len());
+                                let (sym, add) = p.split_at(cut);
+                                let n = match add {
+                                    "" => Some(0),
+                                    _ => parse_num(add.strip_prefix('+').unwrap_or(add)),
+                                };
+                                if sym.is_empty() {
+                                    return Err(format!("bad .{name} value"));
+                                }
+                                (Some(sym.trim().to_string()), n.ok_or(format!("bad .{name} value"))?)
+                            }
+                        };
+                        let out = self.sec_mut(*sec).ok_or(format!(".{name} outside text/rodata"))?;
+                        let at = out.len();
+                        out.extend(&n.to_le_bytes()[..size]);
+                        if let Some(sym) = sym {
+                            self.fixups.push(Fixup { sec: *sec, at, end: at + size, sym, line, abs: size });
+                        }
+                    }
+                }
                 "ascii" => {
                     let body = args.strip_prefix('"').and_then(|r| r.strip_suffix('"')).ok_or("bad .ascii")?;
                     let mut bytes = Vec::new();
@@ -423,7 +457,7 @@ impl Asm {
                     let at = self.text.len();
                     // The addend (`[rip + sym + 8]`) waits in the field; linking adds the distance.
                     self.text.extend((m.disp as i32).to_le_bytes());
-                    self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4 + imm_len, sym: sym.clone(), line });
+                    self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4 + imm_len, sym: sym.clone(), line, abs: 0 });
                     return;
                 }
                 let Some(base) = m.base else {
@@ -463,7 +497,7 @@ impl Asm {
         self.text.extend(opcode);
         let at = self.text.len();
         self.text.extend([0; 4]);
-        self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4, sym: sym.to_string(), line });
+        self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4, sym: sym.to_string(), line, abs: 0 });
     }
 
     /// x87 floating point. `None` when `mn` is not an x87 mnemonic.
@@ -981,6 +1015,17 @@ impl Asm {
         let fixups = std::mem::take(&mut self.fixups);
         for f in &fixups {
             let &(ts, to) = self.syms.get(&f.sym).ok_or(format!("asm line {}: undefined symbol '{}'", f.line, f.sym))?;
+            if f.abs > 0 {
+                let field = &mut self.sec_mut(f.sec).expect("fixup section")[f.at..f.end];
+                let mut b = [0; 8];
+                b[..f.abs].copy_from_slice(field);
+                let v = addr(ts, to).wrapping_add_signed(i64::from_le_bytes(b) << (64 - 8 * f.abs) >> (64 - 8 * f.abs));
+                if f.abs < 8 && v >> (8 * f.abs) != 0 {
+                    return Err(format!("asm line {}: address of '{}' out of range", f.line, f.sym));
+                }
+                field.copy_from_slice(&v.to_le_bytes()[..f.abs]);
+                continue;
+            }
             let addend = i32::from_le_bytes(self.text[f.at..f.at + 4].try_into().unwrap()) as i64;
             let rel = addr(ts, to) as i64 - addr(f.sec, f.end) as i64 + addend;
             let rel = i32::try_from(rel).map_err(|_| format!("asm line {}: displacement out of range", f.line))?;
@@ -1237,6 +1282,19 @@ mod tests {
         let rel = i32::from_le_bytes(elf[0x1000 + 13..0x1000 + 17].try_into().unwrap());
         assert_eq!(rel, 0x2000 - (0x1000 + 17));
         assert_eq!(&elf[0x2000..0x2003], b"hi\n");
+    }
+
+    #[test]
+    fn data_words_take_symbol_addresses() {
+        let src = "_start:\n    ret\nt:\n    .long t\n    .quad t+8,5\n    .long t-1\n";
+        let elf = assemble_elf(src).unwrap();
+        let t = 0x40_1001u64;
+        let mut want = (t as u32).to_le_bytes().to_vec();
+        want.extend((t + 8).to_le_bytes());
+        want.extend(5u64.to_le_bytes());
+        want.extend((t as u32 - 1).to_le_bytes());
+        assert_eq!(&elf[0x1001..0x1001 + want.len()], want);
+        assert!(assemble_elf("_start:\n    .short _start\n").unwrap_err().contains("out of range"));
     }
 
     #[test]

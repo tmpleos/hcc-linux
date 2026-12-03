@@ -50,8 +50,8 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 ## TempleOS code runs
 
-The hardware-free part of the Kernel links into a Linux executable and runs: **39 files, 11,900
-lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables, stack checks, exceptions,
+The hardware-free part of the Kernel links into a Linux executable and runs: **40 files, 12,100
+lines** (tasks, jobs and messages and TempleOS's scheduler, the heap, strings, `StrPrint`, math, dates, hash tables, stack checks, exceptions, interrupt table entries,
 queues and FIFOs, LZW compression, sorting, the kernel globals and the system fonts). `Print` goes
 through TempleOS's StdOut devices (`KeyDev.HC`) to Linux's stdout. The
 loader, display, keyboard, mouse, editor and paging files link in too, but no test runs them yet. That
