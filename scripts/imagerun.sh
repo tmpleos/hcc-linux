@@ -77,6 +77,17 @@ out.append(src[pos:])
 # Start-up is over: drop CC's stand-in, so Fs->last_cc is the empty queue the compiler expects.
 # CompilerB.HH names _LAST_FUN, whose asm the image replaces with a C stub (CompilerFns.HH).
 out.append('\nLinuxExportFun("_LAST_FUN",&LastFun);')
+# Declare the globals to the run-time compiler, once the headers are loaded: an `extern` binds to
+# the exported address. Those the headers declare, or whose class they lack, are left out.
+out.append('''
+U0 LinuxDeclGlbls()
+{
+  CLinuxGlbl *g;
+  for (g=linux_glbls;g;g=g->next)
+    if (!HashFind(g->name,adam_task->hash_table,HTT_GLBL_VAR) &&
+	  (!*g->class_name || HashFind(g->class_name,adam_task->hash_table,HTT_CLASS)))
+      ExePrint("%s",g->decl);
+}''')
 out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
 text = ''.join(out)
 # hcc takes default arguments from the definition; TempleOS callers compile against the headers.

@@ -16,6 +16,10 @@ st=FileRead("B:/Test/A.TXT",&size);
 ExePrint("#include \"/Kernel/KernelA.HH\"\n#include \"/Compiler/CompilerA.HH\"\n"
       "#include \"/Kernel/KernelB.HH\"\n#include \"/Kernel/KernelC.HH\"\n"
       "#include \"/Compiler/CompilerB.HH\"\n");
+// Adam's own globals, with their types.
+LinuxDeclGlbls;
+"glbl=%d\n",ExePrint("sys_msg_flags[0]=5;sizeof(sys_msg_flags)+sys_msg_flags[0];");
+"glbl seen=%d\n",sys_msg_flags[0];
 "typed=%d\n",ExePrint("I64 x=6;x*7;");
 ExePrint("U8 *s=StrNew(\"run time\");\"%%s len=%%d\\n\",s,StrLen(s);");
 // Operations the compiler copies from Templates.HC.
@@ -28,6 +32,8 @@ HomeSet("/Home");
 DirMk("~");
 DirMk("/Tmp");
 LBts(&sys_run_level,RLf_HOME);
+RegInit;
+"registry_version=%5.3f\n",registry_version;
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 U0 ImageProbe(I64)
 {

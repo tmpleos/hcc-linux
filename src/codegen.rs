@@ -274,6 +274,8 @@ struct Gen {
     /// `LinuxExportFuns` then calls it with each name and address.
     exports: Vec<String>,
     asm_exports: Vec<String>,
+    /// `Program::globals`: `LinuxExportFuns` calls `LinuxExportGlbl` with each and its address.
+    glbl_exports: Vec<(String, String, String)>,
     /// `(label, global)`: globals that are the data at an asm label.
     asm_aliases: Vec<(String, String)>,
     strings: usize,
@@ -315,6 +317,7 @@ pub fn generate(prog: &Program) -> String {
                 !prog.asm.iter().any(|a| a.contains(&def))
             }))
             .collect(),
+        glbl_exports: prog.globals.clone(),
         exports: if prog.funcs.iter().any(|f| f.name == "LinuxExportFun") {
             prog.funcs.iter().map(|f| f.name.clone()).collect()
         } else {
@@ -435,6 +438,15 @@ impl Gen {
             for name in std::mem::take(&mut self.exports) {
                 let args = vec![Expr::Str(name.clone().into_bytes()), Expr::FnAddr(name)];
                 self.expr(&Expr::Call { name: "LinuxExportFun".into(), args, pops: true });
+            }
+            for (name, class, decl) in std::mem::take(&mut self.glbl_exports) {
+                self.emit(&format!("lea rax, [rip + hc_{name}]"));
+                self.emit("push rax");
+                for s in [decl, class, name] {
+                    self.expr(&Expr::Str(s.into_bytes()));
+                    self.emit("push rax");
+                }
+                self.emit("call hcf_LinuxExportGlbl");
             }
             // Also the asm labels, which headers name in `_extern SYM ...`.
             for label in std::mem::take(&mut self.asm_exports) {

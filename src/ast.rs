@@ -10,6 +10,9 @@ pub struct Program {
     pub notes: Vec<crate::error::Error>,
     /// `_extern SYM T name;`: (SYM, global) — asm label SYM names the global's storage.
     pub var_labels: Vec<(String, String)>,
+    /// `(name, class or "", extern declaration)` of each global, for run-time code. Only filled
+    /// when the program defines `LinuxExportGlbl` (include/LinuxBoot.HC).
+    pub globals: Vec<(String, String, String)>,
 }
 
 /// `I64 Name(I64 a, I64 b) { ... }` or `U0 Name(...) { ... }`.

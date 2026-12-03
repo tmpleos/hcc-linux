@@ -5,11 +5,16 @@ dir=1
 read=hello size=6
 exe=14
 adam=30
+glbl=13
+glbl seen=5
 typed=42
 run time len=8
 templates=359
  6.50
 Make Directory:~
 Make Directory:/Tmp
+RedSeaCd &Cd &DirContextNew &FileWrite $LTRED$$BK,1$ERROR:$FG$$BK,0$ File not found: "Home".
+Make Directory:Home
+registry_version=5.030
 served=42
 from adam

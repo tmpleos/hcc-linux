@@ -320,8 +320,24 @@ U0 LinuxExportFun(U8 *name,U8 *addr)
   e->val=addr;
   HashAdd(e,adam_task->hash_table);
 }
+class CLinuxGlbl
+{
+  CLinuxGlbl *next;
+  U8 *name,*class_name,*decl;
+} *linux_glbls;
+U0 LinuxExportGlbl(U8 *name,U8 *class_name,U8 *decl,U8 *addr)
+{//Export a global's address; keep its declaration for when the headers are loaded.
+  CLinuxGlbl *g=CAlloc(sizeof(CLinuxGlbl),adam_task->data_heap);
+  g->name=name;
+  g->class_name=class_name;
+  g->decl=decl;
+  g->next=linux_glbls;
+  linux_glbls=g;
+  LinuxExportFun(name,addr);
+}
 U0 LinuxExportFuns()
-{//hcc adds a LinuxExportFun() call here for every function in the program.
+{//hcc adds a LinuxExportFun() call here for every function in the program, and a
+ //LinuxExportGlbl() call for every global.
 }
 LinuxBootTasks;
 LinuxExportFuns;

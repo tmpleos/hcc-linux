@@ -229,7 +229,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         all.extend(st);
     }
     all.extend(stmts);
-    Ok(Program { stmts: all, funcs, asm, notes, var_labels })
+    let globals = if funcs.iter().any(|f| f.name == "LinuxExportGlbl") { p.global_decls() } else { Vec::new() };
+    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals })
 }
 
 #[derive(Clone)]
@@ -370,6 +371,64 @@ impl<'a> Parser<'a> {
             Ty::Arr(e, n) => self.size_of(e) * n,
             t => t.size(),
         }
+    }
+
+    /// `(name, class or "", "extern T name[N];")` for each global that HolyC can name, by name.
+    /// Function pointers become `U8 *`; arrays of unknown size and unnamed classes are left out.
+    fn global_decls(&self) -> Vec<(String, String, String)> {
+        let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut out = Vec::new();
+        for (name, v) in &self.scopes[0] {
+            if !matches!(&v.loc, Loc::Global(g) if g == name) {
+                continue;
+            }
+            let mut ty = &v.ty;
+            let mut dims = String::new();
+            if v.array {
+                let Ty::Ptr(elem) = ty else { continue };
+                let size = self.size_of(elem);
+                if size == 0 || v.bytes == 0 {
+                    continue;
+                }
+                dims = format!("[{}]", v.bytes / size);
+                ty = elem;
+                while let Ty::Arr(e, n) = ty {
+                    dims += &format!("[{n}]");
+                    ty = e;
+                }
+            }
+            let mut stars = String::new();
+            while let Ty::Ptr(e) = ty {
+                stars.push('*');
+                ty = e;
+            }
+            let mut class = "";
+            let base = match ty {
+                Ty::Class(id) => {
+                    class = &self.classes[*id].name;
+                    class
+                }
+                Ty::I8 => "I8",
+                Ty::U8 => "U8",
+                Ty::I16 => "I16",
+                Ty::U16 => "U16",
+                Ty::I32 => "I32",
+                Ty::U32 => "U32",
+                Ty::I64 => "I64",
+                Ty::U64 => "U64",
+                Ty::F64 => "F64",
+                Ty::Func(..) => {
+                    stars.push('*');
+                    "U8"
+                }
+                Ty::Ptr(_) | Ty::Arr(..) => continue,
+            };
+            if ident(base) && ident(name) {
+                out.push((name.clone(), class.to_string(), format!("extern {base} {stars}{name}{dims};")));
+            }
+        }
+        out.sort();
+        out
     }
 
     /// The `[M][K]...` dimensions after an array's first `[N]`: returns the element type of the
