@@ -159,7 +159,10 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
                     // Asm names the variable by SYM: unless an asm block defines SYM itself, SYM
                     // becomes another name for the variable's storage.
                     if let Some(l) = ext_label.take().filter(|l| !labels.contains(l)) {
-                        var_labels.push((l, n.clone()));
+                        // A header and the file itself may both declare it.
+                        if !var_labels.iter().any(|(seen, _)| *seen == l) {
+                            var_labels.push((l, n.clone()));
+                        }
                     }
                 }
             } else {
