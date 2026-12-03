@@ -1,0 +1,831 @@
+//! A small x86-64 assembler for exactly the Intel-syntax subset that `codegen` emits, plus a
+//! static ELF writer, so that `hcc` needs neither `as` nor `ld`.
+//!
+//! Every branch, call and RIP-relative operand uses a 32-bit displacement, so instruction sizes
+//! never depend on label addresses and one pass plus fix-ups is enough.
+
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sec {
+    Text,
+    Rodata,
+    Bss,
+    /// Directives for sections that are dropped (`.note.GNU-stack`).
+    Null,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reg {
+    n: u8,
+    /// Width in bytes (16 for an xmm register).
+    size: u8,
+}
+
+#[derive(Clone, Debug)]
+struct Mem {
+    base: Option<u8>,
+    index: Option<u8>,
+    disp: i64,
+    rip_sym: Option<String>,
+    size: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Reg(Reg),
+    Imm(i64),
+    Mem(Mem),
+    Sym(String),
+}
+
+#[derive(Debug)]
+struct Fixup {
+    sec: Sec,
+    /// Where the 32-bit displacement lives, and the offset the CPU measures it from.
+    at: usize,
+    end: usize,
+    sym: String,
+    line: usize,
+}
+
+#[derive(Default, Debug)]
+pub struct Asm {
+    text: Vec<u8>,
+    rodata: Vec<u8>,
+    bss: usize,
+    syms: HashMap<String, (Sec, usize)>,
+    fixups: Vec<Fixup>,
+}
+
+const REGS64: [&str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+];
+const REGS32: [&str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+];
+const REGS16: [&str; 16] = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w",
+];
+const REGS8: [&str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+];
+
+fn parse_reg(s: &str) -> Option<Reg> {
+    for (tab, size) in [(&REGS64, 8), (&REGS32, 4), (&REGS16, 2), (&REGS8, 1)] {
+        if let Some(n) = tab.iter().position(|r| *r == s) {
+            return Some(Reg { n: n as u8, size });
+        }
+    }
+    let n: u8 = s.strip_prefix("xmm")?.parse().ok()?;
+    (n < 16).then_some(Reg { n, size: 16 })
+}
+
+fn parse_num(s: &str) -> Option<i64> {
+    let (neg, t) = match s.strip_prefix('-') {
+        Some(t) => (true, t),
+        None => (false, s),
+    };
+    let v = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok()? as i64,
+        None => t.parse::<u64>().ok()? as i64,
+    };
+    Some(if neg { v.wrapping_neg() } else { v })
+}
+
+fn parse_mem(inner: &str, size: Option<u8>) -> Result<Mem, String> {
+    let mut m = Mem { base: None, index: None, disp: 0, rip_sym: None, size };
+    let mut sign = 1i64;
+    let mut rip = false;
+    let mut cur = String::new();
+    let mut toks: Vec<(i64, String)> = Vec::new();
+    for ch in inner.chars().chain(['+']) {
+        match ch {
+            '+' | '-' => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() {
+                    toks.push((sign, t));
+                }
+                cur.clear();
+                sign = if ch == '-' { -1 } else { 1 };
+            }
+            c => cur.push(c),
+        }
+    }
+    for (sg, t) in toks {
+        if t == "rip" {
+            rip = true;
+        } else if let Some(r) = parse_reg(&t).filter(|r| r.size == 8) {
+            if sg < 0 {
+                return Err("a register cannot be subtracted".into());
+            }
+            if m.base.is_none() {
+                m.base = Some(r.n);
+            } else if m.index.is_none() {
+                m.index = Some(r.n);
+            } else {
+                return Err("too many registers in address".into());
+            }
+        } else if let Some(n) = parse_num(&t) {
+            m.disp += sg * n;
+        } else if rip {
+            m.rip_sym = Some(t);
+        } else {
+            return Err(format!("bad address component '{t}'"));
+        }
+    }
+    if rip && m.rip_sym.is_none() {
+        return Err("rip-relative address needs a symbol".into());
+    }
+    Ok(m)
+}
+
+fn parse_op(s: &str) -> Result<Op, String> {
+    let s = s.trim();
+    let mut size = None;
+    let mut rest = s;
+    for (p, n) in [("byte ptr", 1u8), ("word ptr", 2), ("dword ptr", 4), ("qword ptr", 8)] {
+        if let Some(r) = s.strip_prefix(p) {
+            size = Some(n);
+            rest = r.trim();
+        }
+    }
+    if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        return Ok(Op::Mem(parse_mem(inner, size)?));
+    }
+    if let Some(r) = parse_reg(rest) {
+        return Ok(Op::Reg(r));
+    }
+    if let Some(n) = parse_num(rest) {
+        return Ok(Op::Imm(n));
+    }
+    if rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')) && !rest.is_empty() {
+        return Ok(Op::Sym(rest.to_string()));
+    }
+    Err(format!("cannot parse operand '{s}'"))
+}
+
+fn split_ops(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !s.trim().is_empty() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn fits8(n: i64) -> bool {
+    (-128..=127).contains(&n)
+}
+fn fits32(n: i64) -> bool {
+    i32::try_from(n).is_ok()
+}
+
+const CC: [(&str, u8); 18] = [
+    ("o", 0), ("no", 1), ("b", 2), ("ae", 3), ("e", 4), ("z", 4), ("ne", 5), ("nz", 5), ("be", 6),
+    ("a", 7), ("s", 8), ("ns", 9), ("p", 10), ("np", 11), ("l", 12), ("ge", 13), ("le", 14), ("g", 15),
+];
+
+fn cc(name: &str) -> Option<u8> {
+    CC.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
+/// The `rm` half of a ModRM encoding.
+enum Rm<'a> {
+    Reg(Reg),
+    Mem(&'a Mem),
+}
+
+impl Asm {
+    fn sec_mut(&mut self, s: Sec) -> Option<&mut Vec<u8>> {
+        match s {
+            Sec::Text => Some(&mut self.text),
+            Sec::Rodata => Some(&mut self.rodata),
+            _ => None,
+        }
+    }
+
+    fn assemble(src: &str) -> Result<Asm, String> {
+        let mut a = Asm::default();
+        let mut sec = Sec::Text;
+        for (i, raw) in src.lines().enumerate() {
+            let line = i + 1;
+            let mut l = raw.trim();
+            if l.is_empty() {
+                continue;
+            }
+            // A leading `label:` (possibly followed by a directive).
+            if let Some(colon) = l.find(':')
+                && !l[..colon].contains(char::is_whitespace)
+                && (!l.starts_with('.') || l.starts_with(".L"))
+            {
+                let name = l[..colon].to_string();
+                let off = match sec {
+                    Sec::Text => a.text.len(),
+                    Sec::Rodata => a.rodata.len(),
+                    Sec::Bss => a.bss,
+                    Sec::Null => 0,
+                };
+                if a.syms.insert(name.clone(), (sec, off)).is_some() {
+                    return Err(format!("asm line {line}: duplicate label '{name}'"));
+                }
+                l = l[colon + 1..].trim();
+                if l.is_empty() {
+                    continue;
+                }
+            }
+            a.line(&mut sec, l, line).map_err(|e| format!("asm line {line}: {e}: `{raw}`"))?;
+        }
+        Ok(a)
+    }
+
+    fn line(&mut self, sec: &mut Sec, l: &str, line: usize) -> Result<(), String> {
+        if let Some(d) = l.strip_prefix('.') {
+            let (name, args) = d.split_once(char::is_whitespace).unwrap_or((d, ""));
+            let args = args.trim();
+            match name {
+                "intel_syntax" | "globl" => {}
+                "text" => *sec = Sec::Text,
+                "section" => {
+                    *sec = match args.split(',').next().unwrap_or("").trim() {
+                        ".text" => Sec::Text,
+                        ".rodata" => Sec::Rodata,
+                        ".bss" => Sec::Bss,
+                        _ => Sec::Null,
+                    }
+                }
+                "balign" => {
+                    let n = parse_num(args).filter(|n| *n > 0).ok_or("bad .balign")? as usize;
+                    match *sec {
+                        Sec::Bss => self.bss = self.bss.next_multiple_of(n),
+                        s => {
+                            if let Some(v) = self.sec_mut(s) {
+                                let to = v.len().next_multiple_of(n);
+                                v.resize(to, 0);
+                            }
+                        }
+                    }
+                }
+                "zero" => {
+                    let n = parse_num(args).ok_or("bad .zero")? as usize;
+                    match *sec {
+                        Sec::Bss => self.bss += n,
+                        s => {
+                            if let Some(v) = self.sec_mut(s) {
+                                v.extend(std::iter::repeat_n(0, n));
+                            }
+                        }
+                    }
+                }
+                "byte" => {
+                    let mut bytes = Vec::new();
+                    for p in args.split(',') {
+                        bytes.push(parse_num(p.trim()).ok_or("bad .byte value")? as u8);
+                    }
+                    self.sec_mut(*sec).ok_or(".byte outside text/rodata")?.extend(bytes);
+                }
+                "ascii" => {
+                    let body = args.strip_prefix('"').and_then(|r| r.strip_suffix('"')).ok_or("bad .ascii")?;
+                    let mut bytes = Vec::new();
+                    let mut it = body.chars();
+                    while let Some(c) = it.next() {
+                        if c == '\\' {
+                            bytes.push(match it.next() {
+                                Some('n') => b'\n',
+                                Some('t') => b'\t',
+                                Some('\\') => b'\\',
+                                Some('"') => b'"',
+                                Some('0') => 0,
+                                _ => return Err("unknown escape in .ascii".into()),
+                            });
+                        } else {
+                            let mut b = [0u8; 4];
+                            bytes.extend(c.encode_utf8(&mut b).as_bytes());
+                        }
+                    }
+                    self.sec_mut(*sec).ok_or(".ascii outside text/rodata")?.extend(bytes);
+                }
+                _ => return Err(format!("unsupported directive .{name}")),
+            }
+            return Ok(());
+        }
+        if *sec != Sec::Text {
+            return Err("instruction outside .text".into());
+        }
+        let (mn, rest) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        let rest = rest.trim();
+        if mn == "rep" {
+            self.text.extend(match rest {
+                "movsb" => &[0xF3, 0xA4][..],
+                "stosb" => &[0xF3, 0xAA],
+                "stosq" => &[0xF3, 0x48, 0xAB],
+                _ => return Err("unsupported rep instruction".into()),
+            });
+            return Ok(());
+        }
+        let ops: Vec<Op> = split_ops(rest).into_iter().map(parse_op).collect::<Result<_, _>>()?;
+        self.insn(mn, &ops, line)
+    }
+
+    /// Emit prefix, REX, opcode, ModRM (+SIB, displacement). `imm_len` is the size of an immediate
+    /// that will follow, needed for RIP-relative displacements.
+    #[allow(clippy::too_many_arguments)]
+    fn modrm(&mut self, prefix: Option<u8>, w: bool, opcode: &[u8], reg: u8, rm: Rm, imm_len: usize, line: usize, byte_regs: &[Reg]) {
+        let (x, b) = match &rm {
+            Rm::Reg(r) => (0, r.n >> 3),
+            Rm::Mem(m) => (m.index.map_or(0, |n| n >> 3), m.base.map_or(0, |n| n >> 3)),
+        };
+        let force = byte_regs.iter().any(|r| r.size == 1 && (4..8).contains(&r.n));
+        let rex = 0x40 | (w as u8) << 3 | (reg >> 3) << 2 | x << 1 | b;
+        if let Some(p) = prefix {
+            self.text.push(p);
+        }
+        if rex != 0x40 || force {
+            self.text.push(rex);
+        }
+        self.text.extend(opcode);
+        let reg = reg & 7;
+        match rm {
+            Rm::Reg(r) => self.text.push(0xC0 | reg << 3 | (r.n & 7)),
+            Rm::Mem(m) => {
+                if let Some(sym) = &m.rip_sym {
+                    self.text.push(reg << 3 | 5);
+                    let at = self.text.len();
+                    self.text.extend([0; 4]);
+                    self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4 + imm_len, sym: sym.clone(), line });
+                    return;
+                }
+                let base = m.base.unwrap_or(0);
+                let need_sib = m.index.is_some() || base & 7 == 4;
+                let (md, d8) = if m.disp == 0 && base & 7 != 5 {
+                    (0u8, false)
+                } else if fits8(m.disp) {
+                    (1, true)
+                } else {
+                    (2, false)
+                };
+                self.text.push(md << 6 | reg << 3 | if need_sib { 4 } else { base & 7 });
+                if need_sib {
+                    let idx = m.index.map_or(4, |n| n & 7);
+                    self.text.push(idx << 3 | (base & 7));
+                }
+                match md {
+                    1 => self.text.push(if d8 { m.disp as i8 as u8 } else { 0 }),
+                    2 => self.text.extend((m.disp as i32).to_le_bytes()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn imm(&mut self, n: i64, size: usize) {
+        self.text.extend(&n.to_le_bytes()[..size]);
+    }
+
+    fn branch(&mut self, opcode: &[u8], sym: &str, line: usize) {
+        self.text.extend(opcode);
+        let at = self.text.len();
+        self.text.extend([0; 4]);
+        self.fixups.push(Fixup { sec: Sec::Text, at, end: at + 4, sym: sym.to_string(), line });
+    }
+
+    fn insn(&mut self, mn: &str, ops: &[Op], line: usize) -> Result<(), String> {
+        use Op::*;
+        let bad = || Err(format!("unsupported operands for `{mn}`"));
+        let alu = ["add", "or", "", "", "and", "sub", "xor", "cmp"].iter().position(|m| *m == mn && !m.is_empty());
+        // Operand size prefix handling shared by many forms.
+        let pw = |size: u8| -> (Option<u8>, bool) { (if size == 2 { Some(0x66) } else { None }, size == 8) };
+        if let Some(code) = alu {
+            let code = code as u8;
+            match ops {
+                [Reg(d), Reg(s)] => {
+                    let (p, w) = pw(d.size);
+                    let op = code * 8 + if d.size == 1 { 0 } else { 1 };
+                    self.modrm(p, w, &[op], s.n, Rm::Reg(*d), 0, line, &[*d, *s]);
+                }
+                [Reg(d), Mem(m)] => {
+                    let (p, w) = pw(d.size);
+                    let op = code * 8 + if d.size == 1 { 2 } else { 3 };
+                    self.modrm(p, w, &[op], d.n, Rm::Mem(m), 0, line, &[*d]);
+                }
+                [Mem(m), Reg(s)] => {
+                    let (p, w) = pw(s.size);
+                    let op = code * 8 + if s.size == 1 { 0 } else { 1 };
+                    self.modrm(p, w, &[op], s.n, Rm::Mem(m), 0, line, &[*s]);
+                }
+                [dst @ (Reg(_) | Mem(_)), Imm(n)] => {
+                    let (rm, size, regs) = match dst {
+                        Reg(r) => (Rm::Reg(*r), r.size, vec![*r]),
+                        Mem(m) => (Rm::Mem(m), m.size.ok_or("memory operand needs a size")?, vec![]),
+                        _ => unreachable!(),
+                    };
+                    let (p, w) = pw(size);
+                    if size == 1 {
+                        self.modrm(p, w, &[0x80], code, rm, 1, line, &regs);
+                        self.imm(*n, 1);
+                    } else if fits8(*n) {
+                        self.modrm(p, w, &[0x83], code, rm, 1, line, &regs);
+                        self.imm(*n, 1);
+                    } else if fits32(*n) && size != 2 {
+                        self.modrm(p, w, &[0x81], code, rm, 4, line, &regs);
+                        self.imm(*n, 4);
+                    } else {
+                        return Err("immediate out of range".into());
+                    }
+                }
+                _ => return bad(),
+            }
+            return Ok(());
+        }
+        if let Some(c) = mn.strip_prefix("set").and_then(cc) {
+            return match ops {
+                [Reg(r)] if r.size == 1 => {
+                    self.modrm(None, false, &[0x0F, 0x90 + c], 0, Rm::Reg(*r), 0, line, &[*r]);
+                    Ok(())
+                }
+                _ => bad(),
+            };
+        }
+        if let Some(c) = mn.strip_prefix('j').and_then(cc) {
+            return match ops {
+                [Sym(s)] => {
+                    self.branch(&[0x0F, 0x80 + c], s, line);
+                    Ok(())
+                }
+                _ => bad(),
+            };
+        }
+        match (mn, ops) {
+            ("ret", []) => self.text.push(0xC3),
+            ("nop", []) => self.text.push(0x90),
+            ("cld", []) => self.text.push(0xFC),
+            ("std", []) => self.text.push(0xFD),
+            ("cli", []) => self.text.push(0xFA),
+            ("sti", []) => self.text.push(0xFB),
+            ("hlt", []) => self.text.push(0xF4),
+            ("pause", []) => self.text.extend([0xF3, 0x90]),
+            ("leave", []) => self.text.push(0xC9),
+            ("syscall", []) => self.text.extend([0x0F, 0x05]),
+            ("cqo", []) => self.text.extend([0x48, 0x99]),
+            ("call", [Sym(s)]) => self.branch(&[0xE8], s, line),
+            ("jmp", [Sym(s)]) => self.branch(&[0xE9], s, line),
+            ("jmp", [Mem(m)]) => self.modrm(None, false, &[0xFF], 4, Rm::Mem(m), 0, line, &[]),
+            ("call", [Mem(m)]) => self.modrm(None, false, &[0xFF], 2, Rm::Mem(m), 0, line, &[]),
+            ("call", [Reg(r)]) => self.modrm(None, false, &[0xFF], 2, Rm::Reg(*r), 0, line, &[]),
+            ("push" | "pop", [Reg(r)]) if r.size == 8 => {
+                if r.n >= 8 {
+                    self.text.push(0x41);
+                }
+                self.text.push(if mn == "push" { 0x50 } else { 0x58 } + (r.n & 7));
+            }
+            ("neg" | "not" | "div" | "idiv" | "inc" | "dec", [dst @ (Reg(_) | Mem(_))]) => {
+                let (rm, size, regs) = match dst {
+                    Reg(r) => (Rm::Reg(*r), r.size, vec![*r]),
+                    Mem(m) => (Rm::Mem(m), m.size.ok_or("memory operand needs a size")?, vec![]),
+                    _ => unreachable!(),
+                };
+                let (op, n) = match mn {
+                    "not" => (0xF7, 2),
+                    "neg" => (0xF7, 3),
+                    "div" => (0xF7, 6),
+                    "idiv" => (0xF7, 7),
+                    "inc" => (0xFF, 0),
+                    _ => (0xFF, 1),
+                };
+                let (p, w) = pw(size);
+                self.modrm(p, w, &[if size == 1 { op - 1 } else { op }], n, rm, 0, line, &regs);
+            }
+            ("test", [Reg(d), Reg(s)]) => {
+                let (p, w) = pw(d.size);
+                self.modrm(p, w, &[if d.size == 1 { 0x84 } else { 0x85 }], s.n, Rm::Reg(*d), 0, line, &[*d, *s]);
+            }
+            ("test", [Reg(d), Imm(n)]) => {
+                let (p, w) = pw(d.size);
+                if d.size == 1 {
+                    self.modrm(p, w, &[0xF6], 0, Rm::Reg(*d), 1, line, &[*d]);
+                    self.imm(*n, 1);
+                } else if fits32(*n) {
+                    self.modrm(p, w, &[0xF7], 0, Rm::Reg(*d), 4, line, &[*d]);
+                    self.imm(*n, 4);
+                } else {
+                    return Err("immediate out of range".into());
+                }
+            }
+            ("lea", [Reg(d), Mem(m)]) => {
+                let (p, w) = pw(d.size);
+                self.modrm(p, w, &[0x8D], d.n, Rm::Mem(m), 0, line, &[]);
+            }
+            ("mov", [Reg(d), Reg(s)]) => {
+                let (p, w) = pw(d.size);
+                self.modrm(p, w, &[if d.size == 1 { 0x88 } else { 0x89 }], s.n, Rm::Reg(*d), 0, line, &[*d, *s]);
+            }
+            ("mov", [Reg(d), Mem(m)]) => {
+                let (p, w) = pw(d.size);
+                self.modrm(p, w, &[if d.size == 1 { 0x8A } else { 0x8B }], d.n, Rm::Mem(m), 0, line, &[*d]);
+            }
+            ("mov", [Mem(m), Reg(s)]) => {
+                let (p, w) = pw(s.size);
+                self.modrm(p, w, &[if s.size == 1 { 0x88 } else { 0x89 }], s.n, Rm::Mem(m), 0, line, &[*s]);
+            }
+            ("mov", [Reg(d), Imm(n)]) => match d.size {
+                1 => {
+                    if d.n >= 8 {
+                        self.text.push(0x41);
+                    } else if (4..8).contains(&d.n) {
+                        self.text.push(0x40);
+                    }
+                    self.text.push(0xB0 + (d.n & 7));
+                    self.imm(*n, 1);
+                }
+                8 if !(0..=u32::MAX as i64).contains(n) => {
+                    if fits32(*n) {
+                        self.modrm(None, true, &[0xC7], 0, Rm::Reg(*d), 4, line, &[]);
+                        self.imm(*n, 4);
+                    } else {
+                        self.text.push(0x48 | (d.n >> 3));
+                        self.text.push(0xB8 + (d.n & 7));
+                        self.imm(*n, 8);
+                    }
+                }
+                4 | 8 => {
+                    // `mov r32, imm32` zero-extends into the full register.
+                    if d.n >= 8 {
+                        self.text.push(0x41);
+                    }
+                    self.text.push(0xB8 + (d.n & 7));
+                    self.imm(*n, 4);
+                }
+                _ => return bad(),
+            },
+            ("mov", [Mem(m), Imm(n)]) => {
+                let size = m.size.ok_or("memory operand needs a size")?;
+                let (p, w) = pw(size);
+                match size {
+                    1 => {
+                        self.modrm(p, w, &[0xC6], 0, Rm::Mem(m), 1, line, &[]);
+                        self.imm(*n, 1);
+                    }
+                    4 | 8 if fits32(*n) || (size == 4 && (0..=u32::MAX as i64).contains(n)) => {
+                        self.modrm(p, w, &[0xC7], 0, Rm::Mem(m), 4, line, &[]);
+                        self.imm(*n, 4);
+                    }
+                    _ => return Err("immediate out of range".into()),
+                }
+            }
+            ("movzx" | "movsx", [Reg(d), src @ (Reg(_) | Mem(_))]) => {
+                let (rm, ssize, regs) = match src {
+                    Reg(r) => (Rm::Reg(*r), r.size, vec![*r]),
+                    Mem(m) => (Rm::Mem(m), m.size.ok_or("memory operand needs a size")?, vec![]),
+                    _ => unreachable!(),
+                };
+                let base = if mn == "movzx" { 0xB6 } else { 0xBE };
+                let op = match ssize {
+                    1 => base,
+                    2 => base + 1,
+                    _ => return bad(),
+                };
+                self.modrm(None, d.size == 8, &[0x0F, op], d.n, rm, 0, line, &regs);
+            }
+            ("movsxd", [Reg(d), src @ (Reg(_) | Mem(_))]) => {
+                let rm = match src {
+                    Reg(r) => Rm::Reg(*r),
+                    Mem(m) => Rm::Mem(m),
+                    _ => unreachable!(),
+                };
+                self.modrm(None, true, &[0x63], d.n, rm, 0, line, &[]);
+            }
+            ("imul", [Reg(d), src @ (Reg(_) | Mem(_))]) => {
+                let rm = match src {
+                    Reg(r) => Rm::Reg(*r),
+                    Mem(m) => Rm::Mem(m),
+                    _ => unreachable!(),
+                };
+                self.modrm(None, d.size == 8, &[0x0F, 0xAF], d.n, rm, 0, line, &[]);
+            }
+            ("imul", [Reg(d), Reg(s), Imm(n)]) => {
+                if fits8(*n) {
+                    self.modrm(None, d.size == 8, &[0x6B], d.n, Rm::Reg(*s), 1, line, &[]);
+                    self.imm(*n, 1);
+                } else if fits32(*n) {
+                    self.modrm(None, d.size == 8, &[0x69], d.n, Rm::Reg(*s), 4, line, &[]);
+                    self.imm(*n, 4);
+                } else {
+                    return Err("immediate out of range".into());
+                }
+            }
+            ("shl" | "shr" | "sar", [Reg(d), amount]) => {
+                let n = match mn {
+                    "shl" => 4,
+                    "shr" => 5,
+                    _ => 7,
+                };
+                let (p, w) = pw(d.size);
+                match amount {
+                    Reg(c) if c.n == 1 && c.size == 1 => {
+                        self.modrm(p, w, &[if d.size == 1 { 0xD2 } else { 0xD3 }], n, Rm::Reg(*d), 0, line, &[*d])
+                    }
+                    Imm(k) => {
+                        self.modrm(p, w, &[if d.size == 1 { 0xC0 } else { 0xC1 }], n, Rm::Reg(*d), 1, line, &[*d]);
+                        self.imm(*k, 1);
+                    }
+                    _ => return bad(),
+                }
+            }
+            ("btr" | "btc", [Reg(d), Imm(k)]) => {
+                let n = if mn == "btr" { 6 } else { 7 };
+                self.modrm(None, d.size == 8, &[0x0F, 0xBA], n, Rm::Reg(*d), 1, line, &[]);
+                self.imm(*k, 1);
+            }
+            ("addsd" | "subsd" | "mulsd" | "divsd", [Reg(d), Reg(s)]) => {
+                let op = match mn {
+                    "addsd" => 0x58,
+                    "mulsd" => 0x59,
+                    "subsd" => 0x5C,
+                    _ => 0x5E,
+                };
+                self.modrm(Some(0xF2), false, &[0x0F, op], d.n, Rm::Reg(*s), 0, line, &[]);
+            }
+            ("ucomisd", [Reg(d), Reg(s)]) => self.modrm(Some(0x66), false, &[0x0F, 0x2E], d.n, Rm::Reg(*s), 0, line, &[]),
+            ("cvtsi2sd", [Reg(d), Reg(s)]) => self.modrm(Some(0xF2), s.size == 8, &[0x0F, 0x2A], d.n, Rm::Reg(*s), 0, line, &[]),
+            ("cvttsd2si" | "cvtsd2si", [Reg(d), Reg(s)]) => {
+                let op = if mn == "cvttsd2si" { 0x2C } else { 0x2D };
+                self.modrm(Some(0xF2), d.size == 8, &[0x0F, op], d.n, Rm::Reg(*s), 0, line, &[]);
+            }
+            ("movq", [Reg(d), Reg(s)]) if d.size == 16 && s.size == 8 => {
+                self.modrm(Some(0x66), true, &[0x0F, 0x6E], d.n, Rm::Reg(*s), 0, line, &[])
+            }
+            ("movq", [Reg(d), Reg(s)]) if d.size == 8 && s.size == 16 => {
+                self.modrm(Some(0x66), true, &[0x0F, 0x7E], s.n, Rm::Reg(*d), 0, line, &[])
+            }
+            _ => return bad(),
+        }
+        Ok(())
+    }
+
+    /// Resolve every symbol reference and lay the sections out as a static ELF executable:
+    /// `.text` (R+X), `.rodata` (R) and `.bss` (RW), each in its own page-aligned segment.
+    fn link(mut self) -> Result<Vec<u8>, String> {
+        const BASE: u64 = 0x40_0000;
+        const PAGE: usize = 0x1000;
+        let text_off = PAGE;
+        let ro_off = (text_off + self.text.len()).next_multiple_of(PAGE);
+        let bss_off = (ro_off + self.rodata.len()).next_multiple_of(PAGE);
+        let addr = |sec: Sec, off: usize| -> u64 {
+            BASE + match sec {
+                Sec::Text => text_off,
+                Sec::Rodata => ro_off,
+                _ => bss_off,
+            } as u64
+                + off as u64
+        };
+        let fixups = std::mem::take(&mut self.fixups);
+        for f in &fixups {
+            let &(ts, to) = self.syms.get(&f.sym).ok_or(format!("asm line {}: undefined symbol '{}'", f.line, f.sym))?;
+            let rel = addr(ts, to) as i64 - addr(f.sec, f.end) as i64;
+            let rel = i32::try_from(rel).map_err(|_| format!("asm line {}: displacement out of range", f.line))?;
+            self.text[f.at..f.at + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        let entry = match self.syms.get("_start") {
+            Some(&(Sec::Text, o)) => addr(Sec::Text, o),
+            _ => return Err("no _start label".into()),
+        };
+        let mut loads = vec![(text_off, self.text.len(), self.text.len(), 5u32)];
+        if !self.rodata.is_empty() {
+            loads.push((ro_off, self.rodata.len(), self.rodata.len(), 4));
+        }
+        if self.bss > 0 {
+            loads.push((bss_off, 0, self.bss, 6));
+        }
+        let mut out = Vec::new();
+        out.extend([0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+        out.extend([0u8; 8]);
+        out.extend(2u16.to_le_bytes()); // ET_EXEC
+        out.extend(62u16.to_le_bytes()); // EM_X86_64
+        out.extend(1u32.to_le_bytes());
+        out.extend(entry.to_le_bytes());
+        out.extend(64u64.to_le_bytes()); // e_phoff
+        out.extend(0u64.to_le_bytes()); // e_shoff
+        out.extend(0u32.to_le_bytes());
+        out.extend(64u16.to_le_bytes());
+        out.extend(56u16.to_le_bytes());
+        out.extend((loads.len() as u16).to_le_bytes());
+        out.extend([0u8; 6]); // shentsize, shnum, shstrndx
+        for &(off, filesz, memsz, flags) in &loads {
+            out.extend(1u32.to_le_bytes()); // PT_LOAD
+            out.extend(flags.to_le_bytes());
+            out.extend((off as u64).to_le_bytes());
+            out.extend((BASE + off as u64).to_le_bytes());
+            out.extend((BASE + off as u64).to_le_bytes());
+            out.extend((filesz as u64).to_le_bytes());
+            out.extend((memsz as u64).to_le_bytes());
+            out.extend((PAGE as u64).to_le_bytes());
+        }
+        out.resize(text_off, 0);
+        out.extend(&self.text);
+        if !self.rodata.is_empty() {
+            out.resize(ro_off, 0);
+            out.extend(&self.rodata);
+        }
+        Ok(out)
+    }
+}
+
+/// Assemble `src` (as produced by `codegen`) into a Linux x86-64 ELF executable.
+pub fn assemble_elf(src: &str) -> Result<Vec<u8>, String> {
+    Asm::assemble(src)?.link()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Assemble a lone `.text` fragment and return its bytes.
+    fn enc(line: &str) -> Vec<u8> {
+        let a = Asm::assemble(&format!(".text\n_start:\n{line}\n")).unwrap();
+        a.text
+    }
+
+    #[test]
+    fn known_encodings() {
+        let cases: &[(&str, &[u8])] = &[
+            ("mov rax, rcx", &[0x48, 0x89, 0xC8]),
+            ("mov eax, 60", &[0xB8, 60, 0, 0, 0]),
+            ("mov rax, -1", &[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]),
+            ("mov rax, 0x1122334455667788", &[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]),
+            ("mov rax, [rbp - 8]", &[0x48, 0x8B, 0x45, 0xF8]),
+            ("mov [rsp + 8], rbp", &[0x48, 0x89, 0x6C, 0x24, 0x08]),
+            ("mov r9d, 5", &[0x41, 0xB9, 5, 0, 0, 0]),
+            ("mov [rdi], dl", &[0x88, 0x17]),
+            ("mov [rdi], sil", &[0x40, 0x88, 0x37]),
+            ("mov byte ptr [rdi], 48", &[0xC6, 0x07, 0x30]),
+            ("mov qword ptr [rbp - 72], 0", &[0x48, 0xC7, 0x45, 0xB8, 0, 0, 0, 0]),
+            ("mov rax, [r13]", &[0x49, 0x8B, 0x45, 0x00]),
+            ("mov rax, [r12]", &[0x49, 0x8B, 0x04, 0x24]),
+            ("add rax, rcx", &[0x48, 0x01, 0xC8]),
+            ("sub rsp, 96", &[0x48, 0x83, 0xEC, 0x60]),
+            ("sub rsp, 256", &[0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00]),
+            ("cmp byte ptr [rsi + rdx], 0", &[0x80, 0x3C, 0x16, 0x00]),
+            ("test r9b, 1", &[0x41, 0xF6, 0xC1, 0x01]),
+            ("test rax, rax", &[0x48, 0x85, 0xC0]),
+            ("lea rdi, [rsp + 80]", &[0x48, 0x8D, 0x7C, 0x24, 0x50]),
+            ("movzx eax, al", &[0x0F, 0xB6, 0xC0]),
+            ("movsx rax, word ptr [rax]", &[0x48, 0x0F, 0xBF, 0x00]),
+            ("movsxd rax, eax", &[0x48, 0x63, 0xC0]),
+            ("imul rax, rcx", &[0x48, 0x0F, 0xAF, 0xC1]),
+            ("imul rsi, rsi, 10", &[0x48, 0x6B, 0xF6, 0x0A]),
+            ("shl rax, cl", &[0x48, 0xD3, 0xE0]),
+            ("shr rdx, 63", &[0x48, 0xC1, 0xEA, 0x3F]),
+            ("btr rax, 63", &[0x48, 0x0F, 0xBA, 0xF0, 0x3F]),
+            ("sete al", &[0x0F, 0x94, 0xC0]),
+            ("push rbp", &[0x55]),
+            ("pop r12", &[0x41, 0x5C]),
+            ("idiv rcx", &[0x48, 0xF7, 0xF9]),
+            ("neg rax", &[0x48, 0xF7, 0xD8]),
+            ("cqo", &[0x48, 0x99]),
+            ("rep stosq", &[0xF3, 0x48, 0xAB]),
+            ("addsd xmm0, xmm1", &[0xF2, 0x0F, 0x58, 0xC1]),
+            ("ucomisd xmm1, xmm0", &[0x66, 0x0F, 0x2E, 0xC8]),
+            ("cvtsi2sd xmm0, rax", &[0xF2, 0x48, 0x0F, 0x2A, 0xC0]),
+            ("cvttsd2si rax, xmm0", &[0xF2, 0x48, 0x0F, 0x2C, 0xC0]),
+            ("movq xmm0, rax", &[0x66, 0x48, 0x0F, 0x6E, 0xC0]),
+            ("movq rax, xmm0", &[0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+            ("jmp [rsp + 16]", &[0xFF, 0x64, 0x24, 0x10]),
+        ];
+        for (src, want) in cases {
+            assert_eq!(&enc(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn branches_and_symbols_resolve() {
+        let src = ".text\n.globl _start\n_start:\n    jmp .Lx\n    call .Lx\n.Lx:\n    lea rax, [rip + msg]\n    ret\n.section .rodata\nmsg: .ascii \"hi\\n\"\n";
+        let a = Asm::assemble(src).unwrap();
+        assert_eq!(a.fixups.len(), 3);
+        let elf = a.link().unwrap();
+        // jmp rel32 skips the 5-byte call; call rel32 is 0.
+        assert_eq!(&elf[0x1000..0x100A], &[0xE9, 5, 0, 0, 0, 0xE8, 0, 0, 0, 0]);
+        assert_eq!(&elf[..4], b"\x7fELF");
+        // .rodata sits one page after .text (which is one page long here).
+        let rel = i32::from_le_bytes(elf[0x1000 + 13..0x1000 + 17].try_into().unwrap());
+        assert_eq!(rel, 0x2000 - (0x1000 + 17));
+        assert_eq!(&elf[0x2000..0x2003], b"hi\n");
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        assert!(Asm::assemble("_start:\n    frobnicate rax\n").unwrap_err().contains("line 2"));
+        assert!(Asm::assemble("_start:\n    jmp nowhere\n").and_then(Asm::link).unwrap_err().contains("undefined symbol"));
+        assert!(Asm::assemble("a:\na:\n").unwrap_err().contains("duplicate label"));
+    }
+}

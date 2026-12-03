@@ -1,0 +1,12 @@
+in try
+boom 7
+caught 7
+after
+no throw
+boom 1
+1001 100
+i=0
+loop caught 22
+inner 1
+outer 2
+rethrown 5

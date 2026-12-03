@@ -1,0 +1,10 @@
+U8 buf[200];
+StrPrint(buf, "n=%d u=%u x=%x X=%X o=%o b=%b", -42, 7, 255, 255, 8, 5);
+"%s\n", buf;
+StrPrint(buf, "[%5d][%-5d][%05d][%s][%5s][%-5s][%c][%%]", 42, 42, 42, "hi", "ab", "ab", 'Z');
+"%s\n", buf;
+StrPrint(buf, "start");
+CatPrint(buf, "+%z", 1, "R\0L\0Dump\0Scan\0");
+CatPrint(buf, "+%z", 3, "R\0L\0Dump\0Scan\0");
+CatPrint(buf, " %d", 0);
+"%s\n", buf;

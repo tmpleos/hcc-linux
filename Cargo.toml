@@ -1,0 +1,19 @@
+[package]
+name = "hcc-linux"
+version = "0.1.0"
+edition = "2024"
+description = "A HolyC compiler for Linux that writes x86-64 ELF executables directly: no libc, no assembler, no linker"
+readme = "README.md"
+keywords = ["holyc", "templeos", "compiler", "x86-64", "elf"]
+categories = ["compilers", "command-line-utilities"]
+
+# The command and the library keep the short name.
+[lib]
+name = "hcc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hcc"
+path = "src/main.rs"
+
+[dependencies]

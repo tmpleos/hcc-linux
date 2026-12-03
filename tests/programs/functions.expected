@@ -1,0 +1,18 @@
+add: 5
+nested: 15
+arg order: 7
+fib: 0 1 1 2 3 5 8 13 21 34
+fact: 120 2432902008176640000
+gcd: 21
+sum6: 654321
+bumped by 3
+bumped by 4
+counter: 7
+noreturn: 0
+shadow: 7
+in expr: 104
+inner v = 2
+outer v = 1
+1 3 5 7 
+n = 5
+(0,0)(0,1)(1,0)(1,1)(2,0)(2,1)

@@ -1,0 +1,11 @@
+U8 a[4], b[4];
+a[0] = 1; b[0] = 2;
+"%d %d\n", MemCmp(a, b, 4), MemCmp(b, a, 4);
+I64 v = 5, old;
+old = XchgI64(&v, 9);
+"%d %d\n", old, v;
+"%d %d\n", ClampI64(50, 0, 10), ClampI64(-3, 0, 10);
+U16 w[3];
+MemSetU16(w, 7, 3);
+"%d\n", w[2];
+"%d %d\n", Trunc(2.9)(I64), Floor(-1.5)(I64);

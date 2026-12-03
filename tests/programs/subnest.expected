@@ -1,0 +1,12 @@
+~:[unary] com lex [done] 
+!:[unary] not lex [done] 
+&:[unary] addr [done] 
+x:ident other 
+?:other 
+0:zero 
+1:asm [comma] 
+2:[lex] lock [comma] 
+3:[lex] try [comma] 
+4:[extern-pre] extern [post4] 
+5:[extern-pre] dft [post4] 
+a [s1] [s2] b c d

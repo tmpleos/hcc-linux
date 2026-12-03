@@ -1,0 +1,424 @@
+//! Translates the text of a TempleOS `asm { }` block into the Intel-syntax text that
+//! `asm.rs` assembles.
+//!
+//! Handled: upper-case mnemonics and registers, `NAME::` (exported) and `NAME:` labels,
+//! `@@NN` local labels (scoped to the span between two non-`@@` labels), `disp[reg]` and
+//! `U64 disp[reg]` memory operands, `&Func` (the address of a HolyC function), `//` comments
+//! and the `DU8`/`DU16`/`DU32`/`DU64` data directives.
+//!
+//! Not handled yet (reported as errors): macros such as `PUSH_C_REGS`, `ALIGN`, `IMPORT`,
+//! `USE64`, `REP` string forms and symbolic constants such as `SF_ARG1`.
+
+const SIZES: [(&str, &str); 8] = [
+    ("U8", "byte"),
+    ("I8", "byte"),
+    ("U16", "word"),
+    ("I16", "word"),
+    ("U32", "dword"),
+    ("I32", "dword"),
+    ("U64", "qword"),
+    ("I64", "qword"),
+];
+
+/// `blk` makes local labels unique across blocks.
+pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, String> {
+    let mut out = String::new();
+    let mut scope = 0usize;
+    // A data statement may continue on the next line after a trailing comma.
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut open = false;
+    for (n, raw) in text.lines().enumerate() {
+        let code = raw.split("//").next().unwrap_or("").trim();
+        if open {
+            let last = lines.last_mut().expect("continuation has a first line");
+            last.1.push(' ');
+            last.1.push_str(code);
+        } else {
+            lines.push((n, code.to_string()));
+        }
+        let joined = lines.last().map_or("", |l| l.1.split("//").next().unwrap_or("").trim_end());
+        open = joined.ends_with(',');
+    }
+    for (n, raw) in lines.iter().map(|(n, r)| (*n, r.as_str())) {
+        let err = |m: String| format!("asm line {}: {m}", n + 1);
+        let mut line = raw.split("//").next().unwrap_or("").trim().trim_end_matches(';').trim_end();
+        // Leading labels.
+        while let Some(end) = line.find(':') {
+            let name = &line[..end];
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@')) {
+                break;
+            }
+            let exported = line[end..].starts_with("::");
+            line = line[end + if exported { 2 } else { 1 }..].trim();
+            if let Some(num) = name.strip_prefix("@@") {
+                out.push_str(&format!(".Lasm{blk}_{scope}_{num}:\n"));
+            } else {
+                scope += 1;
+                if exported {
+                    out.push_str(&format!(".globl {name}\n"));
+                }
+                out.push_str(&format!("{name}:\n"));
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (mn, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(a, b)| (a, b.trim()));
+        let up = mn.to_ascii_uppercase();
+        // `IMPORT sym;` only declares an external symbol, which the assembler resolves anyway.
+        if up == "IMPORT" {
+            continue;
+        }
+        if let Some(bits) = up.strip_prefix("DU").and_then(|b| b.parse::<u32>().ok()).filter(|b| matches!(b, 8 | 16 | 32 | 64)) {
+            let bytes = (bits / 8) as usize;
+            let dir = match bits {
+                16 => ".short",
+                32 => ".long",
+                _ => ".quad",
+            };
+            let mut vals: Vec<String> = Vec::new();
+            let flush = |vals: &mut Vec<String>, out: &mut String| {
+                if !vals.is_empty() {
+                    out.push_str(&format!("    .byte {}\n", vals.join(",")));
+                    vals.clear();
+                }
+            };
+            for v in split_top(rest) {
+                let v = v.trim();
+                // `DU8 "text"` / `DU8 'c'` emit the characters (a string has no NUL terminator here).
+                if let Some(chars) = literal_bytes(v) {
+                    if v.starts_with('\'') && chars.len() != 1 {
+                        return Err(err(format!("bad {up} value '{v}'")));
+                    }
+                    vals.extend(chars.iter().map(|b| b.to_string()));
+                    continue;
+                }
+                if let Some(num) = v.strip_prefix("@@") {
+                    flush(&mut vals, &mut out);
+                    out.push_str(&format!("    {dir} .Lasm{blk}_{scope}_{num}\n"));
+                    continue;
+                }
+                let val = eval(v, resolve).map_err(|m| err(format!("bad {up} value '{v}': {m}")))?;
+                match val.sym {
+                    None => vals.extend(val.add.to_le_bytes()[..bytes].iter().map(|b| b.to_string())),
+                    Some(sym) => {
+                        if bits == 8 {
+                            return Err(err(format!("a symbol does not fit DU8: '{v}'")));
+                        }
+                        flush(&mut vals, &mut out);
+                        out.push_str(&format!("    {dir} {sym}{}\n", if val.add == 0 { String::new() } else { format!("{:+}", val.add) }));
+                    }
+                }
+            }
+            flush(&mut vals, &mut out);
+            continue;
+        }
+        let ops = split_top(rest).iter().map(|o| operand(o, blk, scope, resolve)).collect::<Result<Vec<_>, _>>().map_err(err)?;
+        let mn = up.to_ascii_lowercase();
+        if ops.is_empty() {
+            out.push_str(&format!("    {mn}\n"));
+        } else {
+            out.push_str(&format!("    {mn} {}\n", ops.join(", ")));
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves compile-time names the assembler cannot know: `sizeof X` and `Class.member` offsets.
+pub type Resolver<'a> = &'a dyn Fn(&str) -> Option<i64>;
+
+/// A constant plus an optional symbol: `sym + add`.
+struct Val {
+    sym: Option<String>,
+    add: i64,
+}
+
+/// Evaluates `1048576+CSysFixedArea.init_fpu_mmx`, `sizeof(CGDT)-1`, `&Func`, `LABEL+8`, ...
+fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
+    let e = e.trim();
+    if let Some(inner) = e.strip_prefix('(').and_then(|r| r.strip_suffix(')'))
+        && inner.chars().try_fold(0i32, |d, c| match c {
+            '(' => Some(d + 1),
+            ')' => (d > 0).then_some(d - 1),
+            _ => Some(d),
+        }) == Some(0)
+    {
+        return eval(inner, resolve);
+    }
+    // Shifts bind loosest: split at the last top-level `<<` / `>>`.
+    {
+        let (mut d, mut at) = (0i32, None);
+        let b = e.as_bytes();
+        for i in 0..b.len().saturating_sub(1) {
+            match b[i] {
+                b'(' => d += 1,
+                b')' => d -= 1,
+                b'<' | b'>' if d == 0 && b[i + 1] == b[i] => at = Some(i),
+                _ => {}
+            }
+        }
+        if let Some(i) = at {
+            let (l, r) = (eval(&e[..i], resolve)?, eval(&e[i + 2..], resolve)?);
+            if r.sym.is_some() || (l.sym.is_some() && l.add != 0) {
+                return Err("a symbol cannot be shifted".into());
+            }
+            let sh = r.add as u32;
+            return Ok(Val { sym: None, add: if b[i] == b'<' { l.add << sh } else { l.add >> sh } });
+        }
+    }
+    let mut total = Val { sym: None, add: 0 };
+    let (mut depth, mut start, mut sign) = (0i32, 0usize, 1i64);
+    let e = e.trim();
+    let mut terms: Vec<(i64, &str)> = Vec::new();
+    for (i, c) in e.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '+' | '-' if depth == 0 && i > start => {
+                terms.push((sign, e[start..i].trim()));
+                sign = if c == '-' { -1 } else { 1 };
+                start = i + 1;
+            }
+            '-' if depth == 0 && e[start..i].trim().is_empty() => sign = -sign,
+            _ => {}
+        }
+    }
+    terms.push((sign, e[start..].trim().trim_start_matches('-').trim()));
+    if e.is_empty() {
+        return Err("empty expression".into());
+    }
+    for (sg, t) in terms {
+        if t.is_empty() {
+            return Err("empty term".into());
+        }
+        if t.contains(['*', '/']) && !(t.starts_with('(') && t.ends_with(')') && eval(t, resolve).is_ok()) {
+            // Products and quotients of constants (`MP_VECT_ADDR/16`), left to right.
+            let mut acc: Option<i64> = None;
+            let mut op = '*';
+            let mut cur = String::new();
+            let mut pd = 0i32;
+            for c in t.chars().chain(std::iter::once('*')) {
+                match c {
+                    '(' => pd += 1,
+                    ')' => pd -= 1,
+                    _ => {}
+                }
+                if matches!(c, '*' | '/') && pd == 0 {
+                    let v = eval(&cur, resolve)?;
+                    if v.sym.is_some() {
+                        return Err("a symbol cannot be multiplied or divided".into());
+                    }
+                    acc = Some(match (acc, op) {
+                        (None, _) => v.add,
+                        (Some(a), '*') => a * v.add,
+                        (Some(_), _) if v.add == 0 => return Err("division by zero".into()),
+                        (Some(a), _) => a / v.add,
+                    });
+                    op = c;
+                    cur.clear();
+                } else {
+                    cur.push(c);
+                }
+            }
+            total.add += sg * acc.unwrap_or(0);
+        } else if let Some(n) = parse_int(t) {
+            total.add += sg * n;
+        } else if let Some(inner) = t.strip_prefix("sizeof(").and_then(|r| r.strip_suffix(')')) {
+            total.add += sg * resolve(&format!("sizeof {}", inner.trim())).ok_or_else(|| format!("unknown sizeof({inner})"))?;
+        } else if let Some(name) = t.strip_prefix('&').filter(|n| is_ident(n)) {
+            if total.sym.is_some() || sg < 0 {
+                return Err("only one positive symbol is supported".into());
+            }
+            total.sym = Some(format!("hcf_{name}"));
+        } else if is_ident(t) {
+            if total.sym.is_some() || sg < 0 {
+                return Err("only one positive symbol is supported".into());
+            }
+            total.sym = Some(t.to_string());
+        } else if t.contains('.') && t.split('.').all(is_ident) {
+            total.add += sg * resolve(t).ok_or_else(|| format!("unknown member '{t}'"))?;
+        } else {
+            return Err(format!("cannot evaluate '{t}'"));
+        }
+    }
+    Ok(total)
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The bytes of a `"string"` or `'c'` literal, with HolyC escapes (`$$` is a single `$`).
+fn literal_bytes(v: &str) -> Option<Vec<u8>> {
+    let q = v.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = v.strip_prefix(q)?.strip_suffix(q)?;
+    let mut out = Vec::new();
+    let mut it = inner.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => out.push(match it.next()? {
+                'n' => b'\n',
+                't' => b'\t',
+                'r' => b'\r',
+                '0' => 0,
+                o => o as u8,
+            }),
+            '$' if it.peek() == Some(&'$') => {
+                it.next();
+                out.push(b'$');
+            }
+            c => out.push(c as u8),
+        }
+    }
+    Some(out)
+}
+
+fn parse_int(s: &str) -> Option<i64> {
+    let (neg, s) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+    let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => i64::from_str_radix(h, 16).ok()?,
+        None => s.parse::<i64>().ok()?,
+    };
+    Some(if neg { -n } else { n })
+}
+
+fn split_top(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let (mut depth, mut start, mut out, mut quoted) = (0, 0, Vec::new(), false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '[' if !quoted => depth += 1,
+            ']' if !quoted => depth -= 1,
+            ',' if depth == 0 && !quoted => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+fn is_reg(s: &str) -> bool {
+    const R: [&str; 16] = ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"];
+    let u = s.to_ascii_uppercase();
+    R.contains(&u.as_str())
+        || (u.starts_with('E') && R.contains(&format!("R{}", &u[1..]).as_str()))
+        || matches!(u.as_str(), "AX" | "CX" | "DX" | "BX" | "SI" | "DI" | "AL" | "CL" | "DL" | "BL" | "SIL" | "DIL")
+        || (u.starts_with('R') && (u.ends_with('D') || u.ends_with('W') || u.ends_with('B')) && u[1..u.len() - 1].parse::<u8>().is_ok())
+}
+
+fn operand(o: &str, blk: usize, scope: usize, resolve: Resolver) -> Result<String, String> {
+    let o = o.trim();
+    // `FS:U8 CTask.x[RAX]`: a segment override before the size keyword.
+    let (seg0, o) = match o.split_once(':') {
+        Some((s, r)) if matches!(s.to_ascii_uppercase().as_str(), "FS" | "GS") => (format!("{}:", s.to_ascii_lowercase()), r.trim()),
+        _ => (String::new(), o),
+    };
+    // Optional size keyword before a memory operand.
+    let (size, body) = SIZES
+        .iter()
+        .find_map(|(t, p)| o.strip_prefix(t).filter(|r| r.starts_with(char::is_whitespace)).map(|r| (Some(*p), r.trim())))
+        .unwrap_or((None, o));
+    if let Some(open) = body.find('[').filter(|_| body.ends_with(']')) {
+        let (disp, inner) = (body[..open].trim(), &body[open + 1..body.len() - 1]);
+        // `GS:CCPU.addr[RAX]`: a segment override before the displacement.
+        let (seg, disp) = match disp.split_once(':') {
+            Some((s, d)) if matches!(s.to_ascii_uppercase().as_str(), "FS" | "GS") => (format!("{}:", s.to_ascii_lowercase()), d.trim()),
+            _ => (seg0, disp),
+        };
+        let inner = inner.split('+').map(|p| p.trim()).map(|p| if is_reg(p) { p.to_ascii_lowercase() } else { p.to_string() }).collect::<Vec<_>>().join(" + ");
+        let mem = match disp {
+            "" => format!("{seg}[{inner}]"),
+            d => match eval(d, resolve) {
+                Ok(Val { sym: None, add: n }) => format!("{seg}[{inner} {} {}]", if n < 0 { '-' } else { '+' }, n.abs()),
+                _ => return Err(format!("symbolic displacement '{d}' is not supported")),
+            },
+        };
+        return Ok(size.map_or(mem.clone(), |p| format!("{p} ptr {mem}")));
+    }
+    if let Some(p) = size {
+        // `U32 LAPIC_EOI`: an absolute address (constant or symbol) is a memory operand.
+        return match eval(body, resolve) {
+            Ok(v) => Ok(match v.sym {
+                None => format!("{p} ptr [{}]", v.add),
+                Some(sym) if v.add == 0 => format!("{p} ptr [{sym}]"),
+                Some(sym) => format!("{p} ptr [{sym}{:+}]", v.add),
+            }),
+            Err(_) => Err(format!("size keyword without memory operand in '{o}'")),
+        };
+    }
+    if is_reg(body) {
+        return Ok(body.to_ascii_lowercase());
+    }
+    if let Some(n) = parse_int(body) {
+        return Ok(n.to_string());
+    }
+    if let Some(name) = body.strip_prefix('&') {
+        return Ok(format!("hcf_{name}"));
+    }
+    if let Some(num) = body.strip_prefix("@@") {
+        return Ok(format!(".Lasm{blk}_{scope}_{num}"));
+    }
+    if body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !body.is_empty() {
+        // A label defined in the same block (jump / call target).
+        return Ok(body.to_string());
+    }
+    if let Ok(v) = eval(body, resolve) {
+        return Ok(match v.sym {
+            None => v.add.to_string(),
+            Some(sym) if v.add == 0 => sym,
+            Some(sym) => format!("{sym}{:+}", v.add),
+        });
+    }
+    Err(format!("cannot translate operand '{o}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_labels_and_operands() {
+        let t = translate("F::\n\tPUSH RBP\n\tMOV RAX,U64 8[RBP]\n@@05:\tJNZ @@05\n\tCALL &Foo\n\tRET\n", 3, &|_| None).unwrap();
+        assert_eq!(
+            t,
+            ".globl F\nF:\n    push rbp\n    mov rax, qword ptr [rbp + 8]\n.Lasm3_1_05:\n    jnz .Lasm3_1_05\n    call hcf_Foo\n    ret\n"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_forms() {
+        assert!(translate("MOV RAX,U64 SF_ARG1[RBP]\n", 0, &|_| None).is_err());
+    }
+
+    #[test]
+    fn data_directives() {
+        assert_eq!(translate("DU16 1,0x102\n", 0, &|_| None).unwrap(), "    .byte 1,0,2,1\n");
+    }
+
+    #[test]
+    fn evaluates_constants_symbols_and_offsets() {
+        let r = |n: &str| match n {
+            "sizeof CGDT" => Some(16),
+            "CCPU.addr" => Some(24),
+            _ => None,
+        };
+        // A symbol in DU data becomes a relocation; constants stay bytes.
+        assert_eq!(translate("DU32 &Foo\n", 0, &r).unwrap(), "    .long hcf_Foo\n");
+        assert_eq!(translate("DU16 sizeof(CGDT)-1\n", 0, &r).unwrap(), "    .byte 15,0\n");
+        assert_eq!(translate("DU8 1,\"ab\",'\\n'\n", 0, &r).unwrap(), "    .byte 1,97,98,10\n");
+        // A data statement continues after a trailing comma.
+        assert_eq!(translate("DU8 1,\n 2\n", 0, &r).unwrap(), "    .byte 1,2\n");
+        // Constant arithmetic in operands, segment overrides and absolute memory.
+        assert_eq!(translate("MOV RAX,(2+3)*4/2\n", 0, &r).unwrap(), "    mov rax, 10\n");
+        assert_eq!(translate("MOV RAX,1<<4\n", 0, &r).unwrap(), "    mov rax, 16\n");
+        assert_eq!(translate("MOV RDI,U64 GS:CCPU.addr[RAX]\n", 0, &r).unwrap(), "    mov rdi, qword ptr gs:[rax + 24]\n");
+        assert_eq!(translate("MOV EAX,U32 4096\n", 0, &r).unwrap(), "    mov eax, dword ptr [4096]\n");
+        assert!(translate("DU8 &Foo\n", 0, &r).is_err());
+    }
+}

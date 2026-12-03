@@ -1,0 +1,8 @@
+n=0:zero 
+n=1:[pre] one [post] 
+n=2:[pre] two-three four [post] 
+n=3:[pre] two-three four [post] 
+n=4:[pre] four [post] 
+n=5:other 
+n=6:other 
+a [pre] seven [post]

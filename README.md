@@ -1,0 +1,142 @@
+<p align="center">
+  <img src="docs/img/banner.svg" width="800" alt="hcc-linux: a HolyC compiler for Linux. HolyC in, x86-64 ELF out: no libc, no assembler, no linker. Pipeline: lexer, parser, codegen, asm, ELF.">
+</p>
+
+<p align="center">
+  <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
+  <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
+  <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
+  <img alt="104 test programs" src="https://img.shields.io/badge/test%20programs-104-AA5500?style=flat-square">
+</p>
+
+**hcc-linux** compiles [HolyC](https://templeos.org), the language of TempleOS, into native Linux
+executables. It is written from scratch in Rust and has no dependencies. It has its own x86-64
+assembler and ELF writer, so a `.HC` file becomes a running program without libc, `as` or `ld`.
+
+```console
+$ cat hello.HC
+"Hello, World\n";
+$ hcc run hello.HC
+Hello, World
+$ hcc build hello.HC -o hello && ls -l hello
+-rwxr-xr-x 1 you you 8205 hello      # a complete static executable
+```
+
+## TempleOS compiles
+
+The test that counts is TempleOS itself. hcc compiles **every file in TempleOS's own Kernel,
+Compiler and Adam builds**: 188 files, about 70,000 lines of HolyC written for Terry Davis's
+compiler, and the source files are not modified.
+
+<p align="center">
+  <img src="docs/img/coverage.svg" width="800" alt="TempleOS source compiled by hcc. Kernel: 68 files, 19,060 of 19,443 lines. Compiler: 31 files, 18,149 of 18,149 lines. Adam: 89 files, 32,709 of 38,231 lines. The rest is outside TempleOS's build and not tried yet.">
+</p>
+
+| Tree | In the build | Compiles | How it is checked |
+|---|---:|---:|---|
+| `Kernel/` | 68 files, 19,060 lines | **all** | each file against the real `KernelA/B/C.HH`; `BlkDev/` joined in `MakeBlkDev.HC` order |
+| `Compiler/` | 31 files, 18,149 lines | **all** | one unit, in `Compiler.PRJ` order |
+| `Adam/` | 89 files, 32,709 lines | **all** | every `MakeAdam.HC` item, then the whole chain as one unit |
+
+With `--release` on a Ryzen 7 5800X, the joined Adam chain (33k lines plus the kernel headers)
+compiles to 327k lines of assembly in about **0.17 s**.
+
+> [!NOTE]
+> Here "compiles" means "becomes x86-64 assembly". The units are not yet linked into one image
+> or booted. Functions defined in another unit come from stub headers in [`include/`](include).
+> Files outside TempleOS's build (`Adam/Opt/`, `Snd/`, `FileSysISO.HC`, …) have not been tried.
+
+## Quick start
+
+```sh
+cargo build --release
+./target/release/hcc run tests/programs/hello.HC
+```
+
+```text
+hcc build <file.HC>... [-o out]   compile to a native Linux executable
+hcc run   <file.HC>...            compile and run
+hcc asm   <file.HC>...            print the generated assembly (Intel syntax)
+
+several files form one program; later files see earlier ones
+-i <header.HH>   include a header first, as if the file began with #include (repeatable)
+--as             build through binutils (as + ld) instead of the built-in assembler
+```
+
+## Language
+
+Real HolyC, not a C dialect. These parts of TempleOS's language work:
+
+| Area | Supported |
+|---|---|
+| **Types** | `I8 U8 I16 U16 I32 U32 I64 U64 F64 U0 Bool`, pointers, multi-dimensional arrays, `class` / `union` with inheritance and packed layout, function pointers |
+| **HolyC syntax** | bare-string print statements (`"x = %d\n", x;`), `Foo;` calls, default and skipped arguments (`F(, 2)`), variadic `...` with `argc` / `argv`, chained comparisons (`1 < i < 9`), the `` ` `` power operator, multi-character constants (`'AB'`) |
+| **Control flow** | `if`, `while`, `do`, `for`, `goto`, `switch` with ranges (`case 3...9:`), auto-numbered `case:` and `start:` / `end:` sub-switches, `try` / `catch` / `throw` across calls |
+| **Systems features** | `asm { }` blocks in TempleOS syntax, `reg` / `noreg` locals bound to registers, `lock` statements, `static` locals, `extern` / `_extern` / `import`, function redefinition with TempleOS shadowing rules |
+| **Preprocessor** | `#include`, `#define`, `#if` / `#ifdef` / `#ifndef` / `#else` / `#endif`, `\` line continuation |
+| **Source format** | CP437 source, DolDoc commands in strings, binary sprite data after the NUL (`$IB$`, `$IS$`) |
+| **Runtime** | `Print` / `StrPrint` / `CatPrint` (`%d %u %x %X %o %b %s %c %f` with flags, width and precision), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Ln Exp Pow Log2 Log10 Round Floor Ceil` |
+
+<details>
+<summary>Semantics in detail</summary>
+
+- **Operator precedence follows HolyC**: bitwise operators bind tighter than comparisons, and shifts bind tighter than `*`. `^^` is logical XOR.
+- **Integer widths** narrow on store and sign- or zero-extend on load. Narrow parameters and return values are truncated too.
+- **`F64`** is the only float type, as in HolyC. It is kept as its bit pattern in an ordinary 8-byte slot, so it works in arrays, classes and through pointers. Arithmetic uses SSE2. Mixing an integer with an `F64` converts the integer, and storing an `F64` into an integer truncates it.
+- **Classes** are packed with no padding. A derived class puts its base members first, so a `B *` works as an `A *`. Classes are assigned, passed and returned by value. Declared class variables start zeroed, and brace initializers nest.
+- **Exceptions**: `throw(code)` unwinds through calls, loops and `return`, and the catch block reads the code from `except_ch`. An uncaught throw prints `unhandled exception` and exits with status 1.
+- **Redefining a function** creates a new symbol. Code after the new definition calls it, and code before keeps the old one, matching TempleOS's hash-table shadowing.
+
+</details>
+
+## How it works
+
+```
+ .HC ──► lexer ──► parser ──► codegen ──► asm ──► ELF
+         CP437,    AST,       x86-64      own        static, 3 segments
+         #define,  types,     Intel       assembler  .text / .rodata / .bss
+         DolDoc    scopes     syntax      + fix-ups  no libc
+```
+
+- **`asm.rs`** assembles exactly the instruction forms `codegen` emits, about 70 of them. Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
+- **`tasm.rs`** translates TempleOS `asm { }` blocks (`NAME::` labels, `@@NN` local labels, `disp[reg]`, `DU8`…`DU64`) into the same assembler input.
+- **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program.
+
+<p align="center">
+  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 3,500 lines; the whole compiler is about 7,500 lines.">
+</p>
+
+## Testing
+
+```sh
+cargo test               # unit tests + all 104 tests/programs/*.HC, output compared to *.expected
+scripts/kernelreg.sh     # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
+scripts/adamreg.sh       # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
+```
+
+Every line of the two regression scripts should end in `OK`. They expect a TempleOS source tree
+next to this repo, at `../TempleOS`.
+
+## Roadmap
+
+- [x] HolyC language core, classes, floats, exceptions, `asm { }`
+- [x] Built-in assembler and ELF writer
+- [x] TempleOS Kernel, Compiler and Adam compile
+- [ ] Link the compiled units into one image and run it
+- [ ] An IR with register allocation (today's code generator is a stack machine)
+- [ ] `%e` / `%g` formatting
+- [ ] `Apps/`, `Demo/` and the rest of TempleOS
+
+## Images
+
+The pictures in this README are generated SVGs: TempleOS's 16-color palette, with every letter
+drawn from TempleOS's own 8×8 system font (`Kernel/FontStd.HC`). To regenerate them:
+
+```sh
+python3 scripts/readme_svg.py
+```
+
+---
+
+<sub>HolyC and TempleOS are the work of Terry A. Davis (1969–2018). TempleOS is public domain.
+hcc-linux is an independent project and shares no code with the original compiler.</sub>

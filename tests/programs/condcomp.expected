@@ -1,0 +1,4 @@
+flag on
+ndef else
+sum 6
+done

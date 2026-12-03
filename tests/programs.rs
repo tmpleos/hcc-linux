@@ -1,0 +1,62 @@
+//! Compiles every tests/programs/*.HC, runs it, and compares stdout to *.expected.
+use std::fs;
+use std::process::Command;
+
+#[test]
+fn programs_produce_expected_output() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+    let mut n = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("HC") {
+            continue;
+        }
+        let expected = fs::read(path.with_extension("expected")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("run").arg(&path).output().unwrap();
+        assert!(out.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "{}", path.display());
+        n += 1;
+    }
+    assert!(n >= 2, "no test programs found");
+}
+
+#[test]
+fn compile_errors_are_reported() {
+    let f = std::env::temp_dir().join(format!("hcc-bad-{}.HC", std::process::id()));
+    fs::write(&f, "\"unterminated").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("asm").arg(&f).output().unwrap();
+    let _ = fs::remove_file(&f);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unterminated string"));
+}
+
+#[test]
+fn binutils_path_still_works() {
+    // `--as` goes through `as` + `ld`; it must agree with the built-in assembler.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+    let path = format!("{dir}/float.HC");
+    let out = Command::new(env!("CARGO_BIN_EXE_hcc")).args(["run", "--as", &path]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, fs::read(format!("{dir}/float.expected")).unwrap());
+}
+
+#[test]
+fn errors_name_the_file_and_line_they_come_from() {
+    // Second input file, and a header included from it: each error names its own file and line.
+    let dir = std::env::temp_dir().join(format!("hcc-loc-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.HC"), "I64 x;\nx = 1;\n").unwrap();
+    fs::write(dir.join("b.HC"), "\n\nx = ;\n").unwrap();
+    fs::write(dir.join("h.HH"), "\n\n\nI64 F() { return zz; }\n").unwrap();
+    fs::write(dir.join("c.HC"), "#include \"h.HH\"\n").unwrap();
+    let run = |files: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("asm").args(files).current_dir(&dir).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let b = run(&["a.HC", "b.HC"]);
+    let h = run(&["a.HC", "c.HC"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(b.starts_with("b.HC:3:5: error: expected an expression"), "{b}");
+    assert!(h.contains("h.HH:4:18: error: undeclared variable 'zz'"), "{h}");
+}

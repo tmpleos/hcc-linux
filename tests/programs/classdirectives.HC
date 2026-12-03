@@ -1,0 +1,13 @@
+extern class CNode;
+class CList { CNode *head; I64 n; };
+class CNode { CNode *next; I64 v;
+  ;
+  $$=($$+15)&-16;
+  I64 tail;
+};
+CNode a;
+Print("%d\n", sizeof(CNode));
+CList l;
+l.head = &a;
+a.v = 7;
+Print("%d\n", l.head->v);
