@@ -51,6 +51,7 @@ U0 LinuxBootDrv()
   DirMk("B:/Adam");
   DirMk("B:/Adam/God");
   LinuxCopyFile("@TEMPLEOS@/Adam/God/Vocab.DD","B:/Adam/God/Vocab.DD"); //HolySpirit.HC GodInit
+  LinuxCopyFile("@TEMPLEOS@/HomeLocalize.HC","B:/HomeLocalize.HC"); //MakeHome.HC
   //The headers StartOS.HC includes, for the run-time compiler.
   DirMk("B:/Kernel");
   DirMk("B:/Compiler");

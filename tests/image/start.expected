@@ -14,5 +14,7 @@ templates=359
 Make Directory:/Home
 Make Directory:/Tmp
 registry_version=5.030
+once=1 1
+mouse scale=0.5
 served=42
 from adam

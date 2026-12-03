@@ -384,7 +384,8 @@ impl<'a> Parser<'a> {
             }
             let mut ty = &v.ty;
             let mut dims = String::new();
-            if v.array {
+            // A class value is stored like an array of slots, but declared as one variable.
+            if v.array && !matches!(ty, Ty::Class(_)) {
                 let Ty::Ptr(elem) = ty else { continue };
                 let size = self.size_of(elem);
                 if size == 0 || v.bytes == 0 {

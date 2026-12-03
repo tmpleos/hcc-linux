@@ -25,8 +25,8 @@ ExePrint("U8 *s=StrNew(\"run time\");\"%%s len=%%d\\n\",s,StrLen(s);");
 // Operations the compiler copies from Templates.HC.
 "templates=%d\n",ExePrint("AbsI64(-3)*100+SignI64(-9)*10+StrLen(\"abcd\")+ToUpper('a');");
 ExePrint("F64 r=Sqrt(16.0)+Abs(-2.5);\"%%5.2f\\n\",r;");
-// The rest of KMain.HC's boot that needs no hardware (the window manager and, for now, the
-// registry are left out), ending in server mode; another task has Adam compile and print.
+// The rest of the boot that needs no hardware (the window manager is left out), ending in server
+// mode; another task has Adam compile and print.
 LBts(&sys_run_level,RLf_COMPILER);
 HomeSet("/Home");
 DirMk("/Home");
@@ -34,6 +34,13 @@ DirMk("/Tmp");
 LBts(&sys_run_level,RLf_HOME);
 RegInit;
 "registry_version=%5.3f\n",registry_version;
+// Once.HC's and MakeHome.HC's steps. /Home is empty, so "~/HomeLocalize" is the root's copy. The
+// other home files call Adam functions that no header declares, so run-time code cannot yet.
+OnceExe;
+"once=%d %d\n",Bt(&sys_run_level,RLf_ONCE_ADAM),Bt(&sys_run_level,RLf_ONCE_USER);
+ms_hard.scale.x=0;
+ExePrint("Cd(\"/Home\");;\n#include \"~/HomeLocalize\"\n");
+"mouse scale=%3.1f\n",ms_hard.scale.x;
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 U0 ImageProbe(I64)
 {
