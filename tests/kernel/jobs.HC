@@ -58,7 +58,7 @@ U0 SpawnedByAdam(U8 *data)
 {
   "%s, parent %s, data %d\n",Fs->task_name,Fs->parent_task->task_name,data;
 }
-U0 User(U8 *)
+U0 UserTask(U8 *)
 {
   CJob *j1=JobQue(&Square,7,0,0),*j2=JobQue(&Square,9,0,0);
   CTask *t;
@@ -73,7 +73,7 @@ U0 User(U8 *)
     Fs->catch_except=TRUE;
   }
 }
-CTask *user=Spawn(&User,NULL,"User");
+CTask *user=Spawn(&UserTask,NULL,"User");
 while (TaskValidate(user)) {
   JobsHndlr(GetRFlags);
   Yield;

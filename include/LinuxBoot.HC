@@ -115,6 +115,28 @@ U0 LinuxBootTables()
 }
 LinuxBootTables;
 
+// Print() hands its text to PutS() (Kernel/KeyDev.HC), which offers it to the StdOut devices.
+// There is no window manager to draw it: the device here writes it to Linux's stdout.
+#define LINUX_SYS_WRITE	1
+
+Bool LinuxPutS(U8 *st)
+{
+  I64 n=StrLen(st),i;
+  while (n>0 && (i=LinuxSyscall(LINUX_SYS_WRITE,1,st,n))>0) {
+    st+=i;
+    n-=i;
+  }
+  return TRUE;
+}
+
+Bool LinuxPutKey(I64 ch,I64)
+{
+  LinuxSyscall(LINUX_SYS_WRITE,1,&ch,1);
+  return TRUE;
+}
+KeyDevInit;
+KeyDevAdd(&LinuxPutKey,&LinuxPutS,0x50000000,FALSE); //Before the raw VGA screen (0x60000000).
+
 // Kernel/KMain.HC's Reboot() resets the machine; here it ends the process (Sched.HC jumps to it
 // on <CTRL-ALT-DEL>).
 U0 Reboot()
