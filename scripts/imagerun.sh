@@ -148,6 +148,11 @@ old = 'Bool ChkPtr(U8 *ptr)\n{'
 if text.count(old) != 1:
     sys.exit('imagerun: ChkPtr definition not found')
 text = text.replace(old, old + '\n  return ptr>=0x1000 && !LinuxSyscall(26,ptr(I64)&~0xFFF,1,1);')
+# One core: JobQue() wakes the Seth task without an interrupt, and there is no local APIC to write.
+old = 'U0 MPInt(U8 num,I64 cpu_num=1)\n{'
+if text.count(old) != 1:
+    sys.exit('imagerun: MPInt definition not found')
+text = text.replace(old, old + '\n  if (mp_cnt==1)\n    return;')
 open(f'{W}/prog.HC', 'w', encoding='latin-1').write(text)
 PY
 

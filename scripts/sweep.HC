@@ -41,6 +41,12 @@ U8 sweep_name[512];
 MemSet(sweep_name,0,512);
 LinuxSyscall(0,0,sweep_name,511);
 "[sweep]\n";
-ExePrint("#include \"%s\";",sweep_name);
-"\n[done]\n";
-LinuxSyscall(60,0);
+// Adam is core 0's Seth task: run the file in a child, so that Adam can serve its jobs.
+U0 SweepRun(I64)
+{
+  ExePrint("#include \"%s\";",sweep_name);
+  "\n[done]\n";
+  LinuxSyscall(60,0);
+}
+Spawn(&SweepRun,NULL,"Sweep",,adam_task);
+SrvTaskCont;
