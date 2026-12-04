@@ -122,13 +122,14 @@ defs = [m.group(0).rstrip() for f in srcs
         if not m.group(0).rstrip().endswith('\\')]
 out.append('\nU0 LinuxDeclDefines()\n{\n'
            + ''.join(f'  ExePrint("%s\\n","{lit(d.strip())}");\n' for d in defs) + '}\n')
-# Likewise the classes that Adam's .HC files define along with a global (`class CGrGlbls {...} gr;`):
-# no header has them, and LinuxDeclGlbls() leaves out a global whose class is unknown.
+# Likewise the classes that Adam's .HC files define, alone or with a global (`class CGrGlbls
+# {...} gr;`): no header has them, programs use them (CCtrlBttnState), and LinuxDeclGlbls() leaves
+# out a global whose class is unknown.
 classes = []
 # AdamFns.HH holds those of the Make*.HC files (doldoc, gr, ...).
 for p in ['include/AdamFns.HH'] + [f'../TempleOS/{f}.HC' for f in files if f.startswith('Adam/')]:
     body = re.sub(r'//.*|(?m:^[ \t]*#define.*$)', '', rd(p).split('\0')[0])
-    classes += re.findall(r'(?ms)^(?:public[ \t]+)?class[ \t]+(\w+)\s*(\{(?:(?!^\}).)*^\})[ \t]*\**\w', body)
+    classes += re.findall(r'(?ms)^(?:public[ \t]+)?class[ \t]+(\w+)\s*(\{(?:(?!^\}).)*^\})[ \t]*(?:;|\**\w)', body)
 out.append('\nU0 LinuxDeclClasses()\n{\n'
            + ''.join(f'  if (!HashFind("{n}",adam_task->hash_table,HTT_CLASS))\n'
                      f'    ExePrint("%s\\n","' + lit(f'class {n} {b};').replace('\n', '\\n') + '");\n'

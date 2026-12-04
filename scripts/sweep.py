@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""#include every demo and app of ../TempleOS at the image's run-time compiler, one process each,
+and list those that do not run to the end. A demo that waits for input times out.
+
+usage: scripts/sweep.py [OUTDIR]     after `cargo build`; results also go to OUTDIR/res.json
+"""
+import collections, concurrent.futures as cf, glob, json, os, subprocess, sys, tempfile
+
+repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+templeos = os.path.realpath(f'{repo}/../TempleOS')
+out = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix='sweep-'))
+os.makedirs(out, exist_ok=True)
+
+# The image's drive B: holds Doc and Demo only: copy Apps to it too.
+apps = []
+for d, subdirs, names in os.walk(f'{templeos}/Apps'):
+    subdirs.sort()
+    rel = os.path.relpath(d, templeos)
+    apps.append(f'DirMk("B:/{rel}");')
+    apps += [f'LinuxCopyFile("{templeos}/{rel}/{x}","B:/{rel}/{x}");' for x in sorted(names)]
+with open(f'{repo}/scripts/sweep.HC') as f:
+    prog = f.read().replace('@APPS@', '\n'.join(apps))
+with open(f'{out}/sweep.HC', 'w') as f:
+    f.write(prog)
+subprocess.run([f'{repo}/scripts/imagerun.sh', f'{out}/sweep.HC', '-o', f'{out}/image'], check=True)
+
+os.chdir(templeos)
+files = sorted(glob.glob('Demo/**/*.HC', recursive=True))
+for d in sorted(glob.glob('Apps/*')):
+    entry = [f for f in (f'{d}/Run.HC', f'{d}/Load.HC') if os.path.exists(f)]
+    files += entry[:1] or sorted(glob.glob(f'{d}/*.HC'))
+
+def run(f):
+    try:
+        p = subprocess.run([f'{out}/image'], input=f'::/{f}'.encode(), capture_output=True,
+                           timeout=8, cwd=out)
+        rc, o = p.returncode, p.stdout
+    except subprocess.TimeoutExpired as x:
+        rc, o = 'timeout', x.stdout or b''
+    o = o.decode('latin-1')
+    return f, rc, o.split('[sweep]\n', 1)[-1][-1500:], '[sweep]' in o
+
+with cf.ThreadPoolExecutor(8) as ex:
+    res = list(ex.map(run, files))
+with open(f'{out}/res.json', 'w') as f:
+    json.dump(res, f)
+for f, rc, o, _ in res:
+    # A compile error leaves the exit status 0: list those too.
+    errors = [l for l in o.split('\n') if 'ERROR' in l and 'File not found' not in l]
+    if errors:
+        print('!!', f, errors[0][-200:])
+    elif not (rc == 0 and '[done]' in o):
+        print('##', f, rc, ' | '.join(o.strip().split('\n')[-4:])[-260:])
+# Keys: exit status, ran to the end, start-up finished.
+print(len(res), collections.Counter((str(r[1]), '[done]' in r[2], r[3]) for r in res))
+print('results in', out)
