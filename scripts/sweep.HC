@@ -34,6 +34,7 @@ ExePrint("#include \"/Adam/Gr/Gr.HH\"\n");
 LinuxDeclDefines;
 LinuxDeclClasses;
 LinuxDeclGlbls;
+LinuxDeclFuns;
 LBts(&sys_run_level,RLf_DOC); //#include reads files as DolDocs
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 Cd("B:/Home");

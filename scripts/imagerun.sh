@@ -134,6 +134,17 @@ out.append('\nU0 LinuxDeclClasses()\n{\n'
            + ''.join(f'  if (!HashFind("{n}",adam_task->hash_table,HTT_CLASS))\n'
                      f'    ExePrint("%s\\n","' + lit(f'class {n} {b};').replace('\n', '\\n') + '");\n'
                      for n, b in classes) + '}\n')
+# And Adam's public functions: those no header declares are only addresses to the run-time compiler,
+# which then cannot call them with arguments (GetDate).
+funs = []
+for f in files:
+    if f.startswith('Adam/'):
+        body = re.sub(r'(?s)/\*.*?\*/|//[^\n]*', '', rd(f'../TempleOS/{f}.HC').split('\0')[0])
+        funs += re.findall(r'(?m)^public[ \t]+((?:\w+[ \t*]+)+(\w+)\((?:[^{};"]|"[^"\n]*")*\))\s*\{', body)
+out.append('\nU0 LinuxDeclFuns()\n{\n'
+           + ''.join(f'  if (!HashFind("{n}",adam_task->hash_table,HTT_FUN))\n'
+                     f'    ExePrint("%s\\n","' + lit(f'extern {d};').replace('\n', '\\n') + '");\n'
+                     for d, n in funs) + '}\n')
 text = ''.join(out)
 # hcc takes default arguments from the definition; TempleOS callers compile against the headers.
 # Where the two differ and it matters, give the definition the header's: without CompilerB.HH's
