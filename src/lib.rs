@@ -51,6 +51,7 @@ pub fn compile_files_to_so(
     let mut tokens = lexer::lex_files(files, base, map)?;
     let mut all = prelude::needed(&tokens)?;
     let user = tokens.clone();
+    let prelude_len = all.len();
     all.append(&mut tokens);
     let mut prog = parser::parse(&all)?;
     let mut notes = std::mem::take(&mut prog.notes);
@@ -61,9 +62,22 @@ pub fn compile_files_to_so(
             None => exports.push(f),
         }
     }
-    let asm = codegen::generate_with(&prog, Some(&exports));
+    let mut asm = codegen::generate_with(&prog, Some(&exports));
+    // Each global is exported under its own name, and as `hc_name`, a pointer to it. C goes
+    // through the pointer: a direct reference would make the executable its own copy.
+    let globals: Vec<_> = prog
+        .cglobals
+        .iter()
+        .filter(|g| g.token >= prelude_len && asm.contains(&format!("\nhc_{}: .zero ", g.name)))
+        .collect();
+    let mut data = Vec::new();
+    for g in &globals {
+        asm.push_str(&format!(".section .rodata\n.balign 8\nhcp_{0}: .quad hc_{0}\n", g.name));
+        data.push((g.name.clone(), format!("hc_{}", g.name), g.size));
+        data.push((format!("hc_{}", g.name), format!("hcp_{}", g.name), 8));
+    }
     let names: Vec<&str> = exports.iter().map(|f| f.name.as_str()).collect();
-    let so = asm::assemble_so(&asm, &names, soname)
+    let so = asm::assemble_so(&asm, &names, &data, soname)
         .map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))?;
     let mut header = format!(
         "{HEADER_MARK} for {soname}. Do not edit. */\n#pragma once\n#include <stdint.h>\n\n\
@@ -77,6 +91,10 @@ pub fn compile_files_to_so(
         } else {
             header.push_str(&f.prototype);
         }
+        header.push_str(";\n");
+    }
+    for g in &globals {
+        header.push_str(&g.declaration);
         header.push_str(";\n");
     }
     header.push_str("\n#ifdef __cplusplus\n}\n#endif\n");

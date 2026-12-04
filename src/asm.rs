@@ -1034,7 +1034,7 @@ impl Asm {
             .collect())
     }
 
-    fn link_so(mut self, exports: &[&str], soname: &str) -> Result<Vec<u8>, String> {
+    fn link_so(mut self, exports: &[&str], data: &[(String, String, usize)], soname: &str) -> Result<Vec<u8>, String> {
         const PAGE: usize = 0x1000;
         const PHNUM: usize = 6;
         // Dynamic string and symbol tables. Symbol 0 is the null symbol.
@@ -1046,12 +1046,13 @@ impl Asm {
             at
         };
         let soname_at = intern(soname);
-        let names: Vec<u32> = exports.iter().map(|n| intern(n)).collect();
+        let all: Vec<&str> = exports.iter().copied().chain(data.iter().map(|d| d.0.as_str())).collect();
+        let names: Vec<u32> = all.iter().map(|n| intern(n)).collect();
         // SysV hash table with one bucket per symbol.
-        let nsym = exports.len() + 1;
+        let nsym = all.len() + 1;
         let mut buckets = vec![0u32; nsym];
         let mut chains = vec![0u32; nsym];
-        for (i, name) in exports.iter().enumerate() {
+        for (i, name) in all.iter().enumerate() {
             let mut h = 0u32;
             for c in name.bytes() {
                 h = (h << 4).wrapping_add(c as u32);
@@ -1098,6 +1099,19 @@ impl Asm {
             dynsym.extend(5u16.to_le_bytes()); // section .text
             dynsym.extend(text_sym(name)?.to_le_bytes());
             dynsym.extend(0u64.to_le_bytes());
+        }
+        // `(name, label, size)` of data objects, in `.data` or `.bss`.
+        for ((_, label, size), at) in data.iter().zip(&names[exports.len()..]) {
+            let (section, value) = match self.syms.get(label.as_str()) {
+                Some(&(Sec::Text, _)) | None => return Err(format!("no data label '{label}'")),
+                Some(&(Sec::Rodata, o)) => (6u16, addr(Sec::Rodata, o)),
+                Some(&(sec, o)) => (8u16, addr(sec, o)),
+            };
+            dynsym.extend(at.to_le_bytes());
+            dynsym.extend([0x11, 0]); // global object, default visibility
+            dynsym.extend(section.to_le_bytes());
+            dynsym.extend(value.to_le_bytes());
+            dynsym.extend((*size as u64).to_le_bytes());
         }
         let rela: Vec<u8> = relocs.iter().flat_map(|&(at, v)| [at, 8 /* R_X86_64_RELATIVE */, v]).flat_map(u64::to_le_bytes).collect();
         let dynamic: Vec<u8> = [
@@ -1260,8 +1274,8 @@ pub fn assemble_elf(src: &str) -> Result<Vec<u8>, String> {
 
 /// Assemble `src` into an x86-64 ELF shared object that exports the `.text` labels `exports`
 /// and runs `hc__init` when loaded.
-pub fn assemble_so(src: &str, exports: &[&str], soname: &str) -> Result<Vec<u8>, String> {
-    Asm::assemble(src)?.link_so(exports, soname)
+pub fn assemble_so(src: &str, exports: &[&str], data: &[(String, String, usize)], soname: &str) -> Result<Vec<u8>, String> {
+    Asm::assemble(src)?.link_so(exports, data, soname)
 }
 
 /// `movsb`, `stosq`, `lodsb`, `scasb`, `cmpsw`, ...: their encoding (operand-size prefix and REX.W included).

@@ -1,4 +1,4 @@
-use crate::ast::{CSig, BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
+use crate::ast::{CGlobal, CSig, BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
 use crate::error::Error;
 use crate::lexer::{Tok, Token};
 use std::collections::HashMap;
@@ -12,6 +12,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         os_print: crate::prelude::defines(tokens, "KDDocPutS"),
         i: 0,
         scopes: vec![HashMap::new()],
+        global_at: HashMap::new(),
         funcs: HashMap::new(),
         fp_void: false,
         prescan: false,
@@ -267,7 +268,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         })
         .collect();
     csigs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks, csigs })
+    let cglobals = p.c_globals();
+    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks, csigs, cglobals })
 }
 
 #[derive(Clone)]
@@ -424,6 +426,8 @@ struct Parser<'a> {
     i: usize,
     /// Scope stack; `scopes[0]` holds the globals.
     scopes: Vec<HashMap<String, Var>>,
+    /// Where each top-level variable was declared (token index).
+    global_at: HashMap<String, usize>,
     funcs: HashMap<String, Sig>,
     /// Set while declaring a `U0 (*fp)(...)`.
     fp_void: bool,
@@ -526,6 +530,41 @@ impl<'a> Parser<'a> {
             Ty::Arr(e, n) => self.size_of(e) * n,
             t => t.size(),
         }
+    }
+
+    /// The globals C can use, by name. Class values and arrays of unknown size are left out.
+    fn c_globals(&self) -> Vec<CGlobal> {
+        let mut out = Vec::new();
+        for (name, v) in &self.scopes[0] {
+            let Some(&token) = self.global_at.get(name) else { continue };
+            if !matches!(&v.loc, Loc::Global(g) if g == name) {
+                continue;
+            }
+            let (mut ty, mut dims, mut size) = (&v.ty, String::new(), self.size_of(&v.ty));
+            if v.array {
+                let Ty::Ptr(elem) = ty else { continue };
+                let each = self.size_of(elem);
+                if matches!(**elem, Ty::Class(_)) || each == 0 || v.bytes == 0 {
+                    continue;
+                }
+                size = v.bytes;
+                dims = format!("[{}]", v.bytes / each);
+                ty = elem;
+                while let Ty::Arr(e, n) = ty {
+                    dims += &format!("[{n}]");
+                    ty = e;
+                }
+            }
+            if matches!(ty, Ty::Class(_)) {
+                continue;
+            }
+            let ty = c_type(ty);
+            let gap = if ty.ends_with('*') { "" } else { " " };
+            let pointer = if dims.is_empty() { format!("*const hc_{name}") } else { format!("(*const hc_{name}){dims}") };
+            out.push(CGlobal { name: name.clone(), token, size, declaration: format!("extern {ty}{gap}{pointer}") });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     /// `(name, class or "", "extern T name[N];")` for each global that HolyC can name, by name.
@@ -1168,6 +1207,7 @@ impl<'a> Parser<'a> {
             // The highest slot index is the lowest address, which is where an array starts.
             Loc::Local(f.slots - 1)
         } else if self.scopes.len() == 1 {
+            self.global_at.insert(name.to_string(), self.i);
             Loc::Global(name.to_string())
         } else {
             self.uid += 1;

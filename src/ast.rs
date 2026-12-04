@@ -13,6 +13,7 @@ pub struct Program {
     /// `(name, class or "", extern declaration)` of each global and function, for run-time code. Only filled
     /// when the program defines `LinuxExportGlbl` (include/LinuxBoot.HC).
     pub globals: Vec<(String, String, String)>,
+    pub cglobals: Vec<CGlobal>,
     /// Exported functions with class value parameters, and which those are: TempleOS passes the
     /// value and hcc its address, so run-time code calls them through a thunk.
     pub thunks: Vec<(String, Vec<bool>)>,
@@ -34,6 +35,17 @@ pub struct CSig {
     pub pops: bool,
     /// Why C cannot call it, if it cannot.
     pub unsupported: Option<&'static str>,
+}
+
+/// A global a shared library can export.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CGlobal {
+    pub name: String,
+    /// Index of the declaring token: tells the input files' globals from the prelude's.
+    pub token: usize,
+    pub size: usize,
+    /// The header's declaration of `hc_name`, the pointer to it, without the `;`.
+    pub declaration: String,
 }
 
 /// `I64 Name(I64 a, I64 b) { ... }` or `U0 Name(...) { ... }`.

@@ -141,12 +141,14 @@ Every function the input files define is exported with the C calling convention 
 `F64` is `double`, `U8 *` is `char *`; class pointers are `void *`), and declared in a header
 written beside the library, so C, `dlopen` and other languages' FFIs can call it.
 A function named like a C or C++ keyword is declared as `hc_<name>`; its symbol keeps the name.
+A global `x` is declared as `hc_x`, a pointer to it (`*hc_x = 1;`); `dlsym` and FFIs can also look up
+`x` itself. Do not declare `extern x` yourself: the executable would get a separate copy.
 Top-level code runs when the library is loaded. hcc writes the `.so` itself.
 
 Limits:
 
 - Functions that take `...`, or pass or return a class by value, are not exported (a note says so).
-- Global variables are not exported.
+- Global variables of class type are not exported (nor arrays of classes).
 - An uncaught `throw` ends the whole process, and exception state is not per-thread: do not use
   `try` from several threads at once. The same goes for `MAlloc`'s fixed 4 MB arena.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
