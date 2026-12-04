@@ -9,6 +9,7 @@ const KEYWORDS: &[&str] =
 pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     let mut p = Parser {
         toks: tokens,
+        os_print: crate::prelude::defines(tokens, "KDDocPutS"),
         i: 0,
         scopes: vec![HashMap::new()],
         funcs: HashMap::new(),
@@ -333,6 +334,9 @@ struct Parser<'a> {
     prescan: bool,
     /// `class C {...} var;`: the class type for the declarator that follows the body.
     inject_ty: Option<Ty>,
+    /// The program has TempleOS's document system (it defines `KDDocPutS`): print statements go
+    /// through `Print` and `PutChars`, so they reach a window's document, not just Linux's stdout.
+    os_print: bool,
     /// The `reg R13` hint of the declarator being parsed.
     reg_hint: Option<String>,
     /// `_extern SYM` prototypes whose SYM an asm block defines and that no HolyC code defines:
@@ -1786,6 +1790,10 @@ impl<'a> Parser<'a> {
             Tok::Int(n) if self.peek_at(1).tok == Tok::Semi => {
                 self.next();
                 self.next();
+                if self.os_print {
+                    let a = vec![Some(Expr::Num(*n as i64))];
+                    return Ok(Some(Stmt::Expr(self.finish_call(t, "PutChars", a, &[Some(Ty::I64)])?)));
+                }
                 let bytes: Vec<u8> = n.to_le_bytes().into_iter().take_while(|&b| b != 0).collect();
                 Ok(Some(Stmt::Print(vec![Piece::Lit(bytes)])))
             }
@@ -1802,6 +1810,9 @@ impl<'a> Parser<'a> {
                 self.next();
                 let arg = self.expr_t()?;
                 self.expect(Tok::Semi, "';' after character statement")?;
+                if self.os_print {
+                    return Ok(Some(Stmt::Expr(self.finish_call(t, "PutChars", vec![Some(arg.0)], &[Some(arg.1)])?)));
+                }
                 let e = self.coerce(arg, &Ty::I64, t)?;
                 Ok(Some(Stmt::Print(vec![Piece::Char(e, Spec::DEC)])))
             }
@@ -2868,7 +2879,7 @@ impl<'a> Parser<'a> {
             args.push(self.prim_value(v));
         }
         self.expect(Tok::Semi, "';' after string")?;
-        if crate::prelude::needs_runtime_fmt(fmt) && self.funcs.contains_key("Print") {
+        if (self.os_print || crate::prelude::needs_runtime_fmt(fmt)) && self.funcs.contains_key("Print") {
             let mut a = vec![Some(Expr::Str(fmt.clone()))];
             let mut tys = vec![Some(Ty::Ptr(Box::new(Ty::U8)))];
             for (e, ty) in args {
