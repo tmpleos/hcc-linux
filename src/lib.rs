@@ -64,6 +64,10 @@ pub fn compile_files_to_so(
     }
     let mut asm = codegen::generate_with(&prog, Some(&exports));
     per_thread_handlers(&mut asm);
+    let stem = soname.split('.').next().unwrap_or(soname);
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    let query = format!("hcc_thrown_{}", stem.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+    thrown_query(&mut asm, &query);
     if !prelude::defines(&user, "MAlloc") {
         library_heap(&mut asm, &prog.csigs, &user);
     }
@@ -80,13 +84,19 @@ pub fn compile_files_to_so(
         data.push((g.name.clone(), format!("hc_{}", g.name), g.size));
         data.push((format!("hc_{}", g.name), format!("hcp_{}", g.name), 8));
     }
-    let names: Vec<&str> = exports.iter().map(|f| f.name.as_str()).collect();
+    let mut names: Vec<&str> = exports.iter().map(|f| f.name.as_str()).collect();
+    names.push(&query);
     let so = asm::assemble_so(&asm, &names, &data, soname)
         .map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))?;
     let mut header = format!(
         "{HEADER_MARK} for {soname}. Do not edit. */\n#pragma once\n#include <stdint.h>\n\n\
          #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n"
     );
+    header.push_str(&format!(
+        "/* 1 if the last call into this library to return on this thread ended in an uncaught `throw`\n   \
+         (it returned 0); the thrown value is then stored in *code, unless code is NULL. */\n\
+         int64_t {query}(int64_t *code);\n"
+    ));
     for f in &exports {
         if C_RESERVED.split_whitespace().any(|w| w == f.name) {
             // Declared under another name; the symbol keeps the HolyC one.
@@ -123,6 +133,20 @@ fn per_thread_handlers(asm: &mut String) {
     }
     out.push_str(".section .rodata\n.balign 8\nhc__tls: .quad 0\n");
     *asm = out;
+}
+
+/// `name(&code)`, how C asks whether the last call threw. The two words after the handler head in
+/// the thread's block are the flag and the value, written by the C entries (`c_entry`).
+fn thrown_query(asm: &mut String, name: &str) {
+    asm.push_str(&format!(".text\n.globl {name}\n{name}:\n    xor eax, eax\n"));
+    if asm.contains("\nhc__tls: ") {
+        asm.push_str(
+            "    mov r11, [rip + hc__tls]\n    add r11, 8\n    mov rax, fs:[r11]\n    test rax, rax\n    \
+             jz .Lthrown_done\n    test rdi, rdi\n    jz .Lthrown_done\n    add r11, 8\n    \
+             mov rcx, fs:[r11]\n    mov [rdi], rcx\n.Lthrown_done:\n",
+        );
+    }
+    asm.push_str("    ret\n");
 }
 
 /// A library lives as long as its host, so its built-in `MAlloc`, `Free` and `MSize` are replaced

@@ -375,8 +375,10 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
             c_enter(&mut out);
             out.push_str(&g.text);
             c_leave(&mut out);
+            // TempleOS's own `try` (KExcept.HC) is not set up in a library.
+            let guard = g.uses_exc && !g.kexc;
             for f in exports {
-                c_entry(&mut out, f);
+                c_entry(&mut out, f, guard);
             }
         }
     }
@@ -425,7 +427,9 @@ fn c_leave(out: &mut String) {
 }
 
 /// `name:` takes System V arguments and calls the HolyC function with TempleOS's convention.
-fn c_entry(out: &mut String, f: &CSig) {
+/// With `guard`, a `throw` nothing catches returns 0 to C and is recorded for the thread
+/// (`thrown_query`), instead of ending the process.
+fn c_entry(out: &mut String, f: &CSig, guard: bool) {
     const INT: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
     // Where System V puts each argument: a register, or the next stack slot.
     let (mut ints, mut floats, mut stack) = (0, 0, 0);
@@ -447,13 +451,38 @@ fn c_entry(out: &mut String, f: &CSig) {
         .collect();
     writeln!(out, ".globl {0}\n{0}:", f.name).unwrap();
     c_enter(out);
+    if guard {
+        // A `try` frame, as `Stmt::Try` builds it, below the five saved registers.
+        writeln!(
+            out,
+            "    sub rsp, 32\n    mov rax, [rip + hc__exc_top]\n    mov [rsp], rax\n    mov [rsp + 8], rbp\n    \
+             lea rax, [rip + .Lcthrew_{0}]\n    mov [rsp + 16], rax\n    mov [rip + hc__exc_top], rsp",
+            f.name
+        )
+        .unwrap();
+    }
     places.iter().rev().for_each(|p| out.push_str(p));
     writeln!(out, "    call hcf_{}", f.sym).unwrap();
+    if guard {
+        out.push_str("    mov rcx, [rbp - 72]\n    mov [rip + hc__exc_top], rcx\n");
+        out.push_str("    mov r11, [rip + hc__tls]\n    add r11, 8\n    xor ecx, ecx\n    mov fs:[r11], rcx\n");
+        writeln!(out, ".Lcback_{}:", f.name).unwrap();
+    }
     if f.float_ret {
         out.push_str("    movq xmm0, rax\n");
     }
     // Restoring rsp from rbp also drops the arguments of a `noargpop` function.
     c_leave(out);
+    if guard {
+        // `_throw` has restored rbp and the previous handler.
+        writeln!(
+            out,
+            ".Lcthrew_{0}:\n    mov r11, [rip + hc__tls]\n    add r11, 8\n    mov ecx, 1\n    mov fs:[r11], rcx\n    \
+             add r11, 8\n    mov rcx, [rip + hc__exc_val]\n    mov fs:[r11], rcx\n    xor eax, eax\n    jmp .Lcback_{0}",
+            f.name
+        )
+        .unwrap();
+    }
 }
 
 impl Gen {

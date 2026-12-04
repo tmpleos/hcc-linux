@@ -1180,7 +1180,7 @@ impl Asm {
             (1, 6, bss_off, 0, self.bss, PAGE),
             (2, 6, dyn_off, dyn_size, dyn_size, 8), // PT_DYNAMIC
             (0x6474_E551, 6, 0, 0, 0, 16),          // PT_GNU_STACK: not executable
-            (if tls.is_some() { 7 } else { 0 }, 4, bss_off, 0, 8, 8), // PT_TLS: 8 zero bytes
+            (if tls.is_some() { 7 } else { 0 }, 4, bss_off, 0, 24, 8), // PT_TLS: 24 zero bytes
         ];
         for (kind, flags, off, filesz, memsz, align) in headers {
             out.extend(kind.to_le_bytes());

@@ -146,14 +146,17 @@ A global `x` is declared as `hc_x`, a pointer to it (`*hc_x = 1;`); `dlsym` and 
 A class global is declared as its bytes (`uint8_t`); classes are packed, so a matching C struct needs
 `__attribute__((packed))`.
 In a library the built-in `MAlloc` grows as needed and `Free` makes the memory reusable.
+An uncaught `throw` does not end the host: the call returns 0, and `hcc_thrown_add(&code)` (named
+after the library, here `libadd.so`) returns 1 and gives the thrown value until the next call
+into the library returns on that thread.
 Top-level code runs when the library is loaded. hcc writes the `.so` itself.
 
 Limits:
 
 - Functions that take `...`, or pass or return a class by value, are not exported (a note says so).
-- An uncaught `throw` ends the whole process.
+- A `throw` in top-level code that nothing catches still ends the process while the library loads.
 - Threads: each has its own `try` handlers, and the built-in heap is locked. Your globals and `static`
-  variables are shared and unlocked, and other library routines are not known to be thread-safe.
+  variables (and `except_ch`) are shared and unlocked, and other library routines are not known to be thread-safe.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
 
 ## Live window

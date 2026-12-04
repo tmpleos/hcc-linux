@@ -38,6 +38,16 @@ int main(int argc, char **argv) {
     memcpy(&val, *hc_pair + 1, 8);
     memcpy((*hc_pairs)[1] + 1, &set, 8);
     printf("%d %ld %zu %zu %ld\n", (*hc_pair)[0], val, sizeof *hc_pair, sizeof *hc_pairs, PairSum());
+    int64_t code = 0, r = Boom(9);
+    long threw = hcc_thrown_demo(&code);
+    printf("%ld %ld %ld", r, threw, code);
+    r = Boom(0);
+    printf(" %ld %ld", r, hcc_thrown_demo(0));
+    double d = FBoom(1, 2, 3, 4, 5, 6, 7);
+    threw = hcc_thrown_demo(&code);
+    printf(" %.1f %ld %d", d, threw, code == 0x74616F6C46);
+    d = FBoom(1, 2, 3, 4, 5, 6, 0);
+    printf(" %.1f %ld\n", d, Caught(1));
     void *h = dlopen(argv[1], RTLD_NOW);
     int64_t (*next)(void) = h ? (int64_t (*)(void))dlsym(h, "Next") : 0;
     int64_t *counter = h ? (int64_t *)dlsym(h, "counter") : 0;

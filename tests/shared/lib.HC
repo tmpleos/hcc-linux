@@ -68,3 +68,5 @@ I64 Distinct()
   c = MAlloc(24);
   return b != c;
 }
+I64 Boom(I64 v) { if (v) throw(v); return 5; }
+F64 FBoom(I64 a, I64 b, I64 c, I64 d, I64 e, I64 f, I64 g) { if (g) throw('Float'); return 2.5; }
