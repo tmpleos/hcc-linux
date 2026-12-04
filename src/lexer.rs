@@ -343,7 +343,7 @@ fn subst_asm_depth(text: &str, defs: &std::collections::HashMap<String, Vec<Toke
             && body.chunks(2).all(|p| matches!((&p[0].tok, &p[1].tok), (Tok::Ident(m), Tok::Ident(_)) if m == "PUSH" || m == "POP"))
         {
             let lines: Vec<String> =
-                body.chunks(2).map(|p| format!("{} {}", define_text(&p[..1], defs, 8).unwrap_or_default(), define_text(&p[1..], defs, 8).unwrap_or_default())).collect();
+                body.chunks(2).map(|p| format!("{} {}", define_text(&p[..1], defs, depth).unwrap_or_default(), define_text(&p[1..], defs, depth).unwrap_or_default())).collect();
             out.push_str(&lines.join("\n\t"));
             word.clear();
             return;
@@ -912,6 +912,13 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn push_macros_expand_in_asm() {
+        let toks = super::lex("#define SAVE PUSH RAX PUSH RCX\nasm {\n\tSAVE\n}\n").unwrap();
+        let text = toks.iter().find_map(|t| if let super::Tok::Asm(a) = &t.tok { Some(a.clone()) } else { None }).unwrap();
+        assert!(text.contains("PUSH RAX\n\tPUSH RCX"), "{text}");
+    }
+
     use super::*;
 
     #[test]
