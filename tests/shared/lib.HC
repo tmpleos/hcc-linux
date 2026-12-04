@@ -23,4 +23,5 @@ I64 Caught(I64 v)
   return 3;
 }
 U0 Say(U8 *who) { Print("hi %s %d\n", who, Next); }
+I64 delete(I64 v) { return v + 1; }
 I64 Sum(...) { return argc; }

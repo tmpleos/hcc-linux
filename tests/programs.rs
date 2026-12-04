@@ -87,5 +87,5 @@ fn shared_library_is_callable_from_c() {
     let out = ok(Command::new(&exe).arg(&so));
     let _ = fs::remove_dir_all(&dir);
     assert!(String::from_utf8_lossy(&built.stderr).contains("Sum is not exported"));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n1 41 one\n12345678\n1234.5\n-1 7 3\nhi C 42\n43 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n1 41 one\n12345678\n1234.5\n-1 7 3\nhi C 42\n9\n43 1\n");
 }

@@ -140,6 +140,7 @@ $ cc main.c -L. -ladd -Wl,-rpath,'$ORIGIN' -o main     # main.c: #include "libad
 Every function the input files define is exported with the C calling convention (`I64` is `long`,
 `F64` is `double`, `U8 *` is `char *`; class pointers are `void *`), and declared in a header
 written beside the library, so C, `dlopen` and other languages' FFIs can call it.
+A function named like a C or C++ keyword is declared as `hc_<name>`; its symbol keeps the name.
 Top-level code runs when the library is loaded. hcc writes the `.so` itself.
 
 Limits:

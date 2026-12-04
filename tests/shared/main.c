@@ -10,6 +10,7 @@ int main(int argc, char **argv) {
     printf("%.1f\n", Mix(1, 2.0, 3, 4.5));
     printf("%d %ld %ld\n", Narrow(511), Caught(1), Caught(0));
     Say("C");
+    printf("%ld\n", hc_delete(8));
     void *h = dlopen(argv[1], RTLD_NOW);
     int64_t (*next)(void) = h ? (int64_t (*)(void))dlsym(h, "Next") : 0;
     printf("%ld %d\n", next ? next() : -1, h && dlsym(h, "Sum") == 0);

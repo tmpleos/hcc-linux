@@ -70,12 +70,27 @@ pub fn compile_files_to_so(
          #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n"
     );
     for f in &exports {
-        header.push_str(&f.prototype);
+        if C_RESERVED.split_whitespace().any(|w| w == f.name) {
+            // Declared under another name; the symbol keeps the HolyC one.
+            let renamed = f.prototype.replacen(&format!("{}(", f.name), &format!("hc_{}(", f.name), 1);
+            header.push_str(&format!("{renamed} __asm__(\"{}\")", f.name));
+        } else {
+            header.push_str(&f.prototype);
+        }
         header.push_str(";\n");
     }
     header.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
     Ok(SharedLib { so, header, notes })
 }
+
+/// C and C++ keywords (and `<stdint.h>`-era macros) that HolyC allows as function names.
+const C_RESERVED: &str = "alignas alignof and and_eq asm auto bitand bitor bool break case catch char \
+    char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue \
+    co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export \
+    extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq \
+    nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return \
+    short signed sizeof static static_assert static_cast struct switch template this thread_local throw \
+    true try typedef typeid typename typeof union unsigned using virtual void volatile wchar_t while xor xor_eq";
 
 /// How a header written by hcc starts.
 pub const HEADER_MARK: &str = "/* Written by hcc";
