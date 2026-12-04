@@ -159,7 +159,7 @@ Limits:
   variables are shared and unlocked, and other library routines are not known to be thread-safe.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
 - HolyC code cannot call C functions directly. A host can pass their addresses in, and an `asm` bridge
-  such as `CCall` in [`examples/tf2/tf2.HC`](examples/tf2/tf2.HC) calls them.
+  can call them.
 
 ## Examples
 
@@ -167,10 +167,8 @@ Limits:
 |---|---|
 | [`examples/calc`](examples/calc) | RPN calculator as a program and as a `.so` used from Python |
 | [`examples/wordfreq`](examples/wordfreq) | line, word and byte counts and word frequencies from stdin |
-| [`examples/tf2`](examples/tf2) | a `.so` loaded into Team Fortress 2 with gdb that prints to its console |
 
-The examples are not part of `cargo test`. Start TF2 with `-insecure` for the `tf2` one: loading code
-into a VAC-secured game can get the account banned, and `load.sh` refuses without the flag.
+The examples are not part of `cargo test`.
 
 ## Live window
 
