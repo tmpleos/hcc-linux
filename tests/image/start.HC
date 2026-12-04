@@ -72,6 +72,17 @@ ExePrint("Cd(\"B:/Test\");;");
 "found=%d\n",ExePrint("FD(\"hello\");");
 ExePrint("#include \"~/HomeKeyPlugIns\"\n");
 "plugins=%d %d\n",ExePrint("StrLen(BIBLE_FILENAME);"),ExePrint("GR_PEN_BRUSHES_NUM;");
+// ChkPtr() asks Linux whether the page is mapped.
+"chkptr=%d %d %d\n",ChkPtr(&sys_run_level),ChkPtr(NULL),ChkPtr(0x700000000000);
+// A default naming a global is declared to the prompt along with its function.
+I64 ImageDft(I64 a=ms_hard.pos.x+9)
+{
+  return a;
+}
+LinuxDeclGlbls;
+"default=%d %d\n",ExePrint("ms_hard.pos.x=0;ImageDft;"),ExePrint("ImageDft(3);");
+// Now() returns its CDate in RAX, as code compiled at the prompt expects.
+"now=%d\n",ExePrint("CDate c=Now;c.date>0;");
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 U0 ImageProbe(I64)
 {

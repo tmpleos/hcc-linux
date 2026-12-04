@@ -1382,7 +1382,8 @@ impl<'a> Parser<'a> {
         // As TempleOS (Ff_RET1, Ff_ARGPOP, Ff_NOARGPOP): a function pops its own arguments unless
         // it is `noargpop`; a `...` function leaves them to the caller unless it is `argpop`.
         let pops = pop_mod.unwrap_or(!variadic);
-        let hidden = matches!(ret_ty, Some(Ty::Class(_))) as usize;
+        // An `I64 class` result (CDate) comes back in RAX, as TempleOS-compiled callers expect.
+        let hidden = matches!(ret_ty, Some(Ty::Class(c)) if !self.classes[c].prim) as usize;
         if let Some(label) = self.bind.take() {
             return self.bound_func(nt, name, label, names, defaults, ret, variadic, pops);
         }
@@ -1674,7 +1675,21 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if let Some(Ty::Class(c)) = ret {
+        // A primitive class arrives in RAX: store it, so the call is a class value like any other.
+        let mut prim_ret = None;
+        if let Some(Ty::Class(c)) = ret
+            && self.classes[c].prim
+        {
+            prim_ret = Some(if let Some(f) = &mut self.cur {
+                f.slots += 1;
+                Loc::Local(f.slots - 1)
+            } else {
+                self.uid += 1;
+                let loc = Loc::Global(format!("_ret.{}", self.uid));
+                self.pending.push(Stmt::Decl { loc: loc.clone(), init: None, slots: 1, conv: Conv::I64 });
+                loc
+            });
+        } else if let Some(Ty::Class(c)) = ret {
             // A class result is written into a temporary in the caller's frame, passed as a hidden last argument.
             let slots = self.classes[c].size.div_ceil(8).max(1);
             if let Some(f) = &mut self.cur {
@@ -1689,10 +1704,18 @@ impl<'a> Parser<'a> {
             }
         }
         let name = self.sym(name);
-        if variadic {
-            return Ok(Expr::CallVar { name, args: out, extra, pops });
-        }
-        Ok(Expr::Call { name, args: out, pops })
+        let call = if variadic {
+            Expr::CallVar { name, args: out, extra, pops }
+        } else {
+            Expr::Call { name, args: out, pops }
+        };
+        Ok(match prim_ret {
+            Some(loc) => {
+                let set = Expr::Set { dest: Dest::Var { loc: loc.clone(), conv: Conv::I64 }, value: Box::new(call), old: None };
+                Expr::Seq(Box::new(set), Box::new(Expr::AddrOf(loc)))
+            }
+            None => call,
+        })
     }
 
     // ---- statements ---------------------------------------------------------------------
@@ -2078,6 +2101,15 @@ impl<'a> Parser<'a> {
             let size = self.classes[c].size;
             return Ok(Stmt::Return(Some(Expr::Copy { dst: Box::new(Expr::Var(rp)), src: Box::new(e), size })));
         }
+        if let Some(Ty::Class(c)) = self.cur_ret
+            && self.classes[c].prim
+        {
+            if matches!(ety, Ty::Class(g) if g != c) {
+                return Self::err(et, format!("this function returns '{}'", self.classes[c].name));
+            }
+            let v = self.prim_value((e, ety));
+            return Ok(Stmt::Return(Some(self.coerce(v, &Ty::I64, et)?)));
+        }
         if matches!(ety, Ty::Class(_)) {
             return Self::err(et, "cannot return a class from a function that does not return one");
         }
@@ -2161,6 +2193,8 @@ impl<'a> Parser<'a> {
     /// Convert a value to type `to` for storing, passing or returning: integers widen to `F64`,
     /// an `F64` truncates to an integer; everything else is unchanged.
     fn coerce(&self, (e, from): Typed, to: &Ty, t: &Token) -> Result<Expr, Error> {
+        // `I64 x=cdt;`: a primitive class goes into a number as its stored integer.
+        let (e, from) = if matches!(to, Ty::Class(_)) { (e, from) } else { self.prim_value((e, from)) };
         Ok(match (&from, to) {
             (Ty::F64, Ty::F64) => e,
             (Ty::Class(_) | Ty::Ptr(_), Ty::F64) => return Self::err(t, "cannot convert this value to F64"),

@@ -24,5 +24,8 @@ utils=1 1
 B:/Test/A.TXT,0001 hello
 found=1
 plugins=19 64
+chkptr=1 0 0
+default=9 3
+now=1
 served=42
 from adam
