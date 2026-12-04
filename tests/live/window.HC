@@ -10,8 +10,10 @@ text.border_chars[10](U32)=0x0D0C0B0A;
 U0 UserStartUp()
 {
   DocTermNew;
+  Type("::/Doc/Start.DD");
   LBts(&Fs->display_flags,DISPLAYf_SHOW);
   Fs->win_inhibit=0; //spawned from Adam, it would not take the focus
+  Dir("*",FALSE); //the definition has no defaults
 }
 //SrvCmdLine() calls this. Pop-ups, such as the editor's F5, need its document.
 U0 SrvStartUp()
@@ -82,10 +84,12 @@ KeyDevRem(KeyDevAdd(&LinuxPutKey,&LinuxPutS,0x50000000));
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
 Sleep(200);
-CTask *t=User; //TempleOS's command prompt: type HolyC, Enter runs it
+//HomeSys.HC's StartUpTasks(), without Once.HC and the Bible autocomplete.
+WallPaperInit;
+Cd("B:/Home");
+CTask *user1=User,*user2=User; //TempleOS's command prompt: type HolyC, Enter runs it
 Sleep(200);
-WinHorz(10,60,t);
-WinVert(5,20,t);
-WinToTop(t);
+WinToTop(user1);
+WinTileVert;
 while (TRUE)
   Sleep(1000);

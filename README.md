@@ -141,6 +141,20 @@ scripts/livewin.sh
 [`tests/live/window.HC`](tests/live/window.HC) sets up the system and opens one command
 prompt. Type HolyC and press Enter to run it; `Ed("HomeSys.HC");` opens a file in the editor, and Esc leaves it.
 
+The window starts like a TempleOS boot: status bar and two tiled terminals. `Doc/` and `Demo/`
+are on the RAM drive, so help links open and demos run, for example
+`#include "::/Demo/Graphics/Lines";`. Tried so far (headless, start only): `Print`, `Exceptions`,
+`RadixSort`, `Graphics/Lines` and `Games/Digits`. The others are untested.
+
+Known issues:
+
+- A window's MENU button opens `~/PersonalMenu.DD`, but the document shows up blank. Esc leaves it.
+- The pull-down menu at the top of the screen is not checked.
+- After a compile error (type `abc;`), output stops until you press Esc, then Enter.
+- Window titles are garbled ("Unnamed Task" with block characters).
+- The clock shows 11/29 00:00:00, command timings show 0.000000s and the CPU load shows 99.
+- `Once.HC` (the first-boot tour) is not run.
+
 ## Language
 
 Real HolyC, not a C dialect. These parts of TempleOS's language work:

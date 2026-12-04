@@ -72,7 +72,16 @@ for n, f in enumerate(files):
     if n == 0:
         out.append(rd('include/LinuxBoot.HC') + CC + '\n"[boot done]\\n";\n')
     if f.endswith('/ImageCompiler'):
-        out.append(rd('include/LinuxDrv.HC').replace('@TEMPLEOS@', os.path.realpath('../TempleOS'))
+        root = os.path.realpath('../TempleOS')
+        tree = []
+        for top in ('Doc', 'Demo'):
+            for d, subdirs, names in os.walk(f'{root}/{top}'):
+                subdirs.sort()
+                rel = os.path.relpath(d, root)
+                tree.append(f'DirMk("B:/{rel}");')
+                tree += [f'LinuxCopyFile("{root}/{rel}/{x}","B:/{rel}/{x}");' for x in sorted(names)]
+        out.append(rd('include/LinuxDrv.HC').replace('@TEMPLEOS@', root)
+                   .replace('@DOCS_AND_DEMOS@', '\n  '.join(tree))
                    + '\n"[drive mounted]\\n";\n')
     out.append(f'"[{f}]\\n";\n')
     pos = i

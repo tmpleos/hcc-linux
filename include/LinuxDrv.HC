@@ -5,7 +5,7 @@
 #define LINUX_SYS_OPEN	2
 #define LINUX_SYS_CLOSE	3
 #define LINUX_SYS_LSEEK	8
-#define LINUX_RAM_DSK_BLKS	0x4000 //8 Meg
+#define LINUX_RAM_DSK_BLKS	0x10000 //32 Meg
 
 U0 LinuxCopyFile(U8 *src,U8 *dst)
 {
@@ -78,10 +78,12 @@ U0 LinuxBootDrv()
     Free(src);
     Free(dst);
   }
-  DirMk("B:/Doc");
-  LinuxCopyFile("@TEMPLEOS@/Doc/EdPullDown.DD","B:/Doc/EdPullDown.DD"); //the editor's menu
+  //All of Doc/ and Demo/, listed by the script: help links, the pull-down menus and the demos.
+  @DOCS_AND_DEMOS@
   DirMk("B:/Home");
   LinuxCopyFile("@TEMPLEOS@/HomeSys.HC","B:/Home/HomeSys.HC"); //StartOS.HC
+  LinuxCopyFile("@TEMPLEOS@/PersonalMenu.DD","B:/Home/PersonalMenu.DD"); //the MENU button opens it
+  LinuxCopyFile("@TEMPLEOS@/PersonalNotes.DD","B:/Home/PersonalNotes.DD");
   DirMk("B:/Adam/Gr");
   LinuxCopyFile("@TEMPLEOS@/Adam/Gr/Gr.HH","B:/Adam/Gr/Gr.HH");
   //The headers StartOS.HC includes, for the run-time compiler.
