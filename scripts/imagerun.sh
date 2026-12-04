@@ -141,6 +141,12 @@ old = 'U8 *LexStmt2Bin(CCmpCtrl *cc,I64 *_type,I64 cmp_flags=0)\n{'
 if text.count(old) != 1:
     sys.exit('imagerun: LexStmt2Bin definition not found')
 text = text.replace(old, old.replace('cmp_flags=0', 'cmp_flags=CMPF_PRS_SEMICOLON'))
+# ChkPtr() reads the page tables, which Linux keeps to itself: ask msync(), which fails on a page
+# that is not mapped.
+old = 'Bool ChkPtr(U8 *ptr)\n{'
+if text.count(old) != 1:
+    sys.exit('imagerun: ChkPtr definition not found')
+text = text.replace(old, old + '\n  return ptr>=0x1000 && !LinuxSyscall(26,ptr(I64)&~0xFFF,1,1);')
 open(f'{W}/prog.HC', 'w', encoding='latin-1').write(text)
 PY
 
