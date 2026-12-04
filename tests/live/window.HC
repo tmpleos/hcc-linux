@@ -40,11 +40,19 @@ U0 LiveEvents()
   }
 }
 // The screen is in text mode, where GrUpdateScrn() leaves out the graphics layers: add them here.
-U0 Frame(CDC *)
+U0 Frame(CDC *dc)
 {
   GrUpdateTextBG;
   GrUpdateTextFG;
   DCBlotColor8(gr.dc2,gr.dc);
+  //DrawMs() only marks a text cell in text mode, so draw the arrow here. It is colored by button.
+  if (ms.lb)
+    dc->color=ROP_XOR+LTPURPLE^TRANSPARENT;
+  else if (ms.rb)
+    dc->color=ROP_XOR+LTCYAN^TRANSPARENT;
+  else
+    dc->color=ROP_XOR+BLACK^TRANSPARENT;
+  (*gr.fp_draw_ms)(dc,ms.pos.x,ms.pos.y);
   I64 n=GR_WIDTH*GR_HEIGHT,done=0,i;
   while (done<n) {
     i=LinuxSyscall(1,3,gr.dc2->body+done,n-done);
