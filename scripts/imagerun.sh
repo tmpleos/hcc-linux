@@ -95,10 +95,14 @@ out.append('''
 U0 LinuxDeclGlbls()
 {
   CLinuxGlbl *g;
-  for (g=linux_glbls;g;g=g->next)
-    if (!HashFind(g->name,adam_task->hash_table,HTT_GLBL_VAR|HTT_FUN) &&
-	  (!*g->class_name || HashFind(g->class_name,adam_task->hash_table,HTT_CLASS)))
-      ExePrint("%s",g->decl);
+  I64 pass;
+  //Globals first: a function's default argument may name one (CDC *dc=gr.dc).
+  for (pass=0;pass<2;pass++)
+    for (g=linux_glbls;g;g=g->next)
+      if ((g->decl[StrLen(g->decl)-2]==\')\')==pass &&
+	    !HashFind(g->name,adam_task->hash_table,HTT_GLBL_VAR|HTT_FUN) &&
+	    (!*g->class_name || HashFind(g->class_name,adam_task->hash_table,HTT_CLASS)))
+	ExePrint("%s",g->decl);
 }''')
 # MakeDoc.HC's top-level code: the DolDoc command line, which a User task prompts with.
 out.append('\nKeyDevAdd(&KDDocPutKey,&KDDocPutS,0x80000000,TRUE);\nfp_getstr2=&DocGetStr2;\nfp_doc_put=&DocPut;')

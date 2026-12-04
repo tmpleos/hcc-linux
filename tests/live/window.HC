@@ -46,10 +46,10 @@ U0 LiveEvents()
   }
 }
 // The screen is in text mode, where GrUpdateScrn() leaves out the graphics layers: add them here.
+// The tasks draw sprites into gr.dc2 before this runs, so the text layers go last, under the next
+// frame's sprites.
 U0 Frame(CDC *dc)
 {
-  GrUpdateTextBG;
-  GrUpdateTextFG;
   DCBlotColor8(gr.dc2,gr.dc);
   //DrawMs() only marks a text cell in text mode, so draw the arrow here. It is colored by button.
   if (ms.lb)
@@ -66,6 +66,8 @@ U0 Frame(CDC *dc)
       LinuxSyscall(60,0);
     done+=i;
   }
+  GrUpdateTextBG;
+  GrUpdateTextFG;
   LiveEvents;
 }
 gr.fp_final_scrn_update=&Frame;
@@ -81,6 +83,7 @@ LinuxDeclGlbls;
 //LinuxBoot.HC's entry and returns the new one to remove.
 KeyDevRem(KeyDevAdd(&LinuxPutKey,&LinuxPutS,0x50000000));
 //KMain() is not run: say boot is over, or a compile error enters the debugger and exits.
+LBts(&sys_run_level,RLf_DOC); //#include reads files as DolDocs
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
 Sleep(200);

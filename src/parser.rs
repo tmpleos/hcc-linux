@@ -20,6 +20,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         alias: HashMap::new(),
         extern_decl: false,
         deferred_defaults: std::collections::HashSet::new(),
+        default_src: std::collections::HashMap::new(),
         cur_name: String::new(),
         cur: None,
         cur_ret: None,
@@ -298,6 +299,46 @@ fn literal(e: &Expr) -> Option<String> {
     })
 }
 
+/// HolyC source for the tokens of a default argument that is not a constant.
+fn spell_tokens(toks: &[Token]) -> Option<String> {
+    let mut out = String::new();
+    for t in toks {
+        let s = match &t.tok {
+            Tok::Ident(n) => n.clone(),
+            Tok::Int(n) => n.to_string(),
+            Tok::Float(b) => literal(&Expr::FNum(*b))?,
+            Tok::Str(s) => literal(&Expr::Str(s.clone()))?,
+            Tok::Comma => ",".into(),
+            Tok::Plus => "+".into(),
+            Tok::Minus => "-".into(),
+            Tok::Star => "*".into(),
+            Tok::Slash => "/".into(),
+            Tok::Percent => "%".into(),
+            Tok::LParen => "(".into(),
+            Tok::RParen => ")".into(),
+            Tok::LBracket => "[".into(),
+            Tok::RBracket => "]".into(),
+            Tok::Tilde => "~".into(),
+            Tok::Bang => "!".into(),
+            Tok::Amp => "&".into(),
+            Tok::Pipe => "|".into(),
+            Tok::Caret => "^".into(),
+            Tok::Shl => "<<".into(),
+            Tok::Shr => ">>".into(),
+            Tok::Backtick => "`".into(),
+            Tok::Dot => ".".into(),
+            Tok::Arrow => "->".into(),
+            _ => return None,
+        };
+        // Keep `- -1` and two names apart.
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out += &s;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// State of the function currently being parsed.
 struct FnCtx {
     returns_value: bool,
@@ -358,6 +399,8 @@ struct Parser<'a> {
     /// `(function, parameter index)` whose default the prescan could not read (it names a global
     /// declared later, e.g. `CDC *dc=gr.dc`); the definition itself fills it in.
     deferred_defaults: std::collections::HashSet<(String, usize)>,
+    /// Source of each `(function, parameter index)` default, for `func_decls`.
+    default_src: std::collections::HashMap<(String, usize), String>,
     /// Name of the function being parsed (makes `goto` labels unique).
     cur_name: String,
     cur: Option<FnCtx>,
@@ -481,7 +524,7 @@ impl<'a> Parser<'a> {
     /// `(name, return class or "", "extern T name(...);")` for each function run-time code can
     /// call. Left out: redefined functions (the export is the first definition), a calling
     /// convention other than the default, returned class values, and class value parameters
-    /// over 8 bytes. Smaller ones are listed for a thunk (`Program::thunks`). A default that is not a literal is left out; calls must then give it.
+    /// over 8 bytes. Smaller ones are listed for a thunk (`Program::thunks`). A default that cannot be spelled is left out; calls must then give it.
     #[allow(clippy::type_complexity)]
     fn func_decls(&self, funcs: &[Func]) -> (Vec<(String, String, String)>, Vec<(String, Vec<bool>)>) {
         let mut out = Vec::new();
@@ -544,7 +587,16 @@ impl<'a> Parser<'a> {
                         }
                         ty => spell(ty)?.0,
                     };
-                    let default = default.as_ref().and_then(literal).map_or(String::new(), |d| format!("={d}"));
+                    // A constant is folded; `lastclass` and expressions such as `gr.dc` keep
+                    // their source, which the run-time compiler evaluates at each call.
+                    let src = self.default_src.get(&(name.clone(), i));
+                    let default = default
+                        .as_ref()
+                        .and_then(|d| match src {
+                            Some(s) if s == "lastclass" => Some(s.clone()),
+                            _ => literal(d).or_else(|| src.cloned()),
+                        })
+                        .map_or(String::new(), |d| format!("={d}"));
                     Some(format!("{ty}_a{i}{default}"))
                 })
                 .collect();
@@ -1294,7 +1346,13 @@ impl<'a> Parser<'a> {
                     } else {
                         self.expr_t()
                     };
-                    match v.and_then(|v| self.coerce(v, &ty, at)) {
+                    let v = v.and_then(|v| self.coerce(v, &ty, at));
+                    if v.is_ok() {
+                        if let Some(src) = spell_tokens(&self.toks[start..self.i]) {
+                            self.default_src.insert((name.clone(), names.len()), src);
+                        }
+                    }
+                    match v {
                         Ok(v) => Some(v),
                         // The prescan does not declare globals: skip the default and let the
                         // main pass read it at the definition.
