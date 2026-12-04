@@ -44,8 +44,8 @@ compiles to 327k lines of assembly in about **0.17 s**.
 
 > [!NOTE]
 > Here "compiles" means "becomes x86-64 assembly". The parts that can run on Linux are also linked
-> into one image that goes through start-up (`scripts/imagerun.sh`); `KMain` and the window manager
-> are not run. Functions defined in another unit
+> into one image that goes through start-up (`scripts/imagerun.sh`); `KMain` is not run. The window
+> manager runs in the [live window](#live-window). Functions defined in another unit
 > come from stub headers in [`include/`](include). Files outside TempleOS's build (`Adam/Opt/`,
 > `Snd/`, `FileSysISO.HC`, …) have not been tried.
 
@@ -127,6 +127,20 @@ several files form one program; later files see earlier ones
 --as             build through binutils (as + ld) instead of the built-in assembler
 ```
 
+## Live window
+
+TempleOS's window manager and its document editor run in a Linux window, with keyboard and mouse.
+It needs SDL2, a C compiler and the TempleOS source at `../TempleOS`.
+
+```sh
+cargo build
+scripts/livewin.sh
+```
+
+[`tools/hccwin.c`](tools/hccwin.c) shows the frames and sends the input;
+[`tests/live/window.HC`](tests/live/window.HC) sets up the system and opens one editor window.
+Click or use the arrow keys to move; Esc starts the editor again. There is no command prompt yet.
+
 ## Language
 
 Real HolyC, not a C dialect. These parts of TempleOS's language work:
@@ -193,7 +207,8 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] TempleOS Kernel, Compiler and Adam compile
 - [x] Hardware-free Kernel code (41 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
 - [x] Link the runnable Kernel, Compiler and Adam into one image and run its start-up
-- [ ] Run the window manager and use the system interactively (screen and keyboard on Linux)
+- [x] Run the window manager with a live screen, keyboard and mouse on Linux
+- [ ] A command prompt in the window: run HolyC and open files
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [x] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS
