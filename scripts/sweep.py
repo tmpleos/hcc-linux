@@ -18,6 +18,10 @@ for d, subdirs, names in os.walk(f'{templeos}/Apps'):
     rel = os.path.relpath(d, templeos)
     apps.append(f'DirMk("B:/{rel}");')
     apps += [f'LinuxCopyFile("{templeos}/{rel}/{x}","B:/{rel}/{x}");' for x in sorted(names)]
+# The dictionary, for ACInit().
+apps.append('DirMk("B:/Adam");DirMk("B:/Adam/AutoComplete");')
+apps += [f'LinuxCopyFile("{templeos}/{x}","B:/{x}");'
+         for x in (f'Adam/AutoComplete/{n}' for n in ('ACWords.DATA', 'ACDefs.DATA'))]
 with open(f'{repo}/scripts/sweep.HC') as f:
     prog = f.read().replace('@APPS@', '\n'.join(apps))
 with open(f'{out}/sweep.HC', 'w') as f:

@@ -37,6 +37,7 @@ LinuxDeclGlbls;
 LBts(&sys_run_level,RLf_DOC); //#include reads files as DolDocs
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 Cd("B:/Home");
+ACInit; //Load the dictionary.
 U8 sweep_name[512];
 MemSet(sweep_name,0,512);
 LinuxSyscall(0,0,sweep_name,511);
@@ -44,6 +45,9 @@ LinuxSyscall(0,0,sweep_name,511);
 // Adam is core 0's Seth task: run the file in a child, so that Adam can serve its jobs.
 U0 SweepRun(I64)
 {
+  //DolDoc demos print to the task's document: output still goes to stdout.
+  Fs->put_doc=Fs->display_doc=DocNew;
+  Fs->border_doc=DocNew;
   ExePrint("#include \"%s\";",sweep_name);
   "\n[done]\n";
   LinuxSyscall(60,0);
