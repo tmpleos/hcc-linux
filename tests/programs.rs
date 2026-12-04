@@ -60,3 +60,32 @@ fn errors_name_the_file_and_line_they_come_from() {
     assert!(b.starts_with("b.HC:3:5: error: expected an expression"), "{b}");
     assert!(h.contains("h.HH:4:18: error: undeclared variable 'zz'"), "{h}");
 }
+
+#[test]
+fn shared_library_is_callable_from_c() {
+    // Linked against and `dlopen`ed by a C program; needs a C compiler.
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shared");
+    let dir = std::env::temp_dir().join(format!("hcc-so-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let so = dir.join("libdemo.so");
+    let exe = dir.join("main");
+    let ok = |c: &mut Command| {
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{c:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let built = ok(Command::new(env!("CARGO_BIN_EXE_hcc")).args(["build", "--shared"]).arg(format!("{src}/lib.HC")).arg("-o").arg(&so));
+    ok(Command::new("cc")
+        .arg(format!("{src}/main.c"))
+        .args(["-Wall", "-Werror", "-I"])
+        .arg(&dir)
+        .arg("-o")
+        .arg(&exe)
+        .arg(format!("-L{}", dir.display()))
+        .args(["-ldemo", "-ldl"])
+        .arg(format!("-Wl,-rpath,{}", dir.display())));
+    let out = ok(Command::new(&exe).arg(&so));
+    let _ = fs::remove_dir_all(&dir);
+    assert!(String::from_utf8_lossy(&built.stderr).contains("Sum is not exported"));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n1 41 one\n12345678\n1234.5\n-1 7 3\nhi C 42\n43 1\n");
+}

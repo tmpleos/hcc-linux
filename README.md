@@ -120,12 +120,35 @@ cargo build --release
 ```text
 hcc build <file.HC>... [-o out]   compile to a native Linux executable
 hcc run   <file.HC>...            compile and run
+hcc build --shared <file.HC>...   compile to a shared library (-o out.so)
 hcc asm   <file.HC>...            print the generated assembly (Intel syntax)
 
 several files form one program; later files see earlier ones
 -i <header.HH>   include a header first, as if the file began with #include (repeatable)
 --as             build through binutils (as + ld) instead of the built-in assembler
 ```
+
+## Shared libraries
+
+```console
+$ cat add.HC
+I64 Add(I64 a, I64 b) { return a + b; }
+$ hcc build --shared add.HC -o libadd.so
+$ cc main.c -L. -ladd -Wl,-rpath,'$ORIGIN' -o main     # main.c: #include "libadd.h"
+```
+
+Every function the input files define is exported with the C calling convention (`I64` is `long`,
+`F64` is `double`, `U8 *` is `char *`; class pointers are `void *`), and declared in a header
+written beside the library, so C, `dlopen` and other languages' FFIs can call it.
+Top-level code runs when the library is loaded. hcc writes the `.so` itself.
+
+Limits:
+
+- Functions that take `...`, or pass or return a class by value, are not exported (a note says so).
+- Global variables are not exported.
+- An uncaught `throw` ends the whole process, and exception state is not per-thread: do not use
+  `try` from several threads at once. The same goes for `MAlloc`'s fixed 4 MB arena.
+- TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
 
 ## Live window
 

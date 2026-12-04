@@ -12,7 +12,7 @@
 //! rax, rbx, rcx, rdx, r8 and r9 and keeps rsi, rdi and r10-r15, which TempleOS code holds
 //! variables in. Stack alignment is not maintained, as nothing here calls into libc.
 use std::collections::HashSet;
-use crate::ast::{BinOp, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
+use crate::ast::{BinOp, CSig, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
 use std::fmt::Write;
 
 const SYS_WRITE: u32 = 1;
@@ -294,6 +294,12 @@ struct Gen {
 }
 
 pub fn generate(prog: &Program) -> String {
+    generate_with(prog, None)
+}
+
+/// `exports`: build for a shared library. The top-level code becomes `hc__init`, which the
+/// dynamic loader calls, and each of these functions gets a C (System V) entry under its name.
+pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
     let mut g = Gen {
         data: String::new(),
         text: String::new(),
@@ -357,10 +363,23 @@ pub fn generate(prog: &Program) -> String {
     out.push_str(&g.data);
     out.push_str(".section .bss\n.balign 8\nhc__exc_top: .zero 8\nhc__exc_val: .zero 8\n");
     out.push_str(&g.bss);
-    out.push_str(".text\n.globl _start\n_start:\n");
-    out.push_str(&g.text);
-    writeln!(out, "    mov eax, {SYS_EXIT}").unwrap();
-    out.push_str("    xor edi, edi\n    syscall\n");
+    match exports {
+        None => {
+            out.push_str(".text\n.globl _start\n_start:\n");
+            out.push_str(&g.text);
+            writeln!(out, "    mov eax, {SYS_EXIT}").unwrap();
+            out.push_str("    xor edi, edi\n    syscall\n");
+        }
+        Some(exports) => {
+            out.push_str(".text\n.globl hc__init\nhc__init:\n");
+            c_enter(&mut out);
+            out.push_str(&g.text);
+            c_leave(&mut out);
+            for f in exports {
+                c_entry(&mut out, f);
+            }
+        }
+    }
     out.push_str(&g.funcs);
     for (name, by_value) in &prog.thunks {
         // Push the arguments again, a class value as the address of this call's copy.
@@ -394,6 +413,47 @@ pub fn generate(prog: &Program) -> String {
     }
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     out
+}
+
+/// Save what System V callees keep; HolyC code clobbers `rbx`, and asm may use the others.
+fn c_enter(out: &mut String) {
+    out.push_str("    push rbp\n    mov rbp, rsp\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n");
+}
+
+fn c_leave(out: &mut String) {
+    out.push_str("    lea rsp, [rbp - 40]\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    pop rbp\n    ret\n");
+}
+
+/// `name:` takes System V arguments and calls the HolyC function with TempleOS's convention.
+fn c_entry(out: &mut String, f: &CSig) {
+    const INT: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+    // Where System V puts each argument: a register, or the next stack slot.
+    let (mut ints, mut floats, mut stack) = (0, 0, 0);
+    let places: Vec<String> = f
+        .float_params
+        .iter()
+        .map(|&float| {
+            if float && floats < 8 {
+                floats += 1;
+                format!("    movq rax, xmm{}\n    push rax\n", floats - 1)
+            } else if !float && ints < 6 {
+                ints += 1;
+                format!("    push {}\n", INT[ints - 1])
+            } else {
+                stack += 1;
+                format!("    push qword ptr [rbp + {}]\n", 8 + 8 * stack)
+            }
+        })
+        .collect();
+    writeln!(out, ".globl {0}\n{0}:", f.name).unwrap();
+    c_enter(out);
+    places.iter().rev().for_each(|p| out.push_str(p));
+    writeln!(out, "    call hcf_{}", f.sym).unwrap();
+    if f.float_ret {
+        out.push_str("    movq xmm0, rax\n");
+    }
+    // Restoring rsp from rbp also drops the arguments of a `noargpop` function.
+    c_leave(out);
 }
 
 impl Gen {

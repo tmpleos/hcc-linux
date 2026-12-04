@@ -1000,6 +1000,199 @@ impl Asm {
 
     /// Resolve every symbol reference and lay the sections out as a static ELF executable:
     /// `.text` (R+X), data (`.data` and `.rodata`, RW) and `.bss` (RW), each in its own page-aligned segment.
+    /// Fill in every fix-up for sections loaded at `addr`. Returns `(address, value)` of each
+    /// 64-bit field that holds an address, which a shared object has to relocate.
+    fn resolve(&mut self, addr: &dyn Fn(Sec, usize) -> u64) -> Result<Vec<(u64, u64)>, String> {
+        let mut absolute = Vec::new();
+        let fixups = std::mem::take(&mut self.fixups);
+        for f in &fixups {
+            let &(ts, to) = self.syms.get(&f.sym).ok_or(format!("asm line {}: undefined symbol '{}'", f.line, f.sym))?;
+            if f.abs > 0 {
+                let field = &mut self.sec_mut(f.sec).expect("fixup section")[f.at..f.end];
+                let mut b = [0; 8];
+                b[..f.abs].copy_from_slice(field);
+                let v = addr(ts, to).wrapping_add_signed(i64::from_le_bytes(b) << (64 - 8 * f.abs) >> (64 - 8 * f.abs));
+                if f.abs < 8 && v >> (8 * f.abs) != 0 {
+                    return Err(format!("asm line {}: address of '{}' out of range", f.line, f.sym));
+                }
+                field.copy_from_slice(&v.to_le_bytes()[..f.abs]);
+                absolute.push((f.sec, f.at, f.abs, v, f.line));
+                continue;
+            }
+            let addend = i32::from_le_bytes(self.text[f.at..f.at + 4].try_into().unwrap()) as i64;
+            let rel = addr(ts, to) as i64 - addr(f.sec, f.end) as i64 + addend;
+            let rel = i32::try_from(rel).map_err(|_| format!("asm line {}: displacement out of range", f.line))?;
+            self.text[f.at..f.at + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        Ok(absolute
+            .into_iter()
+            .map(|(sec, at, width, v, line)| {
+                // Marked unusable for a shared object with address 0.
+                let ok = width == 8 && sec == Sec::Rodata;
+                (if ok { addr(sec, at) } else { 0 }, if ok { v } else { line as u64 })
+            })
+            .collect())
+    }
+
+    fn link_so(mut self, exports: &[&str], soname: &str) -> Result<Vec<u8>, String> {
+        const PAGE: usize = 0x1000;
+        const PHNUM: usize = 6;
+        // Dynamic string and symbol tables. Symbol 0 is the null symbol.
+        let mut dynstr = vec![0u8];
+        let mut intern = |s: &str| {
+            let at = dynstr.len() as u32;
+            dynstr.extend(s.bytes());
+            dynstr.push(0);
+            at
+        };
+        let soname_at = intern(soname);
+        let names: Vec<u32> = exports.iter().map(|n| intern(n)).collect();
+        // SysV hash table with one bucket per symbol.
+        let nsym = exports.len() + 1;
+        let mut buckets = vec![0u32; nsym];
+        let mut chains = vec![0u32; nsym];
+        for (i, name) in exports.iter().enumerate() {
+            let mut h = 0u32;
+            for c in name.bytes() {
+                h = (h << 4).wrapping_add(c as u32);
+                h ^= (h >> 24) & 0xF0;
+                h &= 0x0FFF_FFFF;
+            }
+            let b = h as usize % nsym;
+            chains[i + 1] = buckets[b];
+            buckets[b] = i as u32 + 1;
+        }
+        let hash: Vec<u8> = [nsym as u32, nsym as u32].iter().chain(&buckets).chain(&chains).flat_map(|w| w.to_le_bytes()).collect();
+        let nrela = self.fixups.iter().filter(|f| f.abs > 0).count();
+
+        // Four loads: tables (R), text (RX), data and `.dynamic` (RW), bss (RW).
+        let hash_off = 64 + 56 * PHNUM;
+        let sym_off = (hash_off + hash.len()).next_multiple_of(8);
+        let str_off = sym_off + 24 * nsym;
+        let rela_off = (str_off + dynstr.len()).next_multiple_of(8);
+        let text_off = (rela_off + 24 * nrela).next_multiple_of(PAGE);
+        let ro_off = (text_off + self.text.len()).next_multiple_of(PAGE);
+        let dyn_off = (ro_off + self.rodata.len()).next_multiple_of(8);
+        let dyn_size = 16 * 11;
+        let bss_off = (dyn_off + dyn_size).next_multiple_of(PAGE);
+        let addr = |sec: Sec, off: usize| -> u64 {
+            (match sec {
+                Sec::Text => text_off,
+                Sec::Rodata => ro_off,
+                _ => bss_off,
+            } + off) as u64
+        };
+        let relocs = self.resolve(&addr)?;
+        if let Some(&(_, line)) = relocs.iter().find(|r| r.0 == 0) {
+            return Err(format!("asm line {line}: a shared library cannot hold this address (only 64-bit words in data)"));
+        }
+        let text_sym = |name: &str| match self.syms.get(name) {
+            Some(&(Sec::Text, o)) => Ok(addr(Sec::Text, o)),
+            _ => Err(format!("no label '{name}' in .text")),
+        };
+
+        let mut dynsym = vec![0u8; 24];
+        for (name, at) in exports.iter().zip(&names) {
+            dynsym.extend(at.to_le_bytes());
+            dynsym.extend([0x12, 0]); // global function, default visibility
+            dynsym.extend(5u16.to_le_bytes()); // section .text
+            dynsym.extend(text_sym(name)?.to_le_bytes());
+            dynsym.extend(0u64.to_le_bytes());
+        }
+        let rela: Vec<u8> = relocs.iter().flat_map(|&(at, v)| [at, 8 /* R_X86_64_RELATIVE */, v]).flat_map(u64::to_le_bytes).collect();
+        let dynamic: Vec<u8> = [
+            (14, soname_at as u64),            // DT_SONAME
+            (4, hash_off as u64),              // DT_HASH
+            (5, str_off as u64),               // DT_STRTAB
+            (6, sym_off as u64),               // DT_SYMTAB
+            (10, dynstr.len() as u64),         // DT_STRSZ
+            (11, 24),                          // DT_SYMENT
+            (7, rela_off as u64),              // DT_RELA
+            (8, rela.len() as u64),            // DT_RELASZ
+            (9, 24),                           // DT_RELAENT
+            (12, text_sym("hc__init")?),       // DT_INIT
+            (0, 0),
+        ]
+        .into_iter()
+        .flat_map(|(t, v): (u64, u64)| [t, v])
+        .flat_map(u64::to_le_bytes)
+        .collect();
+        debug_assert_eq!(dynamic.len(), dyn_size);
+
+        // Section headers, which `ld` needs to link against the library.
+        let shstr = b"\0.hash\0.dynsym\0.dynstr\0.rela.dyn\0.text\0.data\0.dynamic\0.bss\0.shstrtab\0";
+        let shstr_off = dyn_off + dyn_size;
+        let sh_off = (shstr_off + shstr.len()).next_multiple_of(8);
+        // (name, type, flags, address, offset, size, link, info, align, entry size)
+        let sections: [[u64; 10]; 10] = [
+            [0; 10],
+            [1, 5, 2, hash_off as u64, hash_off as u64, hash.len() as u64, 2, 0, 8, 4],
+            [7, 11, 2, sym_off as u64, sym_off as u64, dynsym.len() as u64, 3, 1, 8, 24],
+            [15, 3, 2, str_off as u64, str_off as u64, dynstr.len() as u64, 0, 0, 1, 0],
+            [23, 4, 2, rela_off as u64, rela_off as u64, rela.len() as u64, 2, 0, 8, 24],
+            [33, 1, 6, text_off as u64, text_off as u64, self.text.len() as u64, 0, 0, 16, 0],
+            [39, 1, 3, ro_off as u64, ro_off as u64, self.rodata.len() as u64, 0, 0, 8, 0],
+            [45, 6, 3, dyn_off as u64, dyn_off as u64, dyn_size as u64, 3, 0, 8, 16],
+            [54, 8, 3, bss_off as u64, shstr_off as u64, self.bss as u64, 0, 0, 8, 0],
+            [59, 3, 0, 0, shstr_off as u64, shstr.len() as u64, 0, 0, 1, 0],
+        ];
+
+        let mut out = Vec::new();
+        out.extend([0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+        out.extend([0u8; 8]);
+        out.extend(3u16.to_le_bytes()); // ET_DYN
+        out.extend(62u16.to_le_bytes()); // EM_X86_64
+        out.extend(1u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes()); // e_entry
+        out.extend(64u64.to_le_bytes()); // e_phoff
+        out.extend((sh_off as u64).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        for h in [64, 56, PHNUM as u16, 64, sections.len() as u16, sections.len() as u16 - 1] {
+            out.extend(h.to_le_bytes());
+        }
+        let rw_len = dyn_off + dyn_size - ro_off;
+        // (type, flags, offset and address, file size, memory size, align)
+        let headers: [(u32, u32, usize, usize, usize, usize); PHNUM] = [
+            (1, 4, 0, rela_off + rela.len(), rela_off + rela.len(), PAGE),
+            (1, 5, text_off, self.text.len(), self.text.len(), PAGE),
+            (1, 6, ro_off, rw_len, rw_len, PAGE),
+            (1, 6, bss_off, 0, self.bss, PAGE),
+            (2, 6, dyn_off, dyn_size, dyn_size, 8), // PT_DYNAMIC
+            (0x6474_E551, 6, 0, 0, 0, 16),          // PT_GNU_STACK: not executable
+        ];
+        for (kind, flags, off, filesz, memsz, align) in headers {
+            out.extend(kind.to_le_bytes());
+            out.extend(flags.to_le_bytes());
+            // A load with nothing in the file must not point past its end.
+            let file_off = if filesz == 0 { 0 } else { off };
+            for v in [file_off, off, off, filesz, memsz, align] {
+                out.extend((v as u64).to_le_bytes());
+            }
+        }
+        for (off, bytes) in [
+            (hash_off, &hash[..]),
+            (sym_off, &dynsym),
+            (str_off, &dynstr),
+            (rela_off, &rela),
+            (text_off, &self.text),
+            (ro_off, &self.rodata),
+            (dyn_off, &dynamic),
+            (shstr_off, shstr),
+        ] {
+            out.resize(off, 0);
+            out.extend(bytes);
+        }
+        out.resize(sh_off, 0);
+        for s in sections {
+            for (i, v) in s.into_iter().enumerate() {
+                // name, type, link and info are 32 bits wide.
+                let width = if matches!(i, 0 | 1 | 6 | 7) { 4 } else { 8 };
+                out.extend(&v.to_le_bytes()[..width]);
+            }
+        }
+        Ok(out)
+    }
+
     fn link(mut self) -> Result<Vec<u8>, String> {
         const BASE: u64 = 0x40_0000;
         const PAGE: usize = 0x1000;
@@ -1014,25 +1207,7 @@ impl Asm {
             } as u64
                 + off as u64
         };
-        let fixups = std::mem::take(&mut self.fixups);
-        for f in &fixups {
-            let &(ts, to) = self.syms.get(&f.sym).ok_or(format!("asm line {}: undefined symbol '{}'", f.line, f.sym))?;
-            if f.abs > 0 {
-                let field = &mut self.sec_mut(f.sec).expect("fixup section")[f.at..f.end];
-                let mut b = [0; 8];
-                b[..f.abs].copy_from_slice(field);
-                let v = addr(ts, to).wrapping_add_signed(i64::from_le_bytes(b) << (64 - 8 * f.abs) >> (64 - 8 * f.abs));
-                if f.abs < 8 && v >> (8 * f.abs) != 0 {
-                    return Err(format!("asm line {}: address of '{}' out of range", f.line, f.sym));
-                }
-                field.copy_from_slice(&v.to_le_bytes()[..f.abs]);
-                continue;
-            }
-            let addend = i32::from_le_bytes(self.text[f.at..f.at + 4].try_into().unwrap()) as i64;
-            let rel = addr(ts, to) as i64 - addr(f.sec, f.end) as i64 + addend;
-            let rel = i32::try_from(rel).map_err(|_| format!("asm line {}: displacement out of range", f.line))?;
-            self.text[f.at..f.at + 4].copy_from_slice(&rel.to_le_bytes());
-        }
+        self.resolve(&addr)?;
         let entry = match self.syms.get("_start") {
             Some(&(Sec::Text, o)) => addr(Sec::Text, o),
             _ => return Err("no _start label".into()),
@@ -1081,6 +1256,12 @@ impl Asm {
 /// Assemble `src` (as produced by `codegen`) into a Linux x86-64 ELF executable.
 pub fn assemble_elf(src: &str) -> Result<Vec<u8>, String> {
     Asm::assemble(src)?.link()
+}
+
+/// Assemble `src` into an x86-64 ELF shared object that exports the `.text` labels `exports`
+/// and runs `hc__init` when loaded.
+pub fn assemble_so(src: &str, exports: &[&str], soname: &str) -> Result<Vec<u8>, String> {
+    Asm::assemble(src)?.link_so(exports, soname)
 }
 
 /// `movsb`, `stosq`, `lodsb`, `scasb`, `cmpsw`, ...: their encoding (operand-size prefix and REX.W included).

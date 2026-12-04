@@ -40,6 +40,53 @@ pub fn compile_files_to_asm(
     Ok((codegen::generate(&prog), notes))
 }
 
+/// Several files compiled as one shared library. Exported are the functions the files
+/// themselves define with a body; top-level code runs when the library is loaded.
+pub fn compile_files_to_so(
+    files: &[(&str, &[u8])],
+    base: Option<&std::path::Path>,
+    soname: &str,
+    map: &mut error::SourceMap,
+) -> Result<SharedLib, error::Error> {
+    let mut tokens = lexer::lex_files(files, base, map)?;
+    let mut all = prelude::needed(&tokens)?;
+    let user = tokens.clone();
+    all.append(&mut tokens);
+    let mut prog = parser::parse(&all)?;
+    let mut notes = std::mem::take(&mut prog.notes);
+    let mut exports = Vec::new();
+    for f in prog.csigs.iter().filter(|f| prelude::defines(&user, &f.name)) {
+        match f.unsupported {
+            Some(why) => notes.push(error::Error::new(0, 0, format!("{} is not exported: {why}", f.name))),
+            None => exports.push(f),
+        }
+    }
+    let asm = codegen::generate_with(&prog, Some(&exports));
+    let names: Vec<&str> = exports.iter().map(|f| f.name.as_str()).collect();
+    let so = asm::assemble_so(&asm, &names, soname)
+        .map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))?;
+    let mut header = format!(
+        "{HEADER_MARK} for {soname}. Do not edit. */\n#pragma once\n#include <stdint.h>\n\n\
+         #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n"
+    );
+    for f in &exports {
+        header.push_str(&f.prototype);
+        header.push_str(";\n");
+    }
+    header.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
+    Ok(SharedLib { so, header, notes })
+}
+
+/// How a header written by hcc starts.
+pub const HEADER_MARK: &str = "/* Written by hcc";
+
+pub struct SharedLib {
+    pub so: Vec<u8>,
+    /// C declarations of the exported functions.
+    pub header: String,
+    pub notes: Vec<error::Error>,
+}
+
 /// HolyC source -> a Linux x86-64 ELF executable, with no external assembler or linker.
 pub fn compile_to_elf(src: &str) -> Result<Vec<u8>, error::Error> {
     let asm = compile_to_asm(src)?;

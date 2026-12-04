@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
+use crate::ast::{CSig, BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
 use crate::error::Error;
 use crate::lexer::{Tok, Token};
 use std::collections::HashMap;
@@ -238,7 +238,36 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         globals.extend(decls);
         thunks = t;
     }
-    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks })
+    let mut csigs: Vec<CSig> = p
+        .funcs
+        .iter()
+        .map(|(name, s)| {
+            let class = |t: &Ty| matches!(t, Ty::Class(_));
+            CSig {
+                name: name.clone(),
+                sym: p.alias.get(name).unwrap_or(name).clone(),
+                float_params: s.param_tys.iter().map(|t| *t == Ty::F64).collect(),
+                float_ret: s.ret == Some(Ty::F64),
+                prototype: {
+                    let params: Vec<String> = s.param_tys.iter().map(c_type).collect();
+                    let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+                    let ret = s.ret.as_ref().map_or("void".to_string(), c_type);
+                    let gap = if ret.ends_with('*') { "" } else { " " };
+                    format!("{ret}{gap}{name}({params})")
+                },
+                pops: s.pops,
+                unsupported: if s.variadic {
+                    Some("it takes `...`")
+                } else if s.param_tys.iter().any(class) || s.ret.as_ref().is_some_and(class) {
+                    Some("it passes or returns a class by value")
+                } else {
+                    None
+                },
+            }
+        })
+        .collect();
+    csigs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks, csigs })
 }
 
 #[derive(Clone)]
@@ -271,6 +300,34 @@ fn prim_name(ty: &Ty) -> &'static str {
         Ty::U64 => "U64",
         Ty::F64 => "F64",
         _ => unreachable!("not a primitive type"),
+    }
+}
+
+/// The C spelling of a parameter or return type. Pointers to anything but integers, `F64`
+/// and further pointers to those become `void *`.
+fn c_type(ty: &Ty) -> String {
+    let plain = |t: &str| t.to_string();
+    match ty {
+        Ty::I8 => plain("int8_t"),
+        Ty::U8 => plain("uint8_t"),
+        Ty::I16 => plain("int16_t"),
+        Ty::U16 => plain("uint16_t"),
+        Ty::I32 => plain("int32_t"),
+        Ty::U32 => plain("uint32_t"),
+        Ty::I64 => plain("int64_t"),
+        Ty::U64 => plain("uint64_t"),
+        Ty::F64 => plain("double"),
+        Ty::Ptr(to) => match &**to {
+            // `U8 *` is HolyC's string type.
+            Ty::U8 => plain("char *"),
+            Ty::Class(_) | Ty::Func(..) => plain("void *"),
+            to => {
+                let to = c_type(to);
+                let gap = if to.ends_with('*') { "" } else { " " };
+                format!("{to}{gap}*")
+            }
+        },
+        _ => plain("void *"),
     }
 }
 

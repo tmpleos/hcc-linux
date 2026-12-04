@@ -1,0 +1,26 @@
+I64 loaded = 0;
+I64 counter = 40;
+U8 *names[2] = {"zero", "one"};
+loaded = 1;
+"loaded\n";
+
+I64 Loaded() { return loaded; }
+I64 Next() { return ++counter; }
+U8 *Name(I64 i) { return names[i]; }
+I64 Digits(I64 a, I64 b, I64 c, I64 d, I64 e, I64 f, I64 g, I64 h)
+{
+  return a*10000000 + b*1000000 + c*100000 + d*10000 + e*1000 + f*100 + g*10 + h;
+}
+F64 Mix(I64 a, F64 x, I64 b, F64 y) { return a*1000 + x*100 + b*10 + y; }
+I8 Narrow(I64 v) { return v; }
+I64 Caught(I64 v)
+{
+  try {
+    if (v) throw('Bad');
+  } catch {
+    return 7;
+  }
+  return 3;
+}
+U0 Say(U8 *who) { Print("hi %s %d\n", who, Next); }
+I64 Sum(...) { return argc; }

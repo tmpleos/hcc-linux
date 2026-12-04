@@ -5,6 +5,8 @@ use std::{env, fs};
 const USAGE: &str = "usage:
   hcc build <file.HC> [-o out]   compile to a native Linux executable
   hcc run <file.HC>...           compile and run
+  hcc build --shared <file.HC>... [-o out.so]
+                                 compile to a shared library, with a C header beside it
   hcc asm <file.HC>...           print the generated assembly
 several files form one program (later files see earlier ones)
 -i <header.HH> (repeatable) includes a header first, as if the file began with #include
@@ -26,11 +28,14 @@ fn real_main() -> Result<ExitCode, String> {
     let mut files: Vec<&str> = Vec::new();
     let mut out: Option<&str> = None;
     let mut use_as = false;
+    let mut shared = false;
     let mut pre: Vec<&str> = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         if a == "--as" {
             use_as = true;
+        } else if a == "--shared" {
+            shared = true;
         } else if a == "-i" {
             pre.push(it.next().ok_or("-i needs an argument")?);
         } else if a == "-o" {
@@ -57,6 +62,25 @@ fn real_main() -> Result<ExitCode, String> {
     let srcs: Vec<(&str, &[u8])> = srcs.iter().map(|(n, b)| (*n, &b[..])).collect();
     let base = Path::new(file).parent().map(|p| p.to_path_buf());
     let mut map = hcc::error::SourceMap::default();
+    if shared {
+        if cmd != "build" || use_as {
+            return Err("--shared goes with `build`, without --as".into());
+        }
+        let out = out.map(PathBuf::from).unwrap_or_else(|| Path::new(file).with_extension("so"));
+        let soname = out.file_name().and_then(|n| n.to_str()).ok_or("bad output name")?;
+        let lib = hcc::compile_files_to_so(&srcs, base.as_deref(), soname, &mut map).map_err(|e| map.render(&e, file))?;
+        for n in &lib.notes {
+            eprintln!("{}", map.render_as(n, file, "note"));
+        }
+        // Never replace a header someone wrote.
+        let h = out.with_extension("h");
+        if h == out || fs::read(&h).is_ok_and(|old| !old.starts_with(hcc::HEADER_MARK.as_bytes())) {
+            return Err(format!("{}: exists and was not written by hcc; choose another -o", h.display()));
+        }
+        fs::write(&h, lib.header).map_err(|e| format!("{}: {e}", h.display()))?;
+        fs::write(&out, lib.so).map_err(|e| format!("{}: {e}", out.display()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let (asm, notes) = hcc::compile_files_to_asm(&srcs, base.as_deref(), &mut map).map_err(|e| map.render(&e, file))?;
     for n in &notes {
         eprintln!("{}", map.render_as(n, file, "note"));

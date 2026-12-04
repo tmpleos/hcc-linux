@@ -16,6 +16,24 @@ pub struct Program {
     /// Exported functions with class value parameters, and which those are: TempleOS passes the
     /// value and hcc its address, so run-time code calls them through a thunk.
     pub thunks: Vec<(String, Vec<bool>)>,
+    /// The latest definition of every function, as a shared library could export it.
+    pub csigs: Vec<CSig>,
+}
+
+/// A function's signature as C sees it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CSig {
+    pub name: String,
+    /// The symbol of the latest definition (`name`, or `name.N` after a redefinition).
+    pub sym: String,
+    /// One entry per parameter: is it an `F64`?
+    pub float_params: Vec<bool>,
+    pub float_ret: bool,
+    /// The C prototype, without the `;`.
+    pub prototype: String,
+    pub pops: bool,
+    /// Why C cannot call it, if it cannot.
+    pub unsupported: Option<&'static str>,
 }
 
 /// `I64 Name(I64 a, I64 b) { ... }` or `U0 Name(...) { ... }`.
