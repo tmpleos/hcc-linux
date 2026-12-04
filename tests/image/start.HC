@@ -35,7 +35,6 @@ LBts(&sys_run_level,RLf_COMPILER);
 LBts(&sys_run_level,RLf_DOC); //As MakeAdam.HC: #include reads files as DolDocs.
 HomeSet("/Home");
 DirMk("/Home");
-DirMk("/Tmp");
 LBts(&sys_run_level,RLf_HOME);
 RegInit;
 "registry_version=%5.3f\n",registry_version;

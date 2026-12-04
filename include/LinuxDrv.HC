@@ -80,6 +80,7 @@ U0 LinuxBootDrv()
   }
   //All of Doc/ and Demo/, listed by the script: help links, the pull-down menus and the demos.
   @DOCS_AND_DEMOS@
+  DirMk("B:/Tmp"); //StartOS.HC makes it.
   DirMk("B:/Home");
   LinuxCopyFile("@TEMPLEOS@/HomeSys.HC","B:/Home/HomeSys.HC"); //StartOS.HC
   LinuxCopyFile("@TEMPLEOS@/PersonalMenu.DD","B:/Home/PersonalMenu.DD"); //the MENU button opens it
