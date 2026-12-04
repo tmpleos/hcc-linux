@@ -1,5 +1,5 @@
-// Run by scripts/imagerun.sh --test: draw one frame holding a task's window, without VGA or the
-// window manager task. Adam stands in for it, and the globals SysGrInit() would set are set here.
+// Run by scripts/imagerun.sh --test: let the window manager task draw frames holding a task's
+// window, without VGA. The globals SysGrInit() and KbdMsInit() would set are set here.
 text.font=sys_font_std;text.aux_font=sys_font_cyrillic;
 text.vga_text_alias=CAlloc(TEXT_ROWS*TEXT_COLS*sizeof(U16));
 GrSetUpTables;
@@ -17,27 +17,34 @@ U0 WinProbe(I64)
   while (TRUE)
     Sleep(10);
 }
-sys_winmgr_task=adam_task;
-gr.dc->win_task=adam_task;
-WinHorz(0,TEXT_COLS-1,adam_task);
-WinVert(0,TEXT_ROWS-1,adam_task);
-LBts(&adam_task->display_flags,DISPLAYf_NO_BORDER);
-LBts(&adam_task->display_flags,DISPLAYf_SHOW);
-adam_task->text_attr=WHITE<<4+BLUE;
+kbd.scan_code_fifo=FifoI64New(0x1000);
+// The screen is in text mode, where GrUpdateScrn() leaves out the graphics layers: add them here.
+I64 frames=0;
+U0 Frame(CDC *)
+{
+  GrUpdateTextBG;
+  GrUpdateTextFG;
+  DCBlotColor8(gr.dc2,gr.dc);
+  frames++;
+}
+gr.fp_final_scrn_update=&Frame;
+U0 WaitFrames(I64 n)
+{
+  I64 end=frames+n;
+  while (frames<end)
+    Sleep(10);
+}
+sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
+WaitFrames(2);
 CTask *t=Spawn(&WinProbe,NULL,"Probe",,adam_task);
 I64 i;
-for (i=0;i<10;i++) Sleep(10);
+WaitFrames(2);
 "doc=%d\n",DocPut(t)!=0;
 WinHorz(10,60,t);
 WinVert(5,20,t);
 LBts(&t->display_flags,DISPLAYf_SHOW);
-WinZBufUpdate;
-GrUpdateTextBG;
-GrUpdateTextFG;
-GrUpdateTasks;
-GrUpdateTextBG;
-GrUpdateTextFG;
-DCBlotColor8(gr.dc2,gr.dc);
+WinToTop(t);
+WaitFrames(3);
 // Pixels are one byte each. The cursor blinks, so check fixed points and count only red.
 I64 Pix(I64 x,I64 y) { return gr.dc2->body[y*GR_WIDTH+x]&15; }
 I64 red=0;
@@ -47,4 +54,8 @@ for (i=0;i<GR_WIDTH*GR_HEIGHT;i++)
 "border=%d %d %d %d\n",Pix(75,100),Pix(491,100),Pix(200,36),Pix(200,172);
 "inside=%d outside=%d\n",Pix(200,100),Pix(200,300);
 "red=%d\n",red;
+// A move shows in a later frame.
+WinHorz(20,70,t);
+WaitFrames(3);
+"moved=%d %d\n",Pix(155,100),Pix(75,100);
 LinuxSyscall(60,0);

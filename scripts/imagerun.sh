@@ -3,7 +3,7 @@
 # run it. LinuxBoot.HC goes right after the Kernel files, because top-level code runs in file order
 # and BlkDev and Adam need the heap and tasks. Each file's name is printed before its top-level
 # code, so the last one printed is where a crash happened. LinuxDrv.HC mounts a RAM drive B: holding
-# the files start-up reads. KMain and the window manager are not run: this is start-up only.
+# the files start-up reads. KMain is not run, and start-up does not spawn the window manager (window.HC does).
 #
 # usage: scripts/imagerun.sh [PROG.HC [-o OUT]]   build (with PROG last) and run, or only build OUT
 #        scripts/imagerun.sh --test               check tests/image/{start,window}.HC against .expected
