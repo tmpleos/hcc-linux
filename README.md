@@ -149,8 +149,10 @@ Limits:
 
 - Functions that take `...`, or pass or return a class by value, are not exported (a note says so).
 - Global variables of class type are not exported (nor arrays of classes).
-- An uncaught `throw` ends the whole process, and exception state is not per-thread: do not use
-  `try` from several threads at once. The same goes for `MAlloc`'s fixed 4 MB arena.
+- An uncaught `throw` ends the whole process.
+- Threads: each has its own `try` handlers, and the built-in `MAlloc` is locked (its fixed 4 MB arena
+  is shared, and `Free` releases nothing). Your globals and `static` variables are shared and unlocked,
+  and other library routines are not known to be thread-safe.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
 
 ## Live window

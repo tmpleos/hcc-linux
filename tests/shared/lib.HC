@@ -23,5 +23,17 @@ I64 Caught(I64 v)
   return 3;
 }
 U0 Say(U8 *who) { Print("hi %s %d\n", who, Next); }
+I64 Nested(I64 v)
+{
+  I64 i, r = 0;
+  for (i = 0; i < 1000; i++) {
+    try {
+      try { throw('In'); } catch { r++; }
+      throw('Out');
+    } catch { r += v; }
+  }
+  return r;
+}
+U8 *Block() { U8 *p = MAlloc(8); *p(I64 *) = p(I64); return p; }
 I64 delete(I64 v) { return v + 1; }
 I64 Sum(...) { return argc; }

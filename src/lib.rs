@@ -63,6 +63,12 @@ pub fn compile_files_to_so(
         }
     }
     let mut asm = codegen::generate_with(&prog, Some(&exports));
+    per_thread_handlers(&mut asm);
+    if !prelude::defines(&user, "MAlloc")
+        && let Some(m) = prog.csigs.iter().find(|f| f.name == "MAlloc")
+    {
+        lock_malloc(&mut asm, m.pops);
+    }
     // Each global is exported under its own name, and as `hc_name`, a pointer to it. C goes
     // through the pointer: a direct reference would make the executable its own copy.
     let globals: Vec<_> = prog
@@ -99,6 +105,38 @@ pub fn compile_files_to_so(
     }
     header.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
     Ok(SharedLib { so, header, notes })
+}
+
+/// Each thread of a library's host has its own chain of `try` handlers: the head moves to
+/// thread-local storage, at the offset from `fs` that the loader writes into `hc__tls`.
+fn per_thread_handlers(asm: &mut String) {
+    const TOP: &str = "[rip + hc__exc_top]";
+    if !asm.contains(TOP) {
+        return;
+    }
+    let mut out = String::with_capacity(asm.len());
+    for line in asm.split_inclusive('\n') {
+        if line.contains(TOP) {
+            out.push_str("    mov r11, [rip + hc__tls]\n");
+            out.push_str(&line.replace(TOP, "fs:[r11]"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out.push_str(".section .rodata\n.balign 8\nhc__tls: .quad 0\n");
+    *asm = out;
+}
+
+/// Puts a spinlock around the built-in `MAlloc`, whose bump pointer threads would share.
+fn lock_malloc(asm: &mut String, pops: bool) {
+    *asm = asm.replacen("\nhcf_MAlloc:\n", "\nhcu_MAlloc:\n", 1);
+    let ret = if pops { "ret 16" } else { "ret" };
+    asm.push_str(&format!(
+        ".section .bss\n.balign 8\nhc__heap_lock: .zero 8\n.text\nhcf_MAlloc:\n    push rbp\n    mov rbp, rsp\n\
+         .Lheap_lock:\n    mov eax, 1\n    xchg qword ptr [rip + hc__heap_lock], rax\n    test rax, rax\n    jz .Lheap_locked\n\
+         \x20   pause\n    jmp .Lheap_lock\n.Lheap_locked:\n    push qword ptr [rbp + 24]\n    push qword ptr [rbp + 16]\n\
+         \x20   call hcu_MAlloc\n    mov qword ptr [rip + hc__heap_lock], 0\n    leave\n    {ret}\n"
+    ));
 }
 
 /// C and C++ keywords (and `<stdint.h>`-era macros) that HolyC allows as function names.

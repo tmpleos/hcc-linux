@@ -82,10 +82,10 @@ fn shared_library_is_callable_from_c() {
         .arg("-o")
         .arg(&exe)
         .arg(format!("-L{}", dir.display()))
-        .args(["-ldemo", "-ldl"])
+        .args(["-ldemo", "-ldl", "-lpthread"])
         .arg(format!("-Wl,-rpath,{}", dir.display())));
     let out = ok(Command::new(&exe).arg(&so));
     let _ = fs::remove_dir_all(&dir);
     assert!(String::from_utf8_lossy(&built.stderr).contains("Sum is not exported"));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n1 41 one\n12345678\n1234.5\n-1 7 3\nhi C 42\n9\n101 101 one zero\n1\n102 1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n1 41 one\n12345678\n1234.5\n-1 7 3\nhi C 42\n9\n101 101 one zero\nthreads 0\n1\n102 1\n");
 }

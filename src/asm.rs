@@ -1036,7 +1036,7 @@ impl Asm {
 
     fn link_so(mut self, exports: &[&str], data: &[(String, String, usize)], soname: &str) -> Result<Vec<u8>, String> {
         const PAGE: usize = 0x1000;
-        const PHNUM: usize = 6;
+        const PHNUM: usize = 7;
         // Dynamic string and symbol tables. Symbol 0 is the null symbol.
         let mut dynstr = vec![0u8];
         let mut intern = |s: &str| {
@@ -1064,7 +1064,9 @@ impl Asm {
             buckets[b] = i as u32 + 1;
         }
         let hash: Vec<u8> = [nsym as u32, nsym as u32].iter().chain(&buckets).chain(&chains).flat_map(|w| w.to_le_bytes()).collect();
-        let nrela = self.fixups.iter().filter(|f| f.abs > 0).count();
+        // The slot for the thread-local `try` handler head, if the code has one.
+        let tls = self.syms.get("hc__tls").copied();
+        let nrela = self.fixups.iter().filter(|f| f.abs > 0).count() + tls.is_some() as usize;
 
         // Four loads: tables (R), text (RX), data and `.dynamic` (RW), bss (RW).
         let hash_off = 64 + 56 * PHNUM;
@@ -1074,7 +1076,7 @@ impl Asm {
         let text_off = (rela_off + 24 * nrela).next_multiple_of(PAGE);
         let ro_off = (text_off + self.text.len()).next_multiple_of(PAGE);
         let dyn_off = (ro_off + self.rodata.len()).next_multiple_of(8);
-        let dyn_size = 16 * 11;
+        let dyn_size = 16 * 12;
         let bss_off = (dyn_off + dyn_size).next_multiple_of(PAGE);
         let addr = |sec: Sec, off: usize| -> u64 {
             (match sec {
@@ -1113,7 +1115,11 @@ impl Asm {
             dynsym.extend(value.to_le_bytes());
             dynsym.extend((*size as u64).to_le_bytes());
         }
-        let rela: Vec<u8> = relocs.iter().flat_map(|&(at, v)| [at, 8 /* R_X86_64_RELATIVE */, v]).flat_map(u64::to_le_bytes).collect();
+        let mut rela: Vec<u8> = relocs.iter().flat_map(|&(at, v)| [at, 8 /* R_X86_64_RELATIVE */, v]).flat_map(u64::to_le_bytes).collect();
+        if let Some((sec, o)) = tls {
+            // R_X86_64_TPOFF64 without a symbol: where this library's TLS block is, from `fs`.
+            rela.extend([addr(sec, o), 18, 0].into_iter().flat_map(u64::to_le_bytes));
+        }
         let dynamic: Vec<u8> = [
             (14, soname_at as u64),            // DT_SONAME
             (4, hash_off as u64),              // DT_HASH
@@ -1125,6 +1131,7 @@ impl Asm {
             (8, rela.len() as u64),            // DT_RELASZ
             (9, 24),                           // DT_RELAENT
             (12, text_sym("hc__init")?),       // DT_INIT
+            (30, if tls.is_some() { 0x10 } else { 0 }), // DT_FLAGS: DF_STATIC_TLS
             (0, 0),
         ]
         .into_iter()
@@ -1173,6 +1180,7 @@ impl Asm {
             (1, 6, bss_off, 0, self.bss, PAGE),
             (2, 6, dyn_off, dyn_size, dyn_size, 8), // PT_DYNAMIC
             (0x6474_E551, 6, 0, 0, 0, 16),          // PT_GNU_STACK: not executable
+            (if tls.is_some() { 7 } else { 0 }, 4, bss_off, 0, 8, 8), // PT_TLS: 8 zero bytes
         ];
         for (kind, flags, off, filesz, memsz, align) in headers {
             out.extend(kind.to_le_bytes());

@@ -1,7 +1,18 @@
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 
 #include "libdemo.h"
+
+static void *hammer(void *arg) {
+    long v = (long)arg, bad = 0;
+    for (int i = 0; i < 200; i++) bad += Nested(v) != 1000 + 1000 * v;
+    /* Blocks handed to two threads would not keep their own address. */
+    static uint8_t *blocks[8][2000];
+    for (int i = 0; i < 2000; i++) blocks[v][i] = (uint8_t *)Block();
+    for (int i = 0; i < 2000; i++) bad += *(uint8_t **)blocks[v][i] != blocks[v][i] || (i && blocks[v][i] == blocks[v][i - 1]);
+    return (void *)bad;
+}
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -14,6 +25,11 @@ int main(int argc, char **argv) {
     *hc_counter = 100;
     long bumped = Next();
     printf("%ld %ld %s %s\n", bumped, *hc_counter, (*hc_names)[1], Name(0));
+    pthread_t t[8];
+    long bad = 0;
+    for (long i = 0; i < 8; i++) pthread_create(&t[i], 0, hammer, (void *)i);
+    for (int i = 0; i < 8; i++) { void *r; pthread_join(t[i], &r); bad += (long)r; }
+    printf("threads %ld\n", bad);
     void *h = dlopen(argv[1], RTLD_NOW);
     int64_t (*next)(void) = h ? (int64_t (*)(void))dlsym(h, "Next") : 0;
     int64_t *counter = h ? (int64_t *)dlsym(h, "counter") : 0;
