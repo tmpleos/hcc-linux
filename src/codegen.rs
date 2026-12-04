@@ -477,8 +477,8 @@ fn c_entry(out: &mut String, f: &CSig, guard: bool) {
         // `_throw` has restored rbp and the previous handler.
         writeln!(
             out,
-            ".Lcthrew_{0}:\n    mov r11, [rip + hc__tls]\n    add r11, 8\n    mov ecx, 1\n    mov fs:[r11], rcx\n    \
-             add r11, 8\n    mov rcx, [rip + hc__exc_val]\n    mov fs:[r11], rcx\n    xor eax, eax\n    jmp .Lcback_{0}",
+            ".Lcthrew_{0}:\n    mov rdx, [rip + hc__exc_val]\n    mov r11, [rip + hc__tls]\n    add r11, 8\n    mov ecx, 1\n    mov fs:[r11], rcx\n    \
+             add r11, 8\n    mov fs:[r11], rdx\n    xor eax, eax\n    jmp .Lcback_{0}",
             f.name
         )
         .unwrap();

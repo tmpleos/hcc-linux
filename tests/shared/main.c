@@ -12,6 +12,7 @@ static void *hammer(void *arg) {
     static uint8_t *blocks[8][2000];
     for (int i = 0; i < 2000; i++) blocks[v][i] = (uint8_t *)Block();
     for (int i = 0; i < 2000; i++) bad += *(uint8_t **)blocks[v][i] != blocks[v][i] || (i && blocks[v][i] == blocks[v][i - 1]);
+    bad += Code(v);
     return (void *)bad;
 }
 

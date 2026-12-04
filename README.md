@@ -155,8 +155,8 @@ Limits:
 
 - Functions that take `...`, or pass or return a class by value, are not exported (a note says so).
 - A `throw` in top-level code that nothing catches still ends the process while the library loads.
-- Threads: each has its own `try` handlers, and the built-in heap is locked. Your globals and `static`
-  variables (and `except_ch`) are shared and unlocked, and other library routines are not known to be thread-safe.
+- Threads: each has its own `try` handlers and `except_ch`, and the built-in heap is locked. Your globals and `static`
+  variables are shared and unlocked, and other library routines are not known to be thread-safe.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
 
 ## Live window

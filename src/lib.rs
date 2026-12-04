@@ -115,10 +115,12 @@ pub fn compile_files_to_so(
     Ok(SharedLib { so, header, notes })
 }
 
-/// Each thread of a library's host has its own chain of `try` handlers: the head moves to
-/// thread-local storage, at the offset from `fs` that the loader writes into `hc__tls`.
+/// Each thread of a library's host has its own chain of `try` handlers and its own `except_ch`:
+/// they move to thread-local storage, at the offset from `fs` that the loader writes into
+/// `hc__tls`. The block's words are the handler head, `hcc_thrown`'s flag and value, `except_ch`.
 fn per_thread_handlers(asm: &mut String) {
     const TOP: &str = "[rip + hc__exc_top]";
+    const VAL: &str = "[rip + hc__exc_val]";
     if !asm.contains(TOP) {
         return;
     }
@@ -127,6 +129,19 @@ fn per_thread_handlers(asm: &mut String) {
         if line.contains(TOP) {
             out.push_str("    mov r11, [rip + hc__tls]\n");
             out.push_str(&line.replace(TOP, "fs:[r11]"));
+        } else if line.contains(VAL) {
+            let op = line.trim();
+            if let Some(reg) = op.strip_prefix("lea ").and_then(|r| r.strip_suffix(VAL)) {
+                // An address other code can use: the thread pointer (`fs:[0]`) plus the offset.
+                let reg = reg.trim_end_matches([',', ' ']);
+                out.push_str(&format!(
+                    "    xor r11d, r11d\n    mov r11, fs:[r11]\n    mov {reg}, [rip + hc__tls]\n    \
+                     add {reg}, r11\n    add {reg}, 24\n"
+                ));
+            } else {
+                out.push_str("    mov r11, [rip + hc__tls]\n    add r11, 24\n");
+                out.push_str(&line.replace(VAL, "fs:[r11]"));
+            }
         } else {
             out.push_str(line);
         }
@@ -135,8 +150,8 @@ fn per_thread_handlers(asm: &mut String) {
     *asm = out;
 }
 
-/// `name(&code)`, how C asks whether the last call threw. The two words after the handler head in
-/// the thread's block are the flag and the value, written by the C entries (`c_entry`).
+/// `name(&code)`, how C asks whether the last call threw: it reads the flag and the value that
+/// the C entries (`c_entry`) write to the thread's block.
 fn thrown_query(asm: &mut String, name: &str) {
     asm.push_str(&format!(".text\n.globl {name}\n{name}:\n    xor eax, eax\n"));
     if asm.contains("\nhc__tls: ") {

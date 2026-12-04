@@ -70,3 +70,15 @@ I64 Distinct()
 }
 I64 Boom(I64 v) { if (v) throw(v); return 5; }
 F64 FBoom(I64 a, I64 b, I64 c, I64 d, I64 e, I64 f, I64 g) { if (g) throw('Float'); return 2.5; }
+I64 Code(I64 v)
+{
+  I64 i, bad = 0;
+  I64 *p;
+  for (i = 0; i < 100000; i++) {
+    try { throw(v); } catch {
+      p = &except_ch;
+      bad += except_ch != v || *p != v;
+    }
+  }
+  return bad;
+}
