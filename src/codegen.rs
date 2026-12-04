@@ -935,7 +935,21 @@ impl Gen {
                     FOp::Div => Some("divsd"),
                     _ => None,
                 };
-                if let Some(ins) = arith {
+                if *op == FOp::Rem {
+                    // `fmod`, by `FPREM` until the reduction is complete, as TempleOS does.
+                    let n = self.label();
+                    for ins in ["push rcx", "push rax", "fld qword ptr [rsp + 8]", "fld qword ptr [rsp]"] {
+                        self.emit(ins);
+                    }
+                    self.place("rem", n);
+                    for ins in ["fprem", "fnstsw ax", "test eax, 0x400"] {
+                        self.emit(ins);
+                    }
+                    self.emit(&format!("jnz .Lrem{n}"));
+                    for ins in ["fstp qword ptr [rsp]", "fstp st(0)", "pop rax", "add rsp, 8"] {
+                        self.emit(ins);
+                    }
+                } else if let Some(ins) = arith {
                     self.emit(&format!("{ins} xmm0, xmm1"));
                     self.emit("movq rax, xmm0");
                 } else {

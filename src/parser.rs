@@ -2243,6 +2243,7 @@ impl<'a> Parser<'a> {
             BinOp::Sub => FOp::Sub,
             BinOp::Mul => FOp::Mul,
             BinOp::Div => FOp::Div,
+            BinOp::Rem => FOp::Rem,
             BinOp::Eq => FOp::Eq,
             BinOp::Ne => FOp::Ne,
             BinOp::Lt => FOp::Lt,
@@ -2253,7 +2254,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `l op r` for `+ - * / == != < <= > >=` where an `F64` operand makes it a float operation.
+    /// `l op r` for `+ - * / % == != < <= > >=` where an `F64` operand makes it a float operation.
     /// A primitive class used as a number is the integer stored in it.
     fn prim_value(&self, v: Typed) -> Typed {
         match v {
@@ -2287,7 +2288,7 @@ impl<'a> Parser<'a> {
             v => v,
         };
         let (a, b) = (self.coerce(as_int(l), &Ty::F64, t)?, self.coerce(as_int(r), &Ty::F64, t)?);
-        let ty = if matches!(f, FOp::Add | FOp::Sub | FOp::Mul | FOp::Div) { Ty::F64 } else { Ty::I64 };
+        let ty = if matches!(f, FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Rem) { Ty::F64 } else { Ty::I64 };
         Ok((Expr::FBin(f, Box::new(a), Box::new(b)), ty))
     }
 

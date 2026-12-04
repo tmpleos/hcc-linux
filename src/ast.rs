@@ -233,6 +233,7 @@ pub enum FOp {
     Sub,
     Mul,
     Div,
+    Rem,
     Eq,
     Ne,
     Lt,
