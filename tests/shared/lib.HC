@@ -37,6 +37,12 @@ I64 Nested(I64 v)
 U8 *Block() { U8 *p = MAlloc(8); *p(I64 *) = p(I64); return p; }
 I64 delete(I64 v) { return v + 1; }
 I64 Sum(...) { return argc; }
+class CPair { U8 tag; I64 val; };
+CPair pair, pairs[3];
+pair.tag = 5;
+pair.val = 500;
+pairs[2].val = 7;
+I64 PairSum() { return pair.val + pairs[1].val + pairs[2].val; }
 I64 Churn(I64 rounds, I64 size)
 {
   I64 i, bad = 0;

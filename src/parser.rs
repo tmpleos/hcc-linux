@@ -541,10 +541,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let (mut ty, mut dims, mut size) = (&v.ty, String::new(), self.size_of(&v.ty));
-            if v.array {
+            if v.array && !matches!(ty, Ty::Class(_)) {
                 let Ty::Ptr(elem) = ty else { continue };
                 let each = self.size_of(elem);
-                if matches!(**elem, Ty::Class(_)) || each == 0 || v.bytes == 0 {
+                if each == 0 || v.bytes == 0 {
                     continue;
                 }
                 size = v.bytes;
@@ -555,10 +555,15 @@ impl<'a> Parser<'a> {
                     ty = e;
                 }
             }
+            // A class is declared as its bytes: it is packed, and the host knows its layout.
             if matches!(ty, Ty::Class(_)) {
-                continue;
+                let bytes = self.size_of(ty);
+                if bytes == 0 {
+                    continue;
+                }
+                dims += &format!("[{bytes}]");
             }
-            let ty = c_type(ty);
+            let ty = if matches!(ty, Ty::Class(_)) { "uint8_t".to_string() } else { c_type(ty) };
             let gap = if ty.ends_with('*') { "" } else { " " };
             let pointer = if dims.is_empty() { format!("*const hc_{name}") } else { format!("(*const hc_{name}){dims}") };
             out.push(CGlobal { name: name.clone(), token, size, declaration: format!("extern {ty}{gap}{pointer}") });

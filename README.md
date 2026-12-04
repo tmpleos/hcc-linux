@@ -143,13 +143,14 @@ written beside the library, so C, `dlopen` and other languages' FFIs can call it
 A function named like a C or C++ keyword is declared as `hc_<name>`; its symbol keeps the name.
 A global `x` is declared as `hc_x`, a pointer to it (`*hc_x = 1;`); `dlsym` and FFIs can also look up
 `x` itself. Do not declare `extern x` yourself: the executable would get a separate copy.
+A class global is declared as its bytes (`uint8_t`); classes are packed, so a matching C struct needs
+`__attribute__((packed))`.
 In a library the built-in `MAlloc` grows as needed and `Free` makes the memory reusable.
 Top-level code runs when the library is loaded. hcc writes the `.so` itself.
 
 Limits:
 
 - Functions that take `...`, or pass or return a class by value, are not exported (a note says so).
-- Global variables of class type are not exported (nor arrays of classes).
 - An uncaught `throw` ends the whole process.
 - Threads: each has its own `try` handlers, and the built-in heap is locked. Your globals and `static`
   variables are shared and unlocked, and other library routines are not known to be thread-safe.
