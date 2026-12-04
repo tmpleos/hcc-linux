@@ -517,7 +517,14 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
     // A NUL ends the text; DolDoc files keep their binary sprite data after it.
     let nul = b.iter().position(|&c| c == 0);
     let bins = nul.map(|p| doc_bins(&b[p + 1..])).unwrap_or_default();
-    let b = &b[..nul.unwrap_or(b.len())];
+    // As TempleOS's LexGetChar(): drop the cursor mark (0x05), read shift-space (0x1F) as a
+    // space, in string literals too.
+    let text: Vec<u8> = b[..nul.unwrap_or(b.len())]
+        .iter()
+        .filter(|&&c| c != 0x05)
+        .map(|&c| if c == 0x1F { b' ' } else { c })
+        .collect();
+    let b = &text[..];
     let (mut i, mut line, mut col) = (0usize, 1usize, 1usize);
     let mut out = Vec::new();
 
@@ -912,6 +919,12 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn templeos_cursor_and_shift_space() {
+        let toks = |s: &str| super::lex_raw(s).unwrap().into_iter().map(|t| t.tok).collect::<Vec<_>>();
+        assert_eq!(toks("I64\x1fa\x05b=\"x\x1f\x05y\";"), toks("I64 ab=\"x y\";"));
+    }
+
     #[test]
     fn push_macros_expand_in_asm() {
         let toks = super::lex("#define SAVE PUSH RAX PUSH RCX\nasm {\n\tSAVE\n}\n").unwrap();
