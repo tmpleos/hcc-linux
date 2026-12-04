@@ -1570,9 +1570,10 @@ impl<'a> Parser<'a> {
             Conv::I64 => "",
         });
         asm.push_str(&format!("    jmp .Lret_{name}\n"));
-        let mut param_convs: Vec<Conv> = param_tys.iter().map(Ty::conv).collect();
+        // The asm reads whole 8-byte slots, as on TempleOS: do not narrow `Bool val` and the like
+        // (`BEqu(&x,bit,flags&0x200)` sets the bit).
         let params = n + 2 * variadic as usize;
-        param_convs.resize(params, Conv::I64);
+        let param_convs = vec![Conv::I64; params];
         Ok(Func { name: name.to_string(), params, returns_value, param_convs, ret_conv, variadic, pops, body: vec![Stmt::Asm(asm)], slots: variadic as usize })
     }
 

@@ -12,6 +12,12 @@ _SUB3::
 	SUB	RAX,U64 SF_ARG3[RBP]
 	POP	RBP
 	RET1	24
+_ARG::
+	PUSH	RBP
+	MOV	RBP,RSP
+	MOV	RAX,U64 SF_ARG1[RBP]
+	POP	RBP
+	RET1	8
 _LOW_BYTE::
 	PUSH	RBP
 	MOV	RBP,RSP
@@ -20,7 +26,10 @@ _LOW_BYTE::
 	RET
 }
 _extern _SUB3 I64 Sub3(I64 a, I64 b, I64 c = 1);
+// The asm sees the whole argument, whatever the declared type.
+_extern _ARG I64 Arg(Bool val);
 _extern _LOW_BYTE U8 LowByte();
 
 I64 Twice(I64 x) { return Sub3(x, -x, 0); }
 "%d %d %d %d\n", Sub3(100, 20, 3), Sub3(10, 2), Twice(21), LowByte;
+"%X\n", Arg(0x200);
