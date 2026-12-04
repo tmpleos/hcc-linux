@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="110 test programs" src="https://img.shields.io/badge/test%20programs-110-AA5500?style=flat-square">
+  <img alt="115 test programs" src="https://img.shields.io/badge/test%20programs-115-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -158,6 +158,19 @@ Limits:
 - Threads: each has its own `try` handlers and `except_ch`, and the built-in heap is locked. Your globals and `static`
   variables are shared and unlocked, and other library routines are not known to be thread-safe.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
+- HolyC code cannot call C functions directly. A host can pass their addresses in, and an `asm` bridge
+  such as `CCall` in [`examples/tf2/tf2.HC`](examples/tf2/tf2.HC) calls them.
+
+## Examples
+
+| Folder | What it is |
+|---|---|
+| [`examples/calc`](examples/calc) | RPN calculator as a program and as a `.so` used from Python |
+| [`examples/wordfreq`](examples/wordfreq) | line, word and byte counts and word frequencies from stdin |
+| [`examples/tf2`](examples/tf2) | a `.so` loaded into Team Fortress 2 with gdb that prints to its console |
+
+The examples are not part of `cargo test`. Start TF2 with `-insecure` for the `tf2` one: loading code
+into a VAC-secured game can get the account banned, and `load.sh` refuses without the flag.
 
 ## Live window
 
@@ -231,13 +244,13 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 - **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program.
 
 <p align="center">
-  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 3,700 lines; the whole compiler is about 8,400 lines.">
+  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 4,300 lines; the whole compiler is about 9,900 lines.">
 </p>
 
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 110 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all 115 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)
