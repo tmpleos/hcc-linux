@@ -448,7 +448,9 @@ impl Gen {
         self.try_depth = 0;
         if f.name == "LinuxExportFuns" {
             for name in std::mem::take(&mut self.exports) {
-                let args = vec![Expr::Str(name.clone().into_bytes()), Expr::FnAddr(name)];
+                // Run-time compiled code knows the kernel's `throw()` by its own name.
+                let public = if name == "_throw_fn" { "throw" } else { &name };
+                let args = vec![Expr::Str(public.as_bytes().to_vec()), Expr::FnAddr(name)];
                 self.expr(&Expr::Call { name: "LinuxExportFun".into(), args, pops: true });
             }
             for (name, class, decl) in std::mem::take(&mut self.glbl_exports) {
