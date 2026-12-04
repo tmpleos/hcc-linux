@@ -193,8 +193,12 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
 {//Called by LINUX_TRAP_ENTRY with the signal's ucontext.
   I64 *g=uc+LINUX_UC_GREGS,*s,msr,val,ts[2];
   U8 *rip=g[LG_RIP];
-  if (sig==LINUX_SIGALRM) //The timer interrupt.
-    cnts.jiffies=(LinuxNs-linux_boot_ns)*JIFFY_FREQ/1000000000;
+  if (sig==LINUX_SIGALRM) {//The timer interrupt.
+    val=LinuxNs-linux_boot_ns;
+    cnts.jiffies=val*JIFFY_FREQ/1000000000;
+    //tS() reads this where there is no HPET; the PC's timer chip is not there to refine it.
+    cnts.timer=val/1000*SYS_TIMER_FREQ/1000000;
+  }
   else if (rip[0]==0xF4) {//HLT: the core idles until the timer interrupt, which counts a jiffy.
     ts[0]=0;
     ts[1]=1000000000/JIFFY_FREQ;

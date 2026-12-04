@@ -94,7 +94,7 @@ U0 LinuxDeclGlbls()
 # MakeDoc.HC's top-level code: the DolDoc command line, which a User task prompts with.
 out.append('\nKeyDevAdd(&KDDocPutKey,&KDDocPutS,0x80000000,TRUE);\nfp_getstr2=&DocGetStr2;\nfp_doc_put=&DocPut;')
 out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
-# Adam's #defines are compile-time only in hcc; on TempleOS they stay in Adam's hash table. Give the
+# The headers' and Adam's #defines are compile-time only in hcc; on TempleOS they stay in a hash table. Give the
 # one-line ones to the run-time compiler.
 def lit(s):
     return s.replace('\\', '\\\\').replace('"', '\\"').replace('$', '$$')
@@ -102,8 +102,10 @@ def lit(s):
 adam = ['Adam/MakeAdam'] + [os.path.relpath(p, '../TempleOS')[:-3]
                             for p in sorted(glob.glob('../TempleOS/Adam/*/Make*.HC'))
                             if '/Opt/' not in p]
-defs = [m.group(0).rstrip() for f in adam + [f for f in files if f.startswith('Adam/')]
-        for m in re.finditer(r'(?m)^[ \t]*#define[ \t]+\w.*$', rd(f'../TempleOS/{f}.HC').split('\0')[0])
+srcs = ['Kernel/KernelA.HH', 'Compiler/CompilerA.HH'] + [
+    f'{f}.HC' for f in adam + [f for f in files if f.startswith('Adam/')]]
+defs = [m.group(0).rstrip() for f in srcs
+        for m in re.finditer(r'(?m)^[ \t]*#define[ \t]+\w.*$', rd(f'../TempleOS/{f}').split('\0')[0])
         if not m.group(0).rstrip().endswith('\\')]
 out.append('\nU0 LinuxDeclDefines()\n{\n'
            + ''.join(f'  ExePrint("%s\\n","{lit(d.strip())}");\n' for d in defs) + '}\n')

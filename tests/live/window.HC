@@ -13,9 +13,9 @@ U0 LiveWin(I64)
   LBts(&Fs->display_flags,DISPLAYf_NOT_RAW); //else the raw screen device takes the output
   CDoc *doc=DocNew;
   Fs->put_doc=Fs->display_doc=doc;
-  DocPrint(doc,"Type here:\n");
+  DocPrint(doc,"first line\nsecond line\nthird line\n");
   while (TRUE)
-    Free(GetStr); //TempleOS line editing: Backspace, arrows
+    DocEd(doc); //TempleOS's editor: click or arrows to move, Esc starts it again
 }
 kbd.scan_code_fifo=FifoI64New(0x1000);
 kbd.fifo2=FifoU8New(0x1000);
@@ -63,6 +63,14 @@ U0 Frame(CDC *dc)
   LiveEvents;
 }
 gr.fp_final_scrn_update=&Frame;
+//The editor compiles HolyC as it runs: load the headers, constants, classes and globals.
+ExePrint("#include \"/Kernel/KernelA.HH\"\n#include \"/Compiler/CompilerA.HH\"\n"
+      "#include \"/Kernel/KernelB.HH\"\n#include \"/Kernel/KernelC.HH\"\n"
+      "#include \"/Compiler/CompilerB.HH\"\n");
+ExePrint("#include \"/Adam/Gr/Gr.HH\"\n");
+LinuxDeclDefines;
+LinuxDeclClasses;
+LinuxDeclGlbls;
 //Printed text goes to the window, not to Linux stdout. Adding at the same priority replaces
 //LinuxBoot.HC's entry and returns the new one to remove.
 KeyDevRem(KeyDevAdd(&LinuxPutKey,&LinuxPutS,0x50000000));
