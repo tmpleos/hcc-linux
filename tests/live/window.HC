@@ -6,16 +6,20 @@ GrSetUpTables;
 text.cols=TEXT_COLS;text.rows=TEXT_ROWS;
 text.border_chars[2](I64)=0x0908070605040302;
 text.border_chars[10](U32)=0x0D0C0B0A;
-U0 LiveWin(I64)
+//UserCmdLine() calls this in the new prompt task.
+U0 UserStartUp()
 {
-  Fs->text_attr=WHITE<<4+BLUE;
-  Fs->border_attr=WHITE<<4+LTBLUE;
-  LBts(&Fs->display_flags,DISPLAYf_NOT_RAW); //else the raw screen device takes the output
-  CDoc *doc=DocNew;
-  Fs->put_doc=Fs->display_doc=doc;
-  DocPrint(doc,"first line\nsecond line\nthird line\n");
-  while (TRUE)
-    DocEd(doc); //TempleOS's editor: click or arrows to move, Esc starts it again
+  DocTermNew;
+  LBts(&Fs->display_flags,DISPLAYf_SHOW);
+  Fs->win_inhibit=0; //spawned from Adam, it would not take the focus
+}
+//SrvCmdLine() calls this. Pop-ups, such as the editor's F5, need its document.
+U0 SrvStartUp()
+{
+  DocTermNew;
+  LBts(&Fs->display_flags,DISPLAYf_SHOW);
+  WinToTop;
+  WinZBufUpdate;
 }
 kbd.scan_code_fifo=FifoI64New(0x1000);
 kbd.fifo2=FifoU8New(0x1000);
@@ -63,7 +67,7 @@ U0 Frame(CDC *dc)
   LiveEvents;
 }
 gr.fp_final_scrn_update=&Frame;
-//The editor compiles HolyC as it runs: load the headers, constants, classes and globals.
+//The prompt compiles HolyC as it runs: load the headers, constants, classes and globals.
 ExePrint("#include \"/Kernel/KernelA.HH\"\n#include \"/Compiler/CompilerA.HH\"\n"
       "#include \"/Kernel/KernelB.HH\"\n#include \"/Kernel/KernelC.HH\"\n"
       "#include \"/Compiler/CompilerB.HH\"\n");
@@ -74,15 +78,14 @@ LinuxDeclGlbls;
 //Printed text goes to the window, not to Linux stdout. Adding at the same priority replaces
 //LinuxBoot.HC's entry and returns the new one to remove.
 KeyDevRem(KeyDevAdd(&LinuxPutKey,&LinuxPutS,0x50000000));
+//KMain() is not run: say boot is over, or a compile error enters the debugger and exits.
+LBts(&sys_run_level,RLf_ADAM_SERVER);
 sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
 Sleep(200);
-CTask *t=Spawn(&LiveWin,NULL,"Live",,adam_task);
+CTask *t=User; //TempleOS's command prompt: type HolyC, Enter runs it
 Sleep(200);
 WinHorz(10,60,t);
 WinVert(5,20,t);
-LBts(&t->display_flags,DISPLAYf_SHOW);
-// Spawned from Adam, the task inherits a win_inhibit that keeps it from taking the focus.
-t->win_inhibit=0;
 WinToTop(t);
 while (TRUE)
   Sleep(1000);

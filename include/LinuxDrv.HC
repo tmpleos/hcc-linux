@@ -78,6 +78,8 @@ U0 LinuxBootDrv()
     Free(src);
     Free(dst);
   }
+  DirMk("B:/Doc");
+  LinuxCopyFile("@TEMPLEOS@/Doc/EdPullDown.DD","B:/Doc/EdPullDown.DD"); //the editor's menu
   DirMk("B:/Home");
   LinuxCopyFile("@TEMPLEOS@/HomeSys.HC","B:/Home/HomeSys.HC"); //StartOS.HC
   DirMk("B:/Adam/Gr");

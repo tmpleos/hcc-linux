@@ -129,7 +129,7 @@ several files form one program; later files see earlier ones
 
 ## Live window
 
-TempleOS's window manager and its document editor run in a Linux window, with keyboard and mouse.
+TempleOS's window manager, command prompt and document editor run in a Linux window, with keyboard and mouse.
 It needs SDL2, a C compiler and the TempleOS source at `../TempleOS`.
 
 ```sh
@@ -138,8 +138,8 @@ scripts/livewin.sh
 ```
 
 [`tools/hccwin.c`](tools/hccwin.c) shows the frames and sends the input;
-[`tests/live/window.HC`](tests/live/window.HC) sets up the system and opens one editor window.
-Click or use the arrow keys to move; Esc starts the editor again. There is no command prompt yet.
+[`tests/live/window.HC`](tests/live/window.HC) sets up the system and opens one command
+prompt. Type HolyC and press Enter to run it; `Ed("HomeSys.HC");` opens a file in the editor, and Esc leaves it.
 
 ## Language
 
