@@ -61,6 +61,15 @@ impl Conv {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FnParams {
+    /// For a `...` function, the number of fixed parameters (a call then pushes the argument
+    /// count, as for a direct call).
+    pub va: Option<usize>,
+    /// `(index, class)` of each primitive-class value parameter: the callee takes its address.
+    pub prim: Vec<(usize, usize)>,
+}
+
 /// A value type. Every variable occupies whole 8-byte slots; narrow types only matter for
 /// loads/stores through pointers and for truncation on assignment.
 /// (`U64` is stored like `I64`; an operator with a `U64` operand picks the unsigned `BinOp`.)
@@ -80,9 +89,9 @@ pub enum Ty {
     Class(usize),
     Ptr(Box<Ty>),
     /// A pointer to a function returning this type (`None` = U0), from `I64 (*fp)(...)`.
-    /// A function pointer: its return type (`None` for U0) and, for a `...` function, the number
-    /// of fixed parameters (a call then pushes the argument count, as for a direct call).
-    Func(Option<Box<Ty>>, Option<usize>),
+    /// A function pointer: its return type (`None` for U0) and what a call needs to know about
+    /// its parameters.
+    Func(Option<Box<Ty>>, FnParams),
     /// `n` elements of a type, laid out contiguously: the row type of a multi-dimensional array
     /// (`I64 a[2][3]` is a `Ptr(Arr(I64, 3))`). As a value it decays to a pointer to its first element.
     Arr(Box<Ty>, usize),

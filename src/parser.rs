@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Spec, Stmt, Ty};
+use crate::ast::{BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
 use crate::error::Error;
 use crate::lexer::{Tok, Token};
 use std::collections::HashMap;
@@ -820,8 +820,8 @@ impl<'a> Parser<'a> {
                         if fnptr {
                             self.expect(Tok::RParen, "')' after the function pointer name")?;
                             self.expect(Tok::LParen, "'(' for the function pointer arguments")?;
-                            let va = self.skip_fn_params(mt, "unclosed function pointer arguments")?;
-                            ty = Ty::Func(Some(Box::new(ty)), va);
+                            let sig = self.skip_fn_params(mt, "unclosed function pointer arguments")?;
+                            ty = Ty::Func(Some(Box::new(ty)), sig);
                         }
                         let mut bytes = self.size_of(&ty);
                         let (mut array, mut len) = (false, 0);
@@ -889,8 +889,8 @@ impl<'a> Parser<'a> {
                 if fnptr {
                     self.expect(Tok::RParen, "')' after the function pointer name")?;
                     self.expect(Tok::LParen, "'(' for the function pointer arguments")?;
-                    let va = self.skip_fn_params(mt, "unclosed function pointer arguments")?;
-                    ty = Ty::Func(if is_u0 { None } else { Some(Box::new(ty)) }, va);
+                    let sig = self.skip_fn_params(mt, "unclosed function pointer arguments")?;
+                    ty = Ty::Func(if is_u0 { None } else { Some(Box::new(ty)) }, sig);
                     // `(**name)` is a pointer to a function pointer.
                     for _ in 1..fn_stars {
                         ty = Ty::Ptr(Box::new(ty));
@@ -1308,8 +1308,8 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(Tok::RParen, "')' after function pointer name")?;
                     self.expect(Tok::LParen, "'(' for function pointer parameters")?;
-                    let va = self.skip_fn_params(self.peek(), "unterminated function pointer parameters")?;
-                    ty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) }, va);
+                    let sig = self.skip_fn_params(self.peek(), "unterminated function pointer parameters")?;
+                    ty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) }, sig);
                     for _ in 1..stars {
                         ty = Ty::Ptr(Box::new(ty));
                     }
@@ -1474,20 +1474,34 @@ impl<'a> Parser<'a> {
 
     /// After a function pointer's `(`: skips its parameters and the closing `)`. Gives the
     /// number of fixed parameters if the list ends in `...`.
-    fn skip_fn_params(&mut self, at: &Token, msg: &str) -> Result<Option<usize>, Error> {
-        let (mut depth, mut commas, mut va, mut empty) = (1, 0, None, true);
+    fn skip_fn_params(&mut self, at: &Token, msg: &str) -> Result<FnParams, Error> {
+        let (mut depth, mut commas, mut params, mut empty) = (1, 0, FnParams::default(), true);
+        // The index of the parameter being read, and whether its type comes next.
+        let (mut index, mut start) = (0, true);
         while depth > 0 {
+            if std::mem::take(&mut start)
+                && let Tok::Ident(n) = &self.peek().tok
+                && let Some(c) = self.class_id(n)
+                && self.classes[c].prim
+                && !matches!(self.peek_at(1).tok, Tok::Star | Tok::LParen)
+            {
+                params.prim.push((index, c));
+            }
             match self.next().tok {
                 Tok::LParen => depth += 1,
                 Tok::RParen => depth -= 1,
-                Tok::Comma if depth == 1 => commas += 1,
-                Tok::Ellipsis if depth == 1 => va = Some(if empty { 0 } else { commas }),
+                Tok::Comma if depth == 1 => {
+                    commas += 1;
+                    (index, start) = (index + 1, true);
+                }
+                Tok::Semi if depth == 1 => (index, start) = (index + 1, true),
+                Tok::Ellipsis if depth == 1 => params.va = Some(if empty { 0 } else { commas }),
                 Tok::Eof => return Self::err(at, msg),
                 _ => {}
             }
             empty = false;
         }
-        Ok(va)
+        Ok(params)
     }
 
     /// At `_extern SYM ...`: SYM, if this prototype is bound to asm (and not generated yet).
@@ -1590,6 +1604,23 @@ impl<'a> Parser<'a> {
         self.finish_call(t, name, args, &tys)
     }
 
+    /// An integer passed for a primitive-class parameter goes through a temporary, and the
+    /// temporary's address is passed.
+    fn prim_temp(&mut self, value: Typed, t: &Token) -> Result<Expr, Error> {
+        let loc = if let Some(f) = &mut self.cur {
+            f.slots += 1;
+            Loc::Local(f.slots - 1)
+        } else {
+            self.uid += 1;
+            let loc = Loc::Global(format!("_prim.{}", self.uid));
+            self.pending.push(Stmt::Decl { loc: loc.clone(), init: None, slots: 1, conv: Conv::I64 });
+            loc
+        };
+        let place = (Expr::Load { addr: Box::new(Expr::AddrOf(loc.clone())), conv: Conv::I64 }, Ty::I64);
+        let set = self.make_set(place, None, value, false, t)?.0;
+        Ok(Expr::Seq(Box::new(set), Box::new(Expr::AddrOf(loc))))
+    }
+
     /// Fill in default arguments and check the argument count.
     fn finish_call(&mut self, t: &Token, name: &str, args: Vec<Option<Expr>>, tys: &[Option<Ty>]) -> Result<Expr, Error> {
         let Some(sig) = self.funcs.get(name) else {
@@ -1631,18 +1662,7 @@ impl<'a> Parser<'a> {
                         && self.classes[*want].prim
                         && !matches!(g, Ty::Class(_) | Ty::F64 | Ty::Ptr(_))
                     {
-                        let loc = if let Some(f) = &mut self.cur {
-                            f.slots += 1;
-                            Loc::Local(f.slots - 1)
-                        } else {
-                            self.uid += 1;
-                            let loc = Loc::Global(format!("_prim.{}", self.uid));
-                            self.pending.push(Stmt::Decl { loc: loc.clone(), init: None, slots: 1, conv: Conv::I64 });
-                            loc
-                        };
-                        let place = (Expr::Load { addr: Box::new(Expr::AddrOf(loc.clone())), conv: Conv::I64 }, Ty::I64);
-                        let set = self.make_set(place, None, (e, g.clone()), false, t)?.0;
-                        out.push(Expr::Seq(Box::new(set), Box::new(Expr::AddrOf(loc))));
+                        out.push(self.prim_temp((e, g.clone()), t)?);
                         continue;
                     }
                     match (&param_tys[i], given) {
@@ -2687,8 +2707,8 @@ impl<'a> Parser<'a> {
             }
             self.expect(Tok::RParen, "')' after function pointer name")?;
             self.expect(Tok::LParen, "'(' for function pointer parameters")?;
-            let va = self.skip_fn_params(self.peek(), "unterminated function pointer parameters")?;
-            let mut fty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) }, va);
+            let sig = self.skip_fn_params(self.peek(), "unterminated function pointer parameters")?;
+            let mut fty = Ty::Func(if std::mem::take(&mut self.fp_void) { None } else { Some(Box::new(ty)) }, sig);
             for _ in 0..extra {
                 fty = Ty::Ptr(Box::new(fty));
             }
@@ -3412,10 +3432,18 @@ impl<'a> Parser<'a> {
                     && let Some(sig) = self.funcs.get(n)
                 {
                     let ret = sig.ret.clone().map(Box::new);
-                    let va = sig.variadic.then_some(sig.params);
+                    let params = FnParams {
+                        va: sig.variadic.then_some(sig.params),
+                        prim: sig.param_tys.iter().enumerate()
+                            .filter_map(|(i, ty)| match ty {
+                                Ty::Class(c) if self.classes[*c].prim => Some((i, *c)),
+                                _ => None,
+                            })
+                            .collect(),
+                    };
                     let n = self.sym(n);
                     self.next();
-                    return Ok((Expr::FnAddr(n), Ty::Func(ret, va)));
+                    return Ok((Expr::FnAddr(n), Ty::Func(ret, params)));
                 }
                 let (e, ty) = self.unary()?;
                 if matches!(ty, Ty::Class(_)) {
@@ -3477,10 +3505,18 @@ impl<'a> Parser<'a> {
             }
             if self.peek().tok == Tok::LParen && matches!(base.1, Ty::Func(..)) {
                 self.next();
+                let Ty::Func(ret, params) = base.1 else { unreachable!() };
                 let mut args = Vec::new();
                 if self.peek().tok != Tok::RParen {
                     loop {
-                        args.push(self.expr()?);
+                        let at = self.peek();
+                        let (mut e, ty) = self.expr_t()?;
+                        if params.prim.iter().any(|p| p.0 == args.len())
+                            && !matches!(ty, Ty::Class(_) | Ty::F64 | Ty::Ptr(_))
+                        {
+                            e = self.prim_temp((e, ty), at)?;
+                        }
+                        args.push(e);
                         if self.peek().tok == Tok::Comma {
                             self.next();
                         } else {
@@ -3489,9 +3525,8 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(Tok::RParen, "')' after arguments")?;
-                let Ty::Func(ret, va) = base.1 else { unreachable!() };
                 let rty = ret.map(|b| *b).unwrap_or(Ty::I64);
-                let extra = va.map(|k| args.split_off(k.min(args.len())));
+                let extra = params.va.map(|k| args.split_off(k.min(args.len())));
                 base = (Expr::CallPtr { target: Box::new(base.0), args, extra }, rty);
                 continue;
             }
