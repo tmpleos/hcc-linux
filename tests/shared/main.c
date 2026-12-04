@@ -30,6 +30,8 @@ int main(int argc, char **argv) {
     for (long i = 0; i < 8; i++) pthread_create(&t[i], 0, hammer, (void *)i);
     for (int i = 0; i < 8; i++) { void *r; pthread_join(t[i], &r); bad += (long)r; }
     printf("threads %ld\n", bad);
+    /* Far more than any fixed arena would hold, small and separately mapped blocks. */
+    printf("%ld %ld %ld %ld\n", Churn(1000000, 100), Churn(10000, 1000000), Churn(3, 8 << 20), Distinct());
     void *h = dlopen(argv[1], RTLD_NOW);
     int64_t (*next)(void) = h ? (int64_t (*)(void))dlsym(h, "Next") : 0;
     int64_t *counter = h ? (int64_t *)dlsym(h, "counter") : 0;

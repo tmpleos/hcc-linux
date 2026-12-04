@@ -37,3 +37,28 @@ I64 Nested(I64 v)
 U8 *Block() { U8 *p = MAlloc(8); *p(I64 *) = p(I64); return p; }
 I64 delete(I64 v) { return v + 1; }
 I64 Sum(...) { return argc; }
+I64 Churn(I64 rounds, I64 size)
+{
+  I64 i, bad = 0;
+  U8 *p;
+  for (i = 0; i < rounds; i++) {
+    p = MAlloc(size);
+    if (!p) return -1;
+    bad += MSize(p) != size || p[0] || p[size - 1];
+    p[0] = 1;
+    p[size - 1] = 1;
+    Free(p);
+    if (size < 1000) Free(p);
+  }
+  Free(0);
+  return bad;
+}
+I64 Distinct()
+{
+  U8 *a = MAlloc(24), *b, *c;
+  Free(a);
+  Free(a);
+  b = MAlloc(24);
+  c = MAlloc(24);
+  return b != c;
+}

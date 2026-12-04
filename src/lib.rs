@@ -64,10 +64,8 @@ pub fn compile_files_to_so(
     }
     let mut asm = codegen::generate_with(&prog, Some(&exports));
     per_thread_handlers(&mut asm);
-    if !prelude::defines(&user, "MAlloc")
-        && let Some(m) = prog.csigs.iter().find(|f| f.name == "MAlloc")
-    {
-        lock_malloc(&mut asm, m.pops);
+    if !prelude::defines(&user, "MAlloc") {
+        library_heap(&mut asm, &prog.csigs, &user);
     }
     // Each global is exported under its own name, and as `hc_name`, a pointer to it. C goes
     // through the pointer: a direct reference would make the executable its own copy.
@@ -127,16 +125,31 @@ fn per_thread_handlers(asm: &mut String) {
     *asm = out;
 }
 
-/// Puts a spinlock around the built-in `MAlloc`, whose bump pointer threads would share.
-fn lock_malloc(asm: &mut String, pops: bool) {
-    *asm = asm.replacen("\nhcf_MAlloc:\n", "\nhcu_MAlloc:\n", 1);
-    let ret = if pops { "ret 16" } else { "ret" };
-    asm.push_str(&format!(
-        ".section .bss\n.balign 8\nhc__heap_lock: .zero 8\n.text\nhcf_MAlloc:\n    push rbp\n    mov rbp, rsp\n\
-         .Lheap_lock:\n    mov eax, 1\n    xchg qword ptr [rip + hc__heap_lock], rax\n    test rax, rax\n    jz .Lheap_locked\n\
-         \x20   pause\n    jmp .Lheap_lock\n.Lheap_locked:\n    push qword ptr [rbp + 24]\n    push qword ptr [rbp + 16]\n\
-         \x20   call hcu_MAlloc\n    mov qword ptr [rip + hc__heap_lock], 0\n    leave\n    {ret}\n"
-    ));
+/// A library lives as long as its host, so its built-in `MAlloc`, `Free` and `MSize` are replaced
+/// with a heap that grows and reuses what is freed, behind a spinlock (`heap.s`). A block is a
+/// 16-byte header (its length, then the size asked for, -1 once freed) and the data. Blocks up to
+/// 64 KB have a power-of-two length from 32 up, are cut from 1 MB mappings and go to a free list per
+/// length, cleared when reused; larger ones are mapped on their own.
+fn library_heap(asm: &mut String, sigs: &[ast::CSig], user: &[lexer::Token]) {
+    let mut heap = false;
+    for (name, body) in [("MAlloc", "hc__alloc"), ("Free", "hc__free"), ("MSize", "hc__msize")] {
+        let Some(f) = sigs.iter().find(|f| f.name == name) else { continue };
+        if prelude::defines(user, name) {
+            continue;
+        }
+        // The bump-allocator version stays behind under another label, uncalled.
+        *asm = asm.replacen(&format!("\nhcf_{name}:\n"), &format!("\nhcu_{name}:\n"), 1);
+        let ret = match (f.pops, name) {
+            (false, _) => "ret",
+            (true, "MAlloc") => "ret 16",
+            (true, _) => "ret 8",
+        };
+        asm.push_str(&format!(".text\nhcf_{name}:\n    mov rdi, [rsp + 8]\n    call {body}\n    {ret}\n"));
+        heap = true;
+    }
+    if heap {
+        asm.push_str(include_str!("heap.s"));
+    }
 }
 
 /// C and C++ keywords (and `<stdint.h>`-era macros) that HolyC allows as function names.
