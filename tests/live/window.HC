@@ -84,6 +84,7 @@ KeyDevRem(KeyDevAdd(&LinuxPutKey,&LinuxPutS,0x50000000));
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
 Sleep(200);
+//@KEYPLUGINS@ (scripts/livewin.sh)
 //HomeSys.HC's StartUpTasks(), without Once.HC and the Bible autocomplete.
 WallPaperInit;
 Cd("B:/Home");
@@ -91,5 +92,4 @@ CTask *user1=User,*user2=User; //TempleOS's command prompt: type HolyC, Enter ru
 Sleep(200);
 WinToTop(user1);
 WinTileVert;
-while (TRUE)
-  Sleep(1000);
+SrvTaskCont; //Adam runs jobs, such as AdamErr()'s: a compile error waits for one

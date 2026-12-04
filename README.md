@@ -141,6 +141,9 @@ scripts/livewin.sh
 [`tests/live/window.HC`](tests/live/window.HC) sets up the system and opens one command
 prompt. Type HolyC and press Enter to run it; `Ed("HomeSys.HC");` opens a file in the editor, and Esc leaves it.
 
+For a German keyboard layout, clone [GKey](https://github.com/Rion96/GKey) to `../GKey` and run
+`GKEY=1 scripts/livewin.sh`.
+
 The window starts like a TempleOS boot: status bar and two tiled terminals. `Doc/` and `Demo/`
 are on the RAM drive, so help links open and demos run, for example
 `#include "::/Demo/Graphics/Lines";`. Tried so far (headless, start only): `Print`, `Exceptions`,
@@ -150,7 +153,6 @@ Known issues:
 
 - A window's MENU button opens `~/PersonalMenu.DD`, but the document shows up blank. Esc leaves it.
 - The pull-down menu at the top of the screen is not checked.
-- After a compile error (type `abc;`), output stops until you press Esc, then Enter.
 - Window titles are garbled ("Unnamed Task" with block characters).
 - The clock shows 11/29 00:00:00, command timings show 0.000000s and the CPU load shows 99.
 - `Once.HC` (the first-boot tour) is not run.
@@ -222,7 +224,7 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] Hardware-free Kernel code (41 files: tasks, jobs, messages, scheduler, heap) runs on Linux, TempleOS assembly included
 - [x] Link the runnable Kernel, Compiler and Adam into one image and run its start-up
 - [x] Run the window manager with a live screen, keyboard and mouse on Linux
-- [ ] A command prompt in the window: run HolyC and open files
+- [x] A command prompt in the window: run HolyC and open files
 - [ ] An IR with register allocation (today's code generator is a stack machine)
 - [x] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS

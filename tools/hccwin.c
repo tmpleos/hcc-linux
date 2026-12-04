@@ -29,6 +29,7 @@ static int set1(SDL_Scancode s) {
   if (s >= SDL_SCANCODE_F1 && s <= SDL_SCANCODE_F10) return 0x3B + (s - SDL_SCANCODE_F1);
   switch (s) {
     case SDL_SCANCODE_RETURN: return 0x1C;
+    case SDL_SCANCODE_NONUSBACKSLASH: return 0x56;  // <>| on ISO keyboards
     case SDL_SCANCODE_ESCAPE: return 0x01;
     case SDL_SCANCODE_BACKSPACE: return 0x0E;
     case SDL_SCANCODE_TAB: return 0x0F;
