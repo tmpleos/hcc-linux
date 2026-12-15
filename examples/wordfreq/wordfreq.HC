@@ -10,20 +10,6 @@ class CWord
 CWord *table[4096];
 I64 distinct = 0;
 
-I64 Read(U8 *buf, I64 size)
-{
-  I64 got = 0;
-  asm {
-    XOR RAX,RAX
-    XOR RDI,RDI
-    MOV RSI,&buf[RBP]
-    MOV RDX,&size[RBP]
-    SYSCALL
-    MOV &got[RBP],RAX
-  }
-  return got;
-}
-
 U0 Add(U8 *s)
 {
   I64 h = 0, i;
@@ -65,7 +51,7 @@ U0 Main()
 {
   U8 buf[4096], word[48];
   I64 got, i, c, n = 0, lines = 0, words = 0, bytes = 0;
-  while ((got = Read(buf, 4096)) > 0) {
+  while ((got = SysRead(0, buf, 4096)) > 0) {
     bytes += got;
     for (i = 0; i < got; i++) {
       c = buf[i];

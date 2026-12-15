@@ -148,6 +148,229 @@ const CHUNKS: &[(&str, &str)] = &[
          t = x; r = x; x2 = x * x;\n\
          for (k = 1; k < 20; k++) { t = -t * x2; r += t / (2 * k + 1); } return off + m * 4.0 * r; }",
     ),
+    // Linux system calls (`mode` is octal 644, written in hex because HolyC has no octal). The wrappers return what the kernel returns: a negative errno on failure.
+    // Only found in programs: `Syscall` is a plain `SYSCALL`, which TempleOS itself does not have.
+    (
+        "Syscall",
+        "I64 Syscall(I64 n, I64 a = 0, I64 b = 0, I64 c = 0, I64 d = 0, I64 e = 0, I64 f = 0) {\n\
+           I64 r = 0;\n\
+           asm {\n\
+             PUSH RSI\n\
+             PUSH RDI\n\
+             PUSH R10\n\
+             MOV RAX,&n[RBP]\n\
+             MOV RDI,&a[RBP]\n\
+             MOV RSI,&b[RBP]\n\
+             MOV RDX,&c[RBP]\n\
+             MOV R10,&d[RBP]\n\
+             MOV R8,&e[RBP]\n\
+             MOV R9,&f[RBP]\n\
+             SYSCALL\n\
+             POP R10\n\
+             POP RDI\n\
+             POP RSI\n\
+             MOV &r[RBP],RAX\n\
+           }\n\
+           return r; }",
+    ),
+    ("SysRead", "I64 SysRead(I64 fd, U8 *buf, I64 n) { return Syscall(0, fd, buf, n); }"),
+    ("SysWrite", "I64 SysWrite(I64 fd, U8 *buf, I64 n) { return Syscall(1, fd, buf, n); }"),
+    ("SysOpen", "I64 SysOpen(U8 *path, I64 flags = 0, I64 mode = 0x1A4) { return Syscall(2, path, flags, mode); }"),
+    ("SysClose", "I64 SysClose(I64 fd) { return Syscall(3, fd); }"),
+    ("SysLSeek", "I64 SysLSeek(I64 fd, I64 off, I64 whence = 0) { return Syscall(8, fd, off, whence); }"),
+    ("SysUnlink", "I64 SysUnlink(U8 *path) { return Syscall(87, path); }"),
+    ("SysGetPid", "I64 SysGetPid() { return Syscall(39); }"),
+    ("SysExit", "U0 SysExit(I64 code = 0) { Syscall(231, code); }"),
+    // Whole-file helpers with TempleOS's names and shapes. `FileRead` returns a `MAlloc`ed copy with
+    // a NUL after the last byte, or NULL.
+    (
+        "FileRead",
+        "U8 *FileRead(U8 *name, I64 *_size = NULL, I64 *_attr = NULL) {\n\
+           I64 fd = SysOpen(name, 0), size, got, at = 0;\n\
+           U8 *buf;\n\
+           if (fd < 0) return NULL;\n\
+           size = SysLSeek(fd, 0, 2);\n\
+           if (size < 0 || SysLSeek(fd, 0, 0) < 0) { SysClose(fd); return NULL; }\n\
+           buf = MAlloc(size + 1);\n\
+           if (!buf) { SysClose(fd); return NULL; }\n\
+           while (at < size) {\n\
+             got = SysRead(fd, buf + at, size - at);\n\
+             if (got <= 0) break;\n\
+             at += got;\n\
+           }\n\
+           SysClose(fd);\n\
+           buf[at] = 0;\n\
+           if (_size) *_size = at;\n\
+           if (_attr) *_attr = 0;\n\
+           return buf; }",
+    ),
+    (
+        "FileWrite",
+        "Bool FileWrite(U8 *name, U8 *buf, I64 size) {\n\
+           I64 fd = SysOpen(name, 0x241), put, at = 0;\n\
+           if (fd < 0) return FALSE;\n\
+           while (at < size) {\n\
+             put = SysWrite(fd, buf + at, size - at);\n\
+             if (put <= 0) break;\n\
+             at += put;\n\
+           }\n\
+           SysClose(fd);\n\
+           return at == size; }",
+    ),
+    ("FileFind", "Bool FileFind(U8 *name) { I64 fd = SysOpen(name, 0); if (fd < 0) return FALSE; SysClose(fd); return TRUE; }"),
+    // Reads one line from standard input into `buf` (room for `max`, NUL included), without the
+    // newline. Returns its length, or -1 at end of input. A longer line is cut; the rest is skipped.
+    (
+        "ReadLine",
+        "I64 ReadLine(U8 *buf, I64 max) {\n\
+           I64 n = 0;\n\
+           U8 ch;\n\
+           while (SysRead(0, &ch, 1) == 1) {\n\
+             if (ch == '\\n') { buf[n] = 0; return n; }\n\
+             if (n < max - 1) buf[n++] = ch;\n\
+           }\n\
+           buf[n] = 0;\n\
+           if (n) return n;\n\
+           return -1; }",
+    ),
+    // Directories and file information. A path that is not there gives a negative result.
+    ("SysMkdir", "I64 SysMkdir(U8 *path, I64 mode = 0x1ED) { return Syscall(83, path, mode); }"),
+    ("SysRmdir", "I64 SysRmdir(U8 *path) { return Syscall(84, path); }"),
+    ("SysRename", "I64 SysRename(U8 *from, U8 *to) { return Syscall(82, from, to); }"),
+    ("SysChdir", "I64 SysChdir(U8 *path) { return Syscall(80, path); }"),
+    ("SysGetCwd", "I64 SysGetCwd(U8 *buf, I64 size) { return Syscall(79, buf, size); }"),
+    // Fills the 144-byte `struct stat` at `st`; `st_mode` is at 24 and `st_size` at 48.
+    ("SysStat", "I64 SysStat(U8 *path, U8 *st) { return Syscall(4, path, st); }"),
+    (
+        "FileSize",
+        "I64 FileSize(U8 *name) { U8 st[144]; if (SysStat(name, st) < 0) return -1; return *((st + 48)(I64 *)); }",
+    ),
+    (
+        "IsDir",
+        "Bool IsDir(U8 *name) { U8 st[144]; if (SysStat(name, st) < 0) return FALSE; return (*((st + 24)(U32 *)) & 0xF000) == 0x4000; }",
+    ),
+    // Names in `path`, without `.` and `..`, each ending in a NUL, packed into `buf`. Returns how
+    // many there are (names that do not fit are left out), or a negative errno.
+    (
+        "DirRead",
+        "I64 DirRead(U8 *path, U8 *buf, I64 size) {\n\
+           U8 ent[4096];\n\
+           I64 fd = SysOpen(path, 0x10000), got, at, len, count = 0, used = 0;\n\
+           U8 *name;\n\
+           if (fd < 0) return fd;\n\
+           while ((got = Syscall(217, fd, ent, 4096)) > 0) {\n\
+             for (at = 0; at < got; at += *((ent + at + 16)(U16 *))) {\n\
+               name = ent + at + 19;\n\
+               if (!StrCmp(name, \".\") || !StrCmp(name, \"..\")) continue;\n\
+               len = StrLen(name) + 1;\n\
+               if (used + len > size) continue;\n\
+               MemCpy(buf + used, name, len);\n\
+               used += len;\n\
+               count++;\n\
+             }\n\
+           }\n\
+           SysClose(fd);\n\
+           if (got < 0) return got;\n\
+           return count; }",
+    ),
+    // Processes. `SysFork` returns 0 in the child, like C's `fork`.
+    ("SysFork", "I64 SysFork() { return Syscall(57); }"),
+    ("SysExecve", "I64 SysExecve(U8 *path, U8 **argv, U8 **envp = NULL) { return Syscall(59, path, argv, envp); }"),
+    ("SysWait", "I64 SysWait(I64 pid, I64 *status = NULL) { return Syscall(61, pid, status, 0, 0); }"),
+    ("SysPipe", "I64 SysPipe(I32 *fds) { return Syscall(22, fds); }"),
+    ("SysDup2", "I64 SysDup2(I64 from, I64 to) { return Syscall(33, from, to); }"),
+    ("SysKill", "I64 SysKill(I64 pid, I64 sig) { return Syscall(62, pid, sig); }"),
+    // Runs `cmd` with `/bin/sh -c`, sharing this program's stdin and stdout. Returns its exit
+    // status, 128 + the signal if it was killed, or -1 if it could not be started.
+    (
+        "Shell",
+        "I64 Shell(U8 *cmd) {\n\
+           U8 *argv[4];\n\
+           I64 pid, status = 0;\n\
+           argv[0] = \"sh\"; argv[1] = \"-c\"; argv[2] = cmd; argv[3] = NULL;\n\
+           pid = SysFork();\n\
+           if (pid < 0) return -1;\n\
+           if (!pid) { SysExecve(\"/bin/sh\", argv); SysExit(127); }\n\
+           if (SysWait(pid, &status) < 0) return -1;\n\
+           if (status & 0x7F) return 128 + (status & 0x7F);\n\
+           return (status >> 8) & 0xFF; }",
+    ),
+    // TCP over IPv4. Addresses are dotted quads in a string. Each returns a file descriptor (use
+    // `SysRead` / `SysWrite` / `SysClose` on it) or a negative errno.
+    (
+        "_SockAddr",
+        "U0 _SockAddr(U8 *sa, U8 *ip, I64 port) {\n\
+           I64 i, part = 0, at = 4;\n\
+           MemSet(sa, 0, 16);\n\
+           sa[0] = 2;\n\
+           sa[2] = port >> 8; sa[3] = port;\n\
+           for (i = 0; ; i++) {\n\
+             if (ip[i] >= '0' && ip[i] <= '9') part = part * 10 + ip[i] - '0';\n\
+             else { if (at < 8) sa[at++] = part; part = 0; if (!ip[i]) break; }\n\
+           } }",
+    ),
+    (
+        "TcpConnect",
+        "I64 TcpConnect(U8 *ip, I64 port) {\n\
+           U8 sa[16];\n\
+           I64 fd = Syscall(41, 2, 1, 0), r;\n\
+           if (fd < 0) return fd;\n\
+           _SockAddr(sa, ip, port);\n\
+           r = Syscall(42, fd, sa, 16);\n\
+           if (r < 0) { SysClose(fd); return r; }\n\
+           return fd; }",
+    ),
+    // Listens on `ip:port` (port 0 picks a free one; ask `TcpPort`).
+    (
+        "TcpListen",
+        "I64 TcpListen(U8 *ip, I64 port) {\n\
+           U8 sa[16];\n\
+           I64 fd = Syscall(41, 2, 1, 0), r, on = 1;\n\
+           if (fd < 0) return fd;\n\
+           Syscall(54, fd, 1, 2, &on, 8);\n\
+           _SockAddr(sa, ip, port);\n\
+           r = Syscall(49, fd, sa, 16);\n\
+           if (r >= 0) r = Syscall(50, fd, 16);\n\
+           if (r < 0) { SysClose(fd); return r; }\n\
+           return fd; }",
+    ),
+    ("TcpAccept", "I64 TcpAccept(I64 listener) { return Syscall(43, listener, 0, 0); }"),
+    (
+        "TcpPort",
+        "I64 TcpPort(I64 fd) { U8 sa[16]; I64 len = 16, r = Syscall(51, fd, sa, &len); if (r < 0) return r; return sa[2] << 8 | sa[3]; }",
+    ),
+    // Milliseconds. `nanosleep` takes seconds and nanoseconds.
+    (
+        "Sleep",
+        "U0 Sleep(I64 ms) { I64 ts[2]; if (ms <= 0) return; ts[0] = ms / 1000; ts[1] = ms % 1000 * 1000000; Syscall(35, &ts[0], 0); }",
+    ),
+    // Milliseconds since the epoch.
+    (
+        "UnixMS",
+        "I64 UnixMS() { I64 ts[2]; Syscall(228, 0, &ts[0]); return ts[0] * 1000 + ts[1] / 1000000; }",
+    ),
+    // The command line and environment, read from the stack the kernel built. Needs the
+    // `hc_argsp` global, which `_start` fills in (and which a shared library never does).
+    (
+        "ArgC",
+        "I64 hc_argsp;\n\
+         I64 ArgC() { if (!hc_argsp) return 0; return *(hc_argsp(I64 *)); }",
+    ),
+    (
+        "ArgV",
+        "U8 *ArgV(I64 i) { if (i < 0 || i >= ArgC()) return NULL; return *((hc_argsp + 8 + 8 * i)(U8 **)); }",
+    ),
+    (
+        "GetEnv",
+        "U8 *GetEnv(U8 *name) {\n\
+           U8 **env;\n\
+           I64 n = StrLen(name);\n\
+           if (!hc_argsp) return NULL;\n\
+           env = (hc_argsp + 8 * (ArgC() + 2))(U8 ***);\n\
+           for (; *env; env++)\n\
+             if (!StrNCmp(*env, name, n) && (*env)[n] == '=') return *env + n + 1;\n\
+           return NULL; }",
+    ),
     ("SwapU8", "U0 SwapU8(U8 *a, U8 *b) { U8 t = *a; *a = *b; *b = t; }"),
     ("SwapU16", "U0 SwapU16(U16 *a, U16 *b) { U16 t = *a; *a = *b; *b = t; }"),
     ("SwapU32", "U0 SwapU32(U32 *a, U32 *b) { U32 t = *a; *a = *b; *b = t; }"),

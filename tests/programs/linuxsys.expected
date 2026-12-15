@@ -1,0 +1,15 @@
+argc 1
+path set 1
+no such var 1
+raw write
+generic syscall
+write 1
+exists 1
+read 11: hello
+file
+after unlink 0
+missing 1
+open error 1
+stdin at eof -1
+clock 1
+pid 1

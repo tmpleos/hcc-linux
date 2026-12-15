@@ -1,0 +1,14 @@
+isdir 1 0
+size 5 -1
+entries 2
+found a 0 b 1 c 1
+short buffer 0
+missing dir 1
+rmdir 0
+cwd absolute 1
+shell ok 0
+shell status 7
+shell output: from sh
+listening 1
+got 4: ping
+refused 1

@@ -366,7 +366,19 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
     match exports {
         None => {
             out.push_str(".text\n.globl _start\n_start:\n");
-            out.push_str(&g.text);
+            // The prelude's `ArgC` and friends read the kernel's initial stack through this global.
+            // Its declaration zeroes it with the other globals, so the stack pointer is kept in
+            // `hc__argsp0` and copied over that zeroing.
+            let mut text = g.text.clone();
+            if out.contains("\nhc_hc_argsp: .zero ") {
+                out.push_str("    mov [rip + hc__argsp0], rsp\n");
+                text = text.replace(
+                    "    mov qword ptr [rip + hc_hc_argsp], 0\n",
+                    "    mov rax, [rip + hc__argsp0]\n    mov [rip + hc_hc_argsp], rax\n",
+                );
+                out.push_str(".section .bss\nhc__argsp0: .zero 8\n.text\n");
+            }
+            out.push_str(&text);
             writeln!(out, "    mov eax, {SYS_EXIT}").unwrap();
             out.push_str("    xor edi, edi\n    syscall\n");
         }
