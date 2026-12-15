@@ -2,6 +2,7 @@ pub mod asm;
 pub mod ast;
 pub mod codegen;
 pub mod error;
+pub mod ir;
 pub mod lexer;
 pub mod parser;
 pub mod prelude;
@@ -183,7 +184,11 @@ fn library_heap(asm: &mut String, sigs: &[ast::CSig], user: &[lexer::Token]) {
             (true, "MAlloc") => "ret 16",
             (true, _) => "ret 8",
         };
-        asm.push_str(&format!(".text\nhcf_{name}:\n    mov rdi, [rsp + 8]\n    call {body}\n    {ret}\n"));
+        // The heap code uses rsi, rdi, r10 and r11 (and `syscall` takes r11), which callers may keep values in.
+        asm.push_str(&format!(
+            ".text\nhcf_{name}:\n    push rsi\n    push rdi\n    push r10\n    push r11\n    mov rdi, [rsp + 40]\n    \
+             call {body}\n    pop r11\n    pop r10\n    pop rdi\n    pop rsi\n    {ret}\n"
+        ));
         heap = true;
     }
     if heap {
