@@ -519,6 +519,23 @@ impl Gen {
     }
 
     fn func(&mut self, f: &Func) {
+        // Functions the register-allocating IR handles skip the stack machine (HCC_NOIR=1 turns it off).
+        if std::env::var_os("HCC_NOIR").is_none() {
+            let uid = self.label();
+            let (data, strings) = (&mut self.data, &mut self.strings);
+            let mut strs = |bytes: &[u8]| {
+                let n = *strings;
+                *strings += 1;
+                let list: Vec<String> = bytes.iter().chain(&[0u8]).map(|b| b.to_string()).collect();
+                writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
+                format!(".Lstr{n}")
+            };
+            if let Some(c) = crate::ir::compile(f, uid, &mut strs) {
+                self.funcs.push_str(&c.text);
+                self.uses_print |= c.uses_print;
+                return;
+            }
+        }
         let main_text = std::mem::take(&mut self.text);
         self.cur_fn = f.name.clone();
         self.ret_conv = f.ret_conv;
