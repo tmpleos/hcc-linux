@@ -336,10 +336,9 @@ fn eligible(f: &Func) -> bool {
                 Expr::Bin(op, ..) => *op != BinOp::Pow,
                 Expr::Set { dest: Dest::Var { loc, .. }, .. } => loc_ok(loc, f),
                 Expr::Set { .. } => true,
-                Expr::CallPtr { target, args, extra } => {
-                    fn scalar(e:&Expr)->bool { match e { Expr::Num(_)|Expr::FNum(_)|Expr::Var(_)|Expr::FnAddr(_)|Expr::AddrOf(_)|Expr::Copy{..}=>true, Expr::Bin(_,a,b)|Expr::FBin(_,a,b)|Expr::And(a,b)|Expr::Or(a,b)|Expr::Xor(a,b)=>scalar(a)&&scalar(b), Expr::Neg(x)|Expr::FNeg(x)|Expr::Not(x)|Expr::IToF(x)|Expr::FToI(x)=>scalar(x), _=>false } }
-                    scalar(target) && args.iter().chain(extra.iter().flatten()).all(scalar)
-                }
+                // `visit` checks each nested expression independently, and lowering handles
+                // calls in the target and arguments as ordinary preceding IR operations.
+                Expr::CallPtr { .. } => true,
             }
         });
         ok
@@ -750,7 +749,7 @@ impl<'a> Lower<'a> {
                 Val::R(t)
             }
             Expr::CallVar { name,args,extra,pops } => {
-                let mut ex=Vec::new(); for i in (0..extra.len()).rev(){ let v=self.expr(&extra[i]); ex.push(self.snap(v,&extra[..i].iter().collect::<Vec<_>>())); }
+                let mut ex=Vec::new(); for i in (0..extra.len()).rev(){ let v=self.expr(&extra[i]); let later:Vec<&Expr>=extra[..i].iter().chain(args.iter()).collect(); ex.push(self.snap(v,&later)); }
                 let mut av=Vec::new(); for i in (0..args.len()).rev(){ let v=self.expr(&args[i]); av.push(self.snap(v,&args[..i].iter().collect::<Vec<_>>())); }
                 let t=self.tmp(); self.push(Op::CallVar{d:Some(t),name:name.clone(),args:av,extra:ex,pops:*pops}); Val::R(t)
             }
@@ -759,7 +758,7 @@ impl<'a> Lower<'a> {
                 let later:Vec<&Expr>=args.iter().chain(extra.iter().flatten()).collect();
                 let target = self.snap(target, &later);
                 let mut ex=Vec::new();
-                if let Some(extra)=extra { for i in (0..extra.len()).rev(){let v=self.expr(&extra[i]);ex.push(self.snap(v,&extra[..i].iter().collect::<Vec<_>>()));} }
+                if let Some(extra)=extra { for i in (0..extra.len()).rev(){let v=self.expr(&extra[i]);let later:Vec<&Expr>=extra[..i].iter().chain(args.iter()).collect();ex.push(self.snap(v,&later));} }
                 let mut vals = Vec::new();
                 for i in (0..args.len()).rev() {
                     let v = self.expr(&args[i]);
