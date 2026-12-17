@@ -192,7 +192,7 @@ pub enum Stmt {
     Return(Option<Expr>),
     /// `switch (value) { ... }`. `body` holds `Case` / `Default` markers among ordinary statements;
     /// control falls through from one case to the next, and `break` leaves the switch.
-    Switch { value: Expr, body: Vec<Stmt> },
+    Switch { value: Expr, unsigned: bool, body: Vec<Stmt> },
     /// `case lo...hi:` (a single value has `lo == hi`). Only appears directly inside a `Switch` body.
     /// `subs` lists the enclosing `start:` regions (outermost first) whose code runs when the switch
     /// jumps to this case; falling through from the previous case skips it.

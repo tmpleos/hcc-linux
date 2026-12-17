@@ -13,3 +13,11 @@ I64 WideSigned(I64 x)
   }
 }
 "%d %d %d\n", NarrowUnsigned(0xFFFFFFFF), WideSigned(0x7000000000000001), WideSigned(0);
+I64 WideUnsigned(U64 x)
+{
+  switch (x) {
+    case 0x7FFFFFFFFFFFFFFF...0x8000000000000000: return 3;
+    default: return 0;
+  }
+}
+"%d %d\n", WideUnsigned(0x7FFFFFFFFFFFFFFF), WideUnsigned(0x8000000000000000);

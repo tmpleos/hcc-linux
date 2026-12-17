@@ -125,6 +125,10 @@ enum Op {
     ParamLoad(Conv, V, usize),
     ParamStore(Conv, usize, Val),
     ParamAddr(V, usize),
+    ArgvPtr(V, usize),
+    Asm(String),
+    ExcStore(Val),
+    MemCopy(V,V,V,usize),
     /// Arguments in push order (the last argument first).
     Call { d: Option<V>, name: String, args: Vec<Val>, pops: bool },
     CallPtr { d: Option<V>, target: Val, args: Vec<Val>, extra: Option<Vec<Val>> },
@@ -196,6 +200,11 @@ fn loc_ok(l: &Loc, f: &Func) -> bool {
 }
 
 fn eligible(f: &Func) -> bool {
+    fn asm_ok(s:&str)->bool {
+        let bad=["rbx","ebx","bx","bl","r8","r8d","r8w","r8b","r9","r9d","r9w","r9b","rsi","esi","si","sil","rdi","edi","di","dil","r10","r10d","r10w","r10b","r11","r11d","r11w","r11b","r12","r12d","r12w","r12b","r13","r14","r15","rsp","esp","sp","ebp","rbp","bp","call","ret","push","pop","leave","enter","syscall","int","jmp","jo","jno","js","jns","je","jz","jne","jnz","jb","jnae","jc","jnb","jae","jnc","jbe","jna","ja","jnbe","jl","jnge","jge","jnl","jle","jng","jg","jnle","jcxz","jecxz","jrcxz","loop","loope","loopne","movsb","movsw","movsd","movsq","lodsb","lodsw","lodsd","lodsq","stosb","stosw","stosd","stosq","cmpsb","cmpsw","cmpsd","cmpsq","scasb","scasw","scasd","scasq"];
+        let tokens:Vec<String>=s.split(|c:char| !c.is_ascii_alphanumeric()).filter(|x|!x.is_empty()).map(|x|x.to_ascii_lowercase()).collect();
+        !tokens.iter().any(|t|bad.contains(&t.as_str()))
+    }
     fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }
     fn gather_convs(ss: &[Stmt], out: &mut [Option<Conv>]) {
         for s in ss {
@@ -238,6 +247,7 @@ fn eligible(f: &Func) -> bool {
                 | Expr::FNeg(_)
                 | Expr::IToF(_)
                 | Expr::FToI(_)
+                | Expr::Copy { .. }
                 | Expr::Not(_)
                 | Expr::And(..)
                 | Expr::Or(..)
@@ -252,16 +262,24 @@ fn eligible(f: &Func) -> bool {
                 Expr::Set { dest: Dest::Var { loc, .. }, .. } => loc_ok(loc, f),
                 Expr::Set { .. } => true,
                 Expr::CallPtr { target, args, extra } => {
-                    fn scalar(e:&Expr)->bool { match e { Expr::Num(_)|Expr::FNum(_)|Expr::Var(_)|Expr::FnAddr(_)=>true, Expr::Bin(_,a,b)|Expr::FBin(_,a,b)|Expr::And(a,b)|Expr::Or(a,b)|Expr::Xor(a,b)=>scalar(a)&&scalar(b), Expr::Neg(x)|Expr::FNeg(x)|Expr::Not(x)|Expr::IToF(x)|Expr::FToI(x)=>scalar(x), _=>false } }
+                    fn scalar(e:&Expr)->bool { match e { Expr::Num(_)|Expr::FNum(_)|Expr::Var(_)|Expr::FnAddr(_)|Expr::AddrOf(_)|Expr::Copy{..}=>true, Expr::Bin(_,a,b)|Expr::FBin(_,a,b)|Expr::And(a,b)|Expr::Or(a,b)|Expr::Xor(a,b)=>scalar(a)&&scalar(b), Expr::Neg(x)|Expr::FNeg(x)|Expr::Not(x)|Expr::IToF(x)|Expr::FToI(x)=>scalar(x), _=>false } }
                     scalar(target) && args.iter().chain(extra.iter().flatten()).all(scalar)
                 }
-                _ => false,
             }
         });
         ok
     }
     fn stmts(ss: &[Stmt], f: &Func, locals: &[Option<Conv>]) -> bool {
         ss.iter().all(|s| stmt(s, f, locals))
+    }
+    fn no_calls(ss:&[Stmt])->bool {
+        fn expr_ok(e:&Expr)->bool { let mut ok=true; visit(e,&mut|x|if matches!(x,Expr::Call{..}|Expr::CallVar{..}|Expr::CallPtr{..}){ok=false}); ok }
+        ss.iter().all(|s| match s {
+            Stmt::Decl{init,..}=>init.as_ref().is_none_or(expr_ok), Stmt::Expr(e)|Stmt::Return(Some(e))|Stmt::Throw(Some(e))=>expr_ok(e),
+            Stmt::If{cond,then,els}=>expr_ok(cond)&&no_calls(then)&&els.as_ref().is_none_or(|b|no_calls(b)),
+            Stmt::While{cond,body,step}=>expr_ok(cond)&&no_calls(body)&&no_calls(step), Stmt::DoWhile{body,cond}=>expr_ok(cond)&&no_calls(body),
+            Stmt::Block(b)=>no_calls(b), Stmt::Try{body,handler}=>no_calls(body)&&no_calls(handler), Stmt::Print(_)=>false, _=>true
+        })
     }
     fn stmt(s: &Stmt, f: &Func, locals: &[Option<Conv>]) -> bool {
         match s {
@@ -273,12 +291,11 @@ fn eligible(f: &Func) -> bool {
             }
             Stmt::While { cond, body, step } => expr_ok(cond, f) && stmts(body, f, locals) && stmts(step, f, locals),
             Stmt::DoWhile { body, cond } => expr_ok(cond, f) && stmts(body, f, locals),
-            Stmt::Switch { value, body } => {
+            Stmt::Switch { value, body, unsigned: switch_unsigned } => {
                 // This first switch implementation compares signed 64-bit values with the
                 // signed case constants. Keep sub-switch start/end regions and unsigned
                 // expressions on the mature stack-machine path.
-                let unsigned = unsigned_expr(value, locals, &f.param_convs);
-                let _ = unsigned;
+                let _unsigned = *switch_unsigned || unsigned_expr(value, locals, &f.param_convs);
                 expr_ok(value, f) && body.iter().all(|s| match s {
                     Stmt::Case { .. } => true,
                     Stmt::Default { .. } => true,
@@ -293,11 +310,16 @@ fn eligible(f: &Func) -> bool {
                 Piece::Lit(_) => true,
                 Piece::Int(e, _) | Piece::Str(e, _) | Piece::Char(e, _) | Piece::Float(e,_,_) => expr_ok(e, f),
             }),
+            Stmt::Asm(text) => asm_ok(text),
+            Stmt::Throw(Some(e)) => expr_ok(e,f),
+            Stmt::Throw(None) => false,
+            Stmt::Try { body, handler } => no_calls(body) && no_calls(handler) && stmts(body,f,locals) && stmts(handler,f,locals),
             Stmt::Expr(e) => expr_ok(e, f),
+            Stmt::Goto(_) | Stmt::Label(_) => true,
             _ => false,
         }
     }
-    !f.variadic && f.name != "LinuxExportFuns" && f.param_convs.len() >= f.params && stmts(&f.body, f, &local_convs)
+    f.name != "LinuxExportFuns" && f.param_convs.len() >= f.params && stmts(&f.body, f, &local_convs)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -314,6 +336,8 @@ struct Lower<'a> {
     loops: Vec<(usize, usize)>,
     breaks: Vec<usize>,
     switches: Vec<(usize, usize, Option<usize>, Vec<usize>)>,
+    named_labels: HashMap<String, usize>,
+    catches: Vec<usize>,
     params_used: Vec<bool>,
     local_convs: Vec<Conv>,
     addressed: Vec<bool>,
@@ -617,6 +641,10 @@ impl<'a> Lower<'a> {
                 Val::R(t)
             }
             Expr::Set { dest, value, old } => self.set(dest, value, old.as_deref(), true),
+            Expr::Copy { dst, src, size } => {
+                let d=self.expr(dst); let d=self.snap(d,&[&**src]); let d=self.reg(d);
+                let s=self.expr(src); let s=self.reg(s); let t=self.tmp(); self.push(Op::MemCopy(t,d,s,*size)); Val::R(t)
+            }
             Expr::Call { name, args, pops } => {
                 // Arguments are evaluated last first, as they are pushed.
                 let mut vals = Vec::new();
@@ -827,7 +855,7 @@ impl<'a> Lower<'a> {
                 self.push(Op::Label(end));
             }
             Stmt::Block(b) => self.block(b),
-            Stmt::Switch { value, body } => {
+            Stmt::Switch { value, body, unsigned: switch_unsigned } => {
                 let end = self.label();
                 let base = self.label();
                 let sub_count = body.iter().filter(|s| matches!(s, Stmt::SubStart(_))).count();
@@ -849,7 +877,7 @@ impl<'a> Lower<'a> {
                 }
                 self.switches.push((base,0,default,case_labels.clone()));
                 let reg = self.reg(val);
-                let unsigned = expr_unsigned(value,&self.local_convs,&self.f.param_convs);
+                let unsigned = *switch_unsigned || expr_unsigned(value,&self.local_convs,&self.f.param_convs);
                 for (lo, hi, label) in &cases {
                     let next = self.label();
                     let lo_v=self.imm(*lo); let hi_v=self.imm(*hi);
@@ -938,6 +966,18 @@ impl<'a> Lower<'a> {
             Stmt::Expr(e) => {
                 self.expr(e);
             }
+            Stmt::Asm(s) => self.push(Op::Asm(s.clone())),
+            Stmt::Try { body, handler } => {
+                let catch=self.label(); let end=self.label();
+                self.catches.push(catch); self.block(body); self.catches.pop();
+                self.push(Op::Jmp(end)); self.push(Op::Label(catch)); self.block(handler); self.push(Op::Label(end));
+            }
+            Stmt::Throw(Some(e)) => {
+                let Some(&catch)=self.catches.last() else { self.ok=false; return; };
+                let v=self.expr(e); self.push(Op::ExcStore(v)); self.push(Op::Jmp(catch));
+            }
+            Stmt::Goto(name) => { if let Some(&l)=self.named_labels.get(name) { self.push(Op::Jmp(l)); } else { self.ok=false; } }
+            Stmt::Label(name) => { if let Some(&l)=self.named_labels.get(name) { self.push(Op::Label(l)); } else { self.ok=false; } }
             _ => self.ok = false,
         }
     }
@@ -974,8 +1014,8 @@ fn val_uses(v: &Val, out: &mut Vec<V>) {
 fn uses(op: &Op) -> Vec<V> {
     let mut u = Vec::new();
     match op {
-        Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) => {}
-        Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet => {}
+        Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) | Op::ArgvPtr(..) => {}
+        Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet | Op::Asm(_) => {}
         Op::Mov(_, v) | Op::GStore(_, v) => val_uses(v, &mut u),
         Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) => {
             u.push(*a);
@@ -999,6 +1039,8 @@ fn uses(op: &Op) -> Vec<V> {
             }
         }
         Op::Ret(v) => v.iter().for_each(|a| val_uses(a, &mut u)),
+        Op::ExcStore(v)=>val_uses(v,&mut u),
+        Op::MemCopy(_,d,s,_)=>{u.push(*d);u.push(*s);}
         Op::FNeg(_,a)|Op::IToF(_,a)|Op::FToI(_,a) => u.push(*a),
         Op::FBin(_,_,a,b) => { val_uses(a,&mut u); val_uses(b,&mut u); }
     }
@@ -1018,7 +1060,8 @@ fn def_mut(op: &mut Op) -> Option<&mut V> {
         | Op::GAddr(d, _)
         | Op::Str(d, _)
         | Op::FnAddr(d, _)
-        | Op::LoadParam(d, _) => Some(d),
+        | Op::LoadParam(d, _) | Op::ArgvPtr(d,_) => Some(d),
+        Op::MemCopy(d,_,_,_)=>Some(d),
         Op::ParamLoad(_,d,_)|Op::ParamAddr(d,_)=>Some(d),
         Op::FNeg(d,_)|Op::IToF(d,_)|Op::FToI(d,_)|Op::FBin(_,d,_,_) => Some(d),
         Op::LocalLoad(_, d, _) | Op::LocalAddr(d, _) => Some(d),
@@ -1067,6 +1110,7 @@ fn dce(ops: &mut Vec<Op>, nv: usize) {
                     changed = true;
                     false
                 }
+                Op::ArgvPtr(..) => { changed=true; false }
                 Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) => { changed = true; false }
                 Op::Arith(op, ..) if !matches!(op, AOp::Div | AOp::Rem | AOp::UDiv | AOp::URem) => {
                     changed = true;
@@ -1624,6 +1668,7 @@ impl Em<'_> {
                 match v { Val::I(k) if c.size()!=8=>self.line(&format!("mov {} {addr}, {k}",ptr(c.size()))),Val::I(k) if fits(*k as i64)=>self.line(&format!("mov qword ptr {addr}, {k}")),Val::I(k)=>{self.line(&format!("mov rax, {k}"));self.line(&format!("mov qword ptr {addr}, rax"));},Val::R(r)=>{let ro=self.in_reg(*r,"rax");self.line(&format!("mov {} {addr}, {}",ptr(c.size()),sub(&ro,c.size())));}}
             }
             Op::ParamAddr(d,n) => { let rd=self.def_reg(*d); self.line(&format!("lea {rd}, [rbp + {}]",16+8*n)); self.fin(*d,&rd); }
+            Op::ArgvPtr(d,fixed) => { let rd=self.def_reg(*d); self.line(&format!("lea {rd}, [rbp + {}]",16+8*fixed)); self.fin(*d,&rd); }
             Op::Call { d, name, args, pops } => {
                 for a in args {
                     let s = self.vo(*a);
@@ -1657,6 +1702,13 @@ impl Em<'_> {
             Op::CallLabel(l) => { let s=format!(".Lsubi{}_{}",self.uid,l); self.line(&format!("call {s}")); }
             Op::SubEntry(l) => writeln!(self.out,".Lsubi{}_{}:",self.uid,l).unwrap(),
             Op::RawRet => self.line("ret"),
+            Op::Asm(s) => self.out.push_str(s),
+            Op::ExcStore(v) => { self.line(&format!("mov rax, {}",self.vo(*v))); self.line("mov [rip + hc__exc_val], rax"); }
+            Op::MemCopy(d,dst,src,size) => {
+                let do_=self.in_reg(*dst,"rax"); if do_!="rax" {self.line(&format!("mov rax, {do_}"));}
+                let so=self.in_reg(*src,"rcx"); self.line(&format!("mov rcx, {so}"));
+                self.line("mov rdx, rax");self.line("push rsi");self.line("push rdi");self.line("mov rdi, rax");self.line("mov rsi, rcx");self.line(&format!("mov ecx, {size}"));self.line("rep movsb");self.line("mov rax, rdx");self.line("pop rdi");self.line("pop rsi");self.mov_to(*d,"rax");
+            }
             Op::Print(pieces) => {
                 // Registers holding values that are live here: the runtime may clobber any of them.
                 let mut regs: Vec<usize> = (0..self.place.len())
@@ -1814,6 +1866,7 @@ impl Em<'_> {
 pub struct Compiled {
     pub text: String,
     pub uses_print: bool,
+    pub uses_exc: bool,
 }
 
 /// Compiles `f` to assembly text (label, prologue, body, epilogue), or `None` when it uses
@@ -1854,15 +1907,27 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
         }}
     }
     convs(&f.body, &mut local_convs);
+    fn collect_labels(ss:&[Stmt], map:&mut HashMap<String,usize>, next:&mut usize) {
+        for s in ss { match s {
+            Stmt::Label(n)=>{if !map.contains_key(n){*next+=1;map.insert(n.clone(),*next);}}
+            Stmt::If{then,els,..}=>{collect_labels(then,map,next);if let Some(e)=els{collect_labels(e,map,next);}}
+            Stmt::While{body,step,..}=>{collect_labels(body,map,next);collect_labels(step,map,next);}
+            Stmt::DoWhile{body,..}|Stmt::Block(body)|Stmt::Switch{body,..}=>collect_labels(body,map,next),
+            _=>{}
+        }}
+    }
+    let mut named_labels=HashMap::new(); let mut named_max=0; collect_labels(&f.body,&mut named_labels,&mut named_max);
     let mut l = Lower {
         f,
         ops: Vec::new(),
         nv: nvars,
         nvars,
-        labels: 0,
+        labels: named_max,
         loops: Vec::new(),
         breaks: Vec::new(),
         switches: Vec::new(),
+        named_labels,
+        catches: Vec::new(),
         params_used: vec![false; f.params],
         local_convs,
         addressed,
@@ -1888,6 +1953,11 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
                 }
             }
         }
+    }
+    if f.variadic && f.slots > 0 {
+        // The parser assigns the synthetic `argv` local slot zero. It points just past
+        // the fixed arguments and argc in the caller's stack argument area.
+        ops.push(Op::ArgvPtr(0, f.params - 1));
     }
     ops.append(&mut l.ops);
     let nv = l.nv as usize;
@@ -1917,13 +1987,20 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
         em.line(&format!("mov {}, [rbp - {}]", REGS[r][0], 8 * (a.nspill + k + 1)));
     }
     em.line("leave");
-    if f.pops && f.params > 0 {
+    if f.pops && f.variadic {
+        let fixed=f.params-2;
+        em.line("pop rcx");
+        em.line(&format!("mov rdx, [rsp + {}]",8*fixed));
+        em.line(&format!("lea rsp, [rsp + rdx*8 + {}]",8*(fixed+1)));
+        em.line("jmp rcx");
+    } else if f.pops && f.params > 0 {
         em.line(&format!("ret {}", 8 * f.params));
     } else {
         em.line("ret");
     }
     let uses_print = ops.iter().any(|o| matches!(o, Op::Print(_)));
-    Some(Compiled { text: em.out, uses_print })
+    let uses_exc=ops.iter().any(|o|matches!(o,Op::ExcStore(_)));
+    Some(Compiled { text: em.out, uses_print, uses_exc })
 }
 
 fn dump(f: &Func, ops: &[Op], a: &Alloc) {

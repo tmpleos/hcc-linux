@@ -533,6 +533,7 @@ impl Gen {
             if let Some(c) = crate::ir::compile(f, uid, &mut strs) {
                 self.funcs.push_str(&c.text);
                 self.uses_print |= c.uses_print;
+                self.uses_exc |= c.uses_exc;
                 return;
             }
         }
@@ -780,7 +781,7 @@ impl Gen {
                 self.unwind(self.try_depth);
                 self.emit(&format!("jmp .Lret_{}", self.cur_fn));
             }
-            Stmt::Switch { value, body } => self.switch(value, body),
+            Stmt::Switch { value, unsigned, body } => self.switch(value, body, *unsigned),
             Stmt::Case { subs, .. } => {
                 let (id, k) = self.switches.last_mut().unwrap();
                 let (id, k) = (*id, *k);
@@ -938,7 +939,7 @@ impl Gen {
 
     /// Compare the value against every case label, jump to the match (or `default`, or the end),
     /// then emit the body with labels at the markers so control falls through like C.
-    fn switch(&mut self, value: &Expr, body: &[Stmt]) {
+    fn switch(&mut self, value: &Expr, body: &[Stmt], unsigned: bool) {
         let n = self.label();
         // Sub-switch regions get the next label ids, so region `j` is `n + 1 + j`.
         let subs = body.iter().filter(|s| matches!(s, Stmt::SubStart(_))).count();
@@ -955,10 +956,10 @@ impl Gen {
                     if lo == hi {
                         self.emit(&format!("je {hit}"));
                     } else {
-                        self.emit(&format!("jl .Lskip{n}_{k}"));
+                        self.emit(&format!("j{} .Lskip{n}_{k}", if unsigned { "b" } else { "l" }));
                         self.emit(&format!("mov rcx, {hi}"));
                         self.emit("cmp rax, rcx");
-                        self.emit(&format!("jle {hit}"));
+                        self.emit(&format!("j{} {hit}", if unsigned { "be" } else { "le" }));
                         writeln!(self.text, ".Lskip{n}_{k}:").unwrap();
                     }
                     k += 1;
