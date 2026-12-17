@@ -530,7 +530,7 @@ impl Gen {
                 writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
                 format!(".Lstr{n}")
             };
-            if let Some(c) = crate::ir::compile(f, uid, &mut strs) {
+            if let Some(c) = crate::ir::compile(f, uid, &mut strs, self.kexc) {
                 self.funcs.push_str(&c.text);
                 self.uses_print |= c.uses_print;
                 self.uses_exc |= c.uses_exc;

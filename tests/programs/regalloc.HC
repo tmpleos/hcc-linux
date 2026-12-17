@@ -55,6 +55,15 @@ I64 Mem(U8 *p, I64 n)
   p(I16 *)[2] = 40000;
   return s * 1000 + p[7] + p(I32 *)[0] + p(U16 *)[2];
 }
+I64 LocalArray(I64 n)
+{
+  I64 values[4];
+  values[0] = n;
+  values[1] = values[0] + 2;
+  values[2] = values[1] * 3;
+  values[3] = values[2] - values[0];
+  return values[0] + values[1] + values[2] + values[3];
+}
 I64 Logic(I64 a, I64 b, I64 c)
 {
   I64 r = (a && b) + (a || c) * 2 + (!a) * 4 + (a ^^ b) * 8 + (a < b) * 16 + (b >= c) * 32;
@@ -87,6 +96,7 @@ I64 Big(I64 x) { return x * 0x123456789AB + 0x7FFFFFFFFFFF - (x ^ -3); }
 "%d %d %d\n", Shifts(5, 3), Shifts(-64, 2), Shifts(1, 62);
 "%d %d\n", Narrow(3), Narrow(-1000);
 "%d\n", Mem(bytes, 8);
+"%d\n", LocalArray(5);
 "%d %d %d\n", Logic(1, 2, 0), Logic(0, 0, 3), Logic(4, 4, 4);
 "%d %d\n", Glob(10), g;
 "%d %d\n", Fact(15), Collatz(97);

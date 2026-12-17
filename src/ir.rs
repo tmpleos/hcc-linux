@@ -128,6 +128,11 @@ enum Op {
     ArgvPtr(V, usize),
     Asm(String),
     ExcStore(Val),
+    TryEnter(usize),
+    TryExit,
+    TryCatch,
+    UnwindTry(usize),
+    Throw,
     MemCopy(V,V,V,usize),
     /// Arguments in push order (the last argument first).
     Call { d: Option<V>, name: String, args: Vec<Val>, pops: bool },
@@ -199,11 +204,81 @@ fn loc_ok(l: &Loc, f: &Func) -> bool {
     }
 }
 
+/// Local/parameter slots named through RBP by translated asm. The parser emits these references
+/// around `reg` bindings; keeping those slots in their usual frame positions lets the asm and IR
+/// share the same variable storage.
+fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
+    let lower = s.to_ascii_lowercase();
+    let mut slots = Vec::new();
+    let mut rest = lower.as_str();
+    let mut saw_rbp = false;
+    let mut outside = String::new();
+    while let Some(open) = rest.find('[') {
+        outside.push_str(&rest[..open]);
+        rest = &rest[open + 1..];
+        let close = rest.find(']')?;
+        let addr: String = rest[..close].chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if addr.contains("rbp") {
+            saw_rbp = true;
+            let (sign, off) = if let Some(n) = addr.strip_prefix("rbp-") {
+                (-1i8, n.parse::<usize>().ok()?)
+            } else if let Some(n) = addr.strip_prefix("rbp+") {
+                (1i8, n.parse::<usize>().ok()?)
+            } else {
+                return None;
+            };
+            if sign < 0 {
+                if off == 0 || off % 8 != 0 { return None; }
+                let i = off / 8 - 1;
+                if i >= f.slots { return None; }
+                slots.push(i);
+            } else {
+                if off < 16 || (off - 16) % 8 != 0 { return None; }
+                let i = (off - 16) / 8;
+                if i >= f.params { return None; }
+                slots.push(f.slots + i);
+            }
+        }
+        rest = &rest[close + 1..];
+    }
+    outside.push_str(rest);
+    if outside.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "rbp") {
+        return None;
+    }
+    if lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "rbp") && !saw_rbp {
+        return None;
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    Some(slots)
+}
+
 fn eligible(f: &Func) -> bool {
-    fn asm_ok(s:&str)->bool {
-        let bad=["rbx","ebx","bx","bl","r8","r8d","r8w","r8b","r9","r9d","r9w","r9b","rsi","esi","si","sil","rdi","edi","di","dil","r10","r10d","r10w","r10b","r11","r11d","r11w","r11b","r12","r12d","r12w","r12b","r13","r14","r15","rsp","esp","sp","ebp","rbp","bp","call","ret","push","pop","leave","enter","syscall","int","jmp","jo","jno","js","jns","je","jz","jne","jnz","jb","jnae","jc","jnb","jae","jnc","jbe","jna","ja","jnbe","jl","jnge","jge","jnl","jle","jng","jg","jnle","jcxz","jecxz","jrcxz","loop","loope","loopne","movsb","movsw","movsd","movsq","lodsb","lodsw","lodsd","lodsq","stosb","stosw","stosd","stosq","cmpsb","cmpsw","cmpsd","cmpsq","scasb","scasw","scasd","scasq"];
-        let tokens:Vec<String>=s.split(|c:char| !c.is_ascii_alphanumeric()).filter(|x|!x.is_empty()).map(|x|x.to_ascii_lowercase()).collect();
-        !tokens.iter().any(|t|bad.contains(&t.as_str()))
+    fn asm_ok(s: &str, f: &Func) -> bool {
+        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "call", "ret", "retf", "push", "pop", "leave", "enter", "syscall", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
+        let branches = ["jmp", "jo", "jno", "js", "jns", "je", "jz", "jne", "jnz", "jb", "jnae", "jc", "jnb", "jae", "jnc", "jbe", "jna", "ja", "jnbe", "jl", "jnge", "jge", "jnl", "jle", "jng", "jg", "jnle", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopne"];
+        let tokens: Vec<String> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect();
+        if tokens.iter().any(|t| hard_bad.contains(&t.as_str())) || asm_frame_slots(s, f).is_none() {
+            return false;
+        }
+        let labels: Vec<String> = s.lines().filter_map(|line| {
+            let label = line.trim().strip_suffix(':')?;
+            let label = label.to_ascii_lowercase();
+            label.starts_with(".lasm").then_some(label)
+        }).collect();
+        let mut targets = Vec::new();
+        for line in s.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.ends_with(':') { continue; }
+            let (mn, operands) = line.split_once(char::is_whitespace).map_or((line, ""), |(m, o)| (m, o.trim()));
+            let mn = mn.to_ascii_lowercase();
+            if branches.contains(&mn.as_str()) {
+                let target = operands.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
+                if !target.starts_with(".lasm") { return false; }
+                targets.push(target);
+            }
+        }
+        targets.iter().all(|target| labels.contains(target))
     }
     fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }
     fn gather_convs(ss: &[Stmt], out: &mut [Option<Conv>]) {
@@ -272,19 +347,14 @@ fn eligible(f: &Func) -> bool {
     fn stmts(ss: &[Stmt], f: &Func, locals: &[Option<Conv>]) -> bool {
         ss.iter().all(|s| stmt(s, f, locals))
     }
-    fn no_calls(ss:&[Stmt])->bool {
-        fn expr_ok(e:&Expr)->bool { let mut ok=true; visit(e,&mut|x|if matches!(x,Expr::Call{..}|Expr::CallVar{..}|Expr::CallPtr{..}){ok=false}); ok }
-        ss.iter().all(|s| match s {
-            Stmt::Decl{init,..}=>init.as_ref().is_none_or(expr_ok), Stmt::Expr(e)|Stmt::Return(Some(e))|Stmt::Throw(Some(e))=>expr_ok(e),
-            Stmt::If{cond,then,els}=>expr_ok(cond)&&no_calls(then)&&els.as_ref().is_none_or(|b|no_calls(b)),
-            Stmt::While{cond,body,step}=>expr_ok(cond)&&no_calls(body)&&no_calls(step), Stmt::DoWhile{body,cond}=>expr_ok(cond)&&no_calls(body),
-            Stmt::Block(b)=>no_calls(b), Stmt::Try{body,handler}=>no_calls(body)&&no_calls(handler), Stmt::Print(_)=>false, _=>true
-        })
-    }
     fn stmt(s: &Stmt, f: &Func, locals: &[Option<Conv>]) -> bool {
         match s {
-            Stmt::Decl { loc: Loc::Local(n), init, slots: 1, .. } => {
-                *n < f.slots && init.as_ref().is_none_or(|e| expr_ok(e, f))
+            Stmt::Decl { loc: Loc::Local(n), init, slots, .. } => {
+                *slots > 0 && *n < f.slots && *slots <= *n + 1
+                    // Multi-slot locals are aggregate storage. The IR can zero their backing
+                    // slots, while initialized aggregates still use the established path.
+                    && (*slots == 1 || init.is_none())
+                    && init.as_ref().is_none_or(|e| expr_ok(e, f))
             }
             Stmt::If { cond, then, els } => {
                 expr_ok(cond, f) && stmts(then, f, locals) && els.as_ref().is_none_or(|e| stmts(e, f, locals))
@@ -292,9 +362,8 @@ fn eligible(f: &Func) -> bool {
             Stmt::While { cond, body, step } => expr_ok(cond, f) && stmts(body, f, locals) && stmts(step, f, locals),
             Stmt::DoWhile { body, cond } => expr_ok(cond, f) && stmts(body, f, locals),
             Stmt::Switch { value, body, unsigned: switch_unsigned } => {
-                // This first switch implementation compares signed 64-bit values with the
-                // signed case constants. Keep sub-switch start/end regions and unsigned
-                // expressions on the mature stack-machine path.
+                // Switch comparisons follow the expression's signedness, including unsigned
+                // conversions on locals, parameters and loads.
                 let _unsigned = *switch_unsigned || unsigned_expr(value, locals, &f.param_convs);
                 expr_ok(value, f) && body.iter().all(|s| match s {
                     Stmt::Case { .. } => true,
@@ -310,16 +379,38 @@ fn eligible(f: &Func) -> bool {
                 Piece::Lit(_) => true,
                 Piece::Int(e, _) | Piece::Str(e, _) | Piece::Char(e, _) | Piece::Float(e,_,_) => expr_ok(e, f),
             }),
-            Stmt::Asm(text) => asm_ok(text),
+            Stmt::Asm(text) => asm_ok(text, f),
             Stmt::Throw(Some(e)) => expr_ok(e,f),
-            Stmt::Throw(None) => false,
-            Stmt::Try { body, handler } => no_calls(body) && no_calls(handler) && stmts(body,f,locals) && stmts(handler,f,locals),
+            Stmt::Throw(None) => true,
+            Stmt::Try { body, handler } => stmts(body,f,locals) && stmts(handler,f,locals),
             Stmt::Expr(e) => expr_ok(e, f),
             Stmt::Goto(_) | Stmt::Label(_) => true,
             _ => false,
         }
     }
-    f.name != "LinuxExportFuns" && f.param_convs.len() >= f.params && stmts(&f.body, f, &local_convs)
+    fn contains_try(ss: &[Stmt]) -> bool {
+        ss.iter().any(|s| match s {
+            Stmt::Try { .. } => true,
+            Stmt::If { then, els, .. } => contains_try(then) || els.as_ref().is_some_and(|b| contains_try(b)),
+            Stmt::While { body, step, .. } => contains_try(body) || contains_try(step),
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => contains_try(body),
+            _ => false,
+        })
+    }
+    fn contains_goto(ss: &[Stmt]) -> bool {
+        ss.iter().any(|s| match s {
+            Stmt::Goto(_) | Stmt::Label(_) => true,
+            Stmt::If { then, els, .. } => contains_goto(then) || els.as_ref().is_some_and(|b| contains_goto(b)),
+            Stmt::While { body, step, .. } => contains_goto(body) || contains_goto(step),
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => contains_goto(body),
+            Stmt::Try { body, handler } => contains_goto(body) || contains_goto(handler),
+            _ => false,
+        })
+    }
+    f.name != "LinuxExportFuns"
+        && f.param_convs.len() >= f.params
+        && !(contains_try(&f.body) && contains_goto(&f.body))
+        && stmts(&f.body, f, &local_convs)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -332,12 +423,13 @@ struct Lower<'a> {
     nv: u32,
     nvars: u32,
     labels: usize,
-    /// Enclosing loops: (break label, continue label).
-    loops: Vec<(usize, usize)>,
-    breaks: Vec<usize>,
+    /// Enclosing loops: (break label, continue label, exception depth at entry).
+    loops: Vec<(usize, usize, usize)>,
+    /// Enclosing break targets and their exception depth.
+    breaks: Vec<(usize, usize)>,
     switches: Vec<(usize, usize, Option<usize>, Vec<usize>)>,
     named_labels: HashMap<String, usize>,
-    catches: Vec<usize>,
+    try_depth: usize,
     params_used: Vec<bool>,
     local_convs: Vec<Conv>,
     addressed: Vec<bool>,
@@ -795,7 +887,13 @@ impl<'a> Lower<'a> {
 
     fn stmt(&mut self, s: &Stmt) {
         match s {
-            Stmt::Decl { loc, init, conv, .. } => {
+            Stmt::Decl { loc, init, conv, slots, .. } => {
+                if let Loc::Local(n) = loc && *slots > 1 {
+                    for i in 0..*slots {
+                        self.push(Op::LocalStore(Conv::I64, n - i, Val::I(0)));
+                    }
+                    return;
+                }
                 if let Loc::Local(n) = loc && self.addressed.get(*n).copied().unwrap_or(false) {
                     match init {
                         Some(e) => { let raw = self.expr(e); let val = self.narrowed(raw, *conv); self.push(Op::LocalStore(*conv, *n, val)); }
@@ -831,8 +929,8 @@ impl<'a> Lower<'a> {
                 let (top, cont, test, end) = (self.label(), self.label(), self.label(), self.label());
                 self.push(Op::Jmp(test));
                 self.push(Op::Label(top));
-                self.loops.push((end, cont));
-                self.breaks.push(end);
+                self.loops.push((end, cont, self.try_depth));
+                self.breaks.push((end, self.try_depth));
                 self.block(body);
                 self.breaks.pop();
                 self.loops.pop();
@@ -845,8 +943,8 @@ impl<'a> Lower<'a> {
             Stmt::DoWhile { body, cond } => {
                 let (top, cont, end) = (self.label(), self.label(), self.label());
                 self.push(Op::Label(top));
-                self.loops.push((end, cont));
-                self.breaks.push(end);
+                self.loops.push((end, cont, self.try_depth));
+                self.breaks.push((end, self.try_depth));
                 self.block(body);
                 self.breaks.pop();
                 self.loops.pop();
@@ -889,7 +987,7 @@ impl<'a> Lower<'a> {
                 let mut ci = 0;
                 let mut sub_falls = vec![None; sub_count];
                 let mut sub_ends = vec![None; sub_count];
-                self.breaks.push(end);
+                self.breaks.push((end, self.try_depth));
                 for s in body {
                     match s {
                         Stmt::Case { subs, .. } => {
@@ -908,7 +1006,7 @@ impl<'a> Lower<'a> {
                             if !subs.is_empty(){ self.push(Op::Label(skip)); }
                         }
                         Stmt::SubStart(j) => { let r=base+1+*j; let fall=self.label(); sub_falls[*j]=Some(fall); self.push(Op::Jmp(fall)); self.push(Op::SubEntry(r)); }
-                        Stmt::SubBody(j) => { let r=base+1+*j; let endr=self.label(); sub_ends[*j]=Some(endr); self.push(Op::RawRet); self.push(Op::Label(sub_falls[*j].unwrap())); self.push(Op::CallLabel(r)); self.breaks.push(endr); }
+                        Stmt::SubBody(j) => { let r=base+1+*j; let endr=self.label(); sub_ends[*j]=Some(endr); self.push(Op::RawRet); self.push(Op::Label(sub_falls[*j].unwrap())); self.push(Op::CallLabel(r)); self.breaks.push((endr, self.try_depth)); }
                         Stmt::SubEnd(j) => { self.breaks.pop(); self.push(Op::Label(sub_ends[*j].unwrap())); }
                         _ => self.stmt(s),
                     }
@@ -922,14 +1020,23 @@ impl<'a> Lower<'a> {
                     let x = self.expr(e);
                     self.narrowed(x, self.f.ret_conv)
                 });
+                if self.try_depth > 0 {
+                    self.push(Op::UnwindTry(self.try_depth));
+                }
                 self.push(Op::Ret(val));
             }
             Stmt::Break => {
-                let end = *self.breaks.last().unwrap();
+                let (end, depth) = *self.breaks.last().unwrap();
+                if self.try_depth > depth {
+                    self.push(Op::UnwindTry(self.try_depth - depth));
+                }
                 self.push(Op::Jmp(end));
             }
             Stmt::Continue => {
-                let (_, cont) = *self.loops.last().unwrap();
+                let (_, cont, depth) = *self.loops.last().unwrap();
+                if self.try_depth > depth {
+                    self.push(Op::UnwindTry(self.try_depth - depth));
+                }
                 self.push(Op::Jmp(cont));
             }
             Stmt::Print(pieces) => {
@@ -969,13 +1076,21 @@ impl<'a> Lower<'a> {
             Stmt::Asm(s) => self.push(Op::Asm(s.clone())),
             Stmt::Try { body, handler } => {
                 let catch=self.label(); let end=self.label();
-                self.catches.push(catch); self.block(body); self.catches.pop();
-                self.push(Op::Jmp(end)); self.push(Op::Label(catch)); self.block(handler); self.push(Op::Label(end));
+                self.push(Op::TryEnter(catch));
+                self.try_depth += 1;
+                self.block(body);
+                self.try_depth -= 1;
+                self.push(Op::TryExit);
+                self.push(Op::Jmp(end));
+                self.push(Op::Label(catch));
+                self.push(Op::TryCatch);
+                self.block(handler);
+                self.push(Op::Label(end));
             }
             Stmt::Throw(Some(e)) => {
-                let Some(&catch)=self.catches.last() else { self.ok=false; return; };
-                let v=self.expr(e); self.push(Op::ExcStore(v)); self.push(Op::Jmp(catch));
+                let v=self.expr(e); self.push(Op::ExcStore(v)); self.push(Op::Throw);
             }
+            Stmt::Throw(None) => self.push(Op::Throw),
             Stmt::Goto(name) => { if let Some(&l)=self.named_labels.get(name) { self.push(Op::Jmp(l)); } else { self.ok=false; } }
             Stmt::Label(name) => { if let Some(&l)=self.named_labels.get(name) { self.push(Op::Label(l)); } else { self.ok=false; } }
             _ => self.ok = false,
@@ -1015,7 +1130,8 @@ fn uses(op: &Op) -> Vec<V> {
     let mut u = Vec::new();
     match op {
         Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) | Op::ArgvPtr(..) => {}
-        Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet | Op::Asm(_) => {}
+        Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet | Op::Asm(_)
+        | Op::TryEnter(_) | Op::TryExit | Op::TryCatch | Op::UnwindTry(_) | Op::Throw => {}
         Op::Mov(_, v) | Op::GStore(_, v) => val_uses(v, &mut u),
         Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) => {
             u.push(*a);
@@ -1142,6 +1258,10 @@ const REGS: [[&str; 4]; 8] = [
 ];
 const NCLOBBER: usize = 3;
 const SCRATCH: [[&str; 4]; 3] = [["rax", "eax", "ax", "al"], ["rcx", "ecx", "cx", "cl"], ["rdx", "edx", "dx", "dl"]];
+
+fn asm_reg_index(token: &str) -> Option<usize> {
+    REGS.iter().position(|names| names.contains(&token))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
@@ -1275,6 +1395,22 @@ fn alloc(ops: &[Op], nv: usize) -> Alloc {
     order.sort_by_key(|&v| span[v].unwrap().0);
     let mut place = vec![Place::Stack(usize::MAX); nv];
     let mut free = [true; REGS.len()];
+    let mut asm_regs = [false; REGS.len()];
+    for op in ops {
+        if let Op::Asm(text) = op {
+            for token in text.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_ascii_lowercase) {
+                if let Some(r) = asm_reg_index(&token) {
+                    asm_regs[r] = true;
+                    free[r] = false;
+                }
+            }
+            // SYSCALL implicitly clobbers RCX and R11.
+            if text.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t.eq_ignore_ascii_case("syscall")) {
+                asm_regs[6] = true;
+                free[6] = false;
+            }
+        }
+    }
     let mut active: Vec<usize> = Vec::new();
     for &v in &order {
         let (start, end) = span[v].unwrap();
@@ -1326,6 +1462,7 @@ fn alloc(ops: &[Op], nv: usize) -> Alloc {
             _ => None,
         })
         .collect();
+    saved.extend((NCLOBBER..REGS.len()).filter(|&r| asm_regs[r]));
     // The printing runtime uses rsi, rdi, r10, r11 and r12 itself (`syscall` takes r11).
     if ops.iter().any(|o| matches!(o, Op::Print(_))) {
         saved.extend(3..=7);
@@ -1363,12 +1500,19 @@ struct Em<'a> {
     span: &'a [Option<(usize, usize)>],
     out: String,
     uid: usize,
-    local_base: usize,
+    spill_base: usize,
+    try_depth: usize,
 }
 
 impl Em<'_> {
     fn line(&mut self, s: &str) {
         writeln!(self.out, "    {s}").unwrap();
+    }
+    fn snapshot_try_regs(&mut self) {
+        if self.try_depth == 0 { return; }
+        for (off, reg) in [(32, "rsi"), (40, "rdi"), (48, "r10"), (56, "r11"), (64, "r12")] {
+            self.line(&format!("mov qword ptr [rsp + {off}], {reg}"));
+        }
     }
     fn slot(k: usize) -> String {
         format!("[rbp - {}]", 8 * (k + 1))
@@ -1377,7 +1521,7 @@ impl Em<'_> {
     fn o(&self, v: V) -> String {
         match self.place[v as usize] {
             Place::Reg(r) => REGS[r][0].to_string(),
-            Place::Stack(k) => format!("qword ptr {}", Self::slot(k)),
+            Place::Stack(k) => format!("qword ptr {}", Self::slot(self.spill_base + k)),
         }
     }
     fn is_reg(&self, v: V) -> bool {
@@ -1387,7 +1531,7 @@ impl Em<'_> {
     fn sized(&self, v: V, size: usize) -> String {
         match self.place[v as usize] {
             Place::Reg(r) => sub(REGS[r][0], size).to_string(),
-            Place::Stack(k) => format!("{} {}", ptr(size), Self::slot(k)),
+            Place::Stack(k) => format!("{} {}", ptr(size), Self::slot(self.spill_base + k)),
         }
     }
     fn vo(&self, v: Val) -> String {
@@ -1406,7 +1550,7 @@ impl Em<'_> {
     /// Store a result computed in `rd` (a no-op unless it lives on the stack).
     fn fin(&mut self, d: V, rd: &str) {
         if let Place::Stack(k) = self.place[d as usize] {
-            self.line(&format!("mov qword ptr {}, {rd}", Self::slot(k)));
+            self.line(&format!("mov qword ptr {}, {rd}", Self::slot(self.spill_base + k)));
         }
     }
     /// A register holding `v`: its own, or rax/rcx loaded from the stack.
@@ -1640,13 +1784,13 @@ impl Em<'_> {
                 self.fin(*d, &rd);
             }
             Op::LocalLoad(c, d, n) => {
-                let addr = Self::slot(self.local_base + n);
+                let addr = Self::slot(*n);
                 let rd = self.def_reg(*d);
                 let ins = match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"), Conv::U8=>format!("movzx {}, byte ptr {addr}", sub(&rd,1)), Conv::I16=>format!("movsx {rd}, word ptr {addr}"), Conv::U16=>format!("movzx {}, word ptr {addr}", sub(&rd,2)), Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"), Conv::U32=>format!("mov {}, dword ptr {addr}", sub(&rd,4)), Conv::I64=>format!("mov {rd}, qword ptr {addr}") };
                 self.line(&ins); self.fin(*d, &rd);
             }
             Op::LocalStore(c, n, v) => {
-                let addr = Self::slot(self.local_base + n);
+                let addr = Self::slot(*n);
                 match v {
                     Val::I(k) if c.size() != 8 => self.line(&format!("mov {} {addr}, {}", ptr(c.size()), k)),
                     Val::I(k) if fits(*k as i64) => self.line(&format!("mov qword ptr {addr}, {k}")),
@@ -1655,7 +1799,7 @@ impl Em<'_> {
                 }
             }
             Op::LocalAddr(d, n) => {
-                let rd=self.def_reg(*d); let addr=Self::slot(self.local_base+n);
+                let rd=self.def_reg(*d); let addr=Self::slot(*n);
                 self.line(&format!("lea {rd}, {addr}")); self.fin(*d,&rd);
             }
             Op::ParamLoad(c,d,n) => {
@@ -1670,6 +1814,7 @@ impl Em<'_> {
             Op::ParamAddr(d,n) => { let rd=self.def_reg(*d); self.line(&format!("lea {rd}, [rbp + {}]",16+8*n)); self.fin(*d,&rd); }
             Op::ArgvPtr(d,fixed) => { let rd=self.def_reg(*d); self.line(&format!("lea {rd}, [rbp + {}]",16+8*fixed)); self.fin(*d,&rd); }
             Op::Call { d, name, args, pops } => {
+                self.snapshot_try_regs();
                 for a in args {
                     let s = self.vo(*a);
                     self.line(&format!("push {s}"));
@@ -1683,6 +1828,7 @@ impl Em<'_> {
                 }
             }
             Op::CallVar { d,name,args,extra,pops } => {
+                self.snapshot_try_regs();
                 for a in extra { self.line(&format!("push {}",self.vo(*a))); }
                 self.line(&format!("push {}",extra.len()));
                 for a in args { self.line(&format!("push {}",self.vo(*a))); }
@@ -1691,19 +1837,58 @@ impl Em<'_> {
                 if let Some(d)=d { self.mov_to(*d,"rax"); }
             }
             Op::CallPtr { d, target, args, extra } => {
+                self.snapshot_try_regs();
+                // The callback may pop its arguments. Keep the target's stack slot in r12,
+                // then reset rsp to just above it after return, as the stack-machine path does.
+                // r12 is callee-saved by the TempleOS ABI; preserve this function's allocated
+                // value while using it as a temporary frame pointer.
+                self.line("push r12");
                 self.line(&format!("push {}", self.vo(*target)));
                 if let Some(extra)=extra { for a in extra {self.line(&format!("push {}",self.vo(*a)));} self.line(&format!("push {}",extra.len())); }
                 for a in args { self.line(&format!("push {}", self.vo(*a))); }
                 let n=args.len()+extra.as_ref().map_or(0,|x|x.len()+1);
-                self.line(&format!("call qword ptr [rsp + {}]", 8 * n));
-                self.line(&format!("add rsp, {}", 8 * (n + 1)));
+                self.line(&format!("lea r12, [rsp + {}]", 8 * n));
+                self.line("call qword ptr [r12]");
+                self.line("lea rsp, [r12 + 8]");
+                self.line("pop r12");
                 if let Some(d) = d { self.mov_to(*d, "rax"); }
             }
-            Op::CallLabel(l) => { let s=format!(".Lsubi{}_{}",self.uid,l); self.line(&format!("call {s}")); }
+            Op::CallLabel(l) => { self.snapshot_try_regs(); let s=format!(".Lsubi{}_{}",self.uid,l); self.line(&format!("call {s}")); }
             Op::SubEntry(l) => writeln!(self.out,".Lsubi{}_{}:",self.uid,l).unwrap(),
             Op::RawRet => self.line("ret"),
             Op::Asm(s) => self.out.push_str(s),
             Op::ExcStore(v) => { self.line(&format!("mov rax, {}",self.vo(*v))); self.line("mov [rip + hc__exc_val], rax"); }
+            Op::TryEnter(label) => {
+                self.line("sub rsp, 80");
+                self.line("mov rax, [rip + hc__exc_top]");
+                self.line("mov [rsp], rax");
+                self.line("mov [rsp + 8], rbp");
+                let catch = self.label(*label);
+                self.line(&format!("lea rax, [rip + {catch}]"));
+                self.line("mov [rsp + 16], rax");
+                self.line("mov qword ptr [rsp + 24], 0");
+                self.line("mov [rip + hc__exc_top], rsp");
+                self.try_depth += 1;
+            }
+            Op::TryExit => {
+                self.line("mov rax, [rsp]");
+                self.line("mov [rip + hc__exc_top], rax");
+                self.line("add rsp, 80");
+                self.try_depth = self.try_depth.saturating_sub(1);
+            }
+            Op::TryCatch => {
+                for (off, reg) in [(32, "rsi"), (40, "rdi"), (48, "r10"), (56, "r11"), (64, "r12")] {
+                    self.line(&format!("mov {reg}, [rsp + {off}]"));
+                }
+                self.line("add rsp, 80");
+            }
+            Op::UnwindTry(n) if *n > 0 => {
+                self.line(&format!("mov rdx, [rsp + {}]", 80 * (n - 1)));
+                self.line("mov [rip + hc__exc_top], rdx");
+                self.line(&format!("add rsp, {}", 80 * n));
+            }
+            Op::UnwindTry(_) => {}
+            Op::Throw => { self.snapshot_try_regs(); self.line("jmp _throw"); }
             Op::MemCopy(d,dst,src,size) => {
                 let do_=self.in_reg(*dst,"rax"); if do_!="rax" {self.line(&format!("mov rax, {do_}"));}
                 let so=self.in_reg(*src,"rcx"); self.line(&format!("mov rcx, {so}"));
@@ -1853,10 +2038,10 @@ impl Em<'_> {
             Place::Reg(r) if n == 0 => self.line(&format!("xor {0}, {0}", REGS[r][1])),
             Place::Reg(r) if n > 0 && n <= u32::MAX as i64 => self.line(&format!("mov {}, {n}", REGS[r][1])),
             Place::Reg(r) => self.line(&format!("mov {}, {n}", REGS[r][0])),
-            Place::Stack(k) if fits(n) => self.line(&format!("mov qword ptr {}, {n}", Self::slot(k))),
+            Place::Stack(k) if fits(n) => self.line(&format!("mov qword ptr {}, {n}", Self::slot(self.spill_base + k))),
             Place::Stack(k) => {
                 self.line(&format!("mov rax, {n}"));
-                self.line(&format!("mov qword ptr {}, rax", Self::slot(k)));
+                self.line(&format!("mov qword ptr {}, rax", Self::slot(self.spill_base + k)));
             }
         }
     }
@@ -1872,30 +2057,41 @@ pub struct Compiled {
 /// Compiles `f` to assembly text (label, prologue, body, epilogue), or `None` when it uses
 /// something this generator does not handle. `uid` makes the local labels unique; `strs` places
 /// a string literal in the data section and returns its label.
-pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> Option<Compiled> {
-    if !eligible(f) {
+pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc: bool) -> Option<Compiled> {
+    fn has_exception(ss: &[Stmt]) -> bool {
+        ss.iter().any(|s| match s {
+            Stmt::Try { .. } | Stmt::Throw(_) => true,
+            Stmt::If { then, els, .. } => has_exception(then) || els.as_ref().is_some_and(|b| has_exception(b)),
+            Stmt::While { body, step, .. } => has_exception(body) || has_exception(step),
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => has_exception(body),
+            _ => false,
+        })
+    }
+    if !eligible(f) || (kexc && has_exception(&f.body)) {
         return None;
     }
     let nvars = (f.slots + f.params) as u32;
     fn scan_expr(e: &Expr, addressed: &mut [bool], param_base: usize) {
         visit(e, &mut |x| match x { Expr::AddrOf(Loc::Local(n)) if *n < param_base=>addressed[*n]=true, Expr::AddrOf(Loc::Param(n)) if param_base+*n < addressed.len()=>addressed[param_base+*n]=true, _=>{} });
     }
-    fn scan_stmts(ss: &[Stmt], addressed: &mut [bool], param_base: usize) {
+    fn scan_stmts(ss: &[Stmt], addressed: &mut [bool], param_base: usize, f: &Func) {
         for s in ss {
             match s {
                 Stmt::Decl { init, .. } => if let Some(e) = init { scan_expr(e, addressed,param_base); },
-                Stmt::If { cond, then, els } => { scan_expr(cond, addressed,param_base); scan_stmts(then, addressed,param_base); if let Some(e)=els { scan_stmts(e,addressed,param_base); } }
-                Stmt::While { cond, body, step } => { scan_expr(cond,addressed,param_base); scan_stmts(body,addressed,param_base); scan_stmts(step,addressed,param_base); }
-                Stmt::DoWhile { body, cond } => { scan_stmts(body,addressed,param_base); scan_expr(cond,addressed,param_base); }
-                Stmt::Block(b) | Stmt::Switch { body: b, .. } => { if let Stmt::Switch { value, .. } = s { scan_expr(value,addressed,param_base); } scan_stmts(b,addressed,param_base); }
+                Stmt::If { cond, then, els } => { scan_expr(cond, addressed,param_base); scan_stmts(then, addressed,param_base, f); if let Some(e)=els { scan_stmts(e,addressed,param_base, f); } }
+                Stmt::While { cond, body, step } => { scan_expr(cond,addressed,param_base); scan_stmts(body,addressed,param_base, f); scan_stmts(step,addressed,param_base, f); }
+                Stmt::DoWhile { body, cond } => { scan_stmts(body,addressed,param_base, f); scan_expr(cond,addressed,param_base); }
+                Stmt::Block(b) | Stmt::Switch { body: b, .. } => { if let Stmt::Switch { value, .. } = s { scan_expr(value,addressed,param_base); } scan_stmts(b,addressed,param_base, f); }
+                Stmt::Try { body, handler } => { scan_stmts(body, addressed, param_base, f); scan_stmts(handler, addressed, param_base, f); }
                 Stmt::Return(Some(e)) | Stmt::Expr(e) => scan_expr(e,addressed,param_base),
                 Stmt::Print(ps) => for p in ps { match p { Piece::Int(e,_)|Piece::Str(e,_)|Piece::Char(e,_)|Piece::Float(e,_,_)=>scan_expr(e,addressed,param_base), Piece::Lit(_)=>{} } },
+                Stmt::Asm(text) => if let Some(slots) = asm_frame_slots(text, f) { for slot in slots { if slot < addressed.len() { addressed[slot] = true; } } },
                 _ => {}
             }
         }
     }
     let mut addressed = vec![false; f.slots+f.params];
-    scan_stmts(&f.body, &mut addressed, f.slots);
+    scan_stmts(&f.body, &mut addressed, f.slots, f);
     let mut local_convs = vec![Conv::I64; f.slots];
     fn convs(ss: &[Stmt], out: &mut [Conv]) {
         for s in ss { match s {
@@ -1927,7 +2123,7 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
         breaks: Vec::new(),
         switches: Vec::new(),
         named_labels,
-        catches: Vec::new(),
+        try_depth: 0,
         params_used: vec![false; f.params],
         local_convs,
         addressed,
@@ -1966,10 +2162,9 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
     if std::env::var_os("HCC_IR").is_some() {
         dump(f, &ops, &a);
     }
-    let local_base = a.nspill + a.saved.len();
     let local_space = l.addressed.len();
-    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, local_base };
-    let frame = ((local_base + local_space) * 8 + 15) & !15;
+    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, spill_base: local_space, try_depth: 0 };
+    let frame = ((a.nspill + a.saved.len() + local_space) * 8 + 15) & !15;
     writeln!(em.out, "hcf_{}:", f.name).unwrap();
     em.line("push rbp");
     em.line("mov rbp, rsp");
@@ -1977,14 +2172,14 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
         em.line(&format!("sub rsp, {frame}"));
     }
     for (k, &r) in a.saved.iter().enumerate() {
-        em.line(&format!("mov [rbp - {}], {}", 8 * (a.nspill + k + 1), REGS[r][0]));
+        em.line(&format!("mov [rbp - {}], {}", 8 * (local_space + a.nspill + k + 1), REGS[r][0]));
     }
     for i in 0..ops.len() {
         em.op(i, &ops, strs);
     }
     writeln!(em.out, ".Lret_i{uid}:").unwrap();
     for (k, &r) in a.saved.iter().enumerate() {
-        em.line(&format!("mov {}, [rbp - {}]", REGS[r][0], 8 * (a.nspill + k + 1)));
+        em.line(&format!("mov {}, [rbp - {}]", REGS[r][0], 8 * (local_space + a.nspill + k + 1)));
     }
     em.line("leave");
     if f.pops && f.variadic {
@@ -1999,7 +2194,7 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String) -> O
         em.line("ret");
     }
     let uses_print = ops.iter().any(|o| matches!(o, Op::Print(_)));
-    let uses_exc=ops.iter().any(|o|matches!(o,Op::ExcStore(_)));
+    let uses_exc=ops.iter().any(|o|matches!(o,Op::ExcStore(_) | Op::TryEnter(_) | Op::Throw));
     Some(Compiled { text: em.out, uses_print, uses_exc })
 }
 
