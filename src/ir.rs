@@ -246,7 +246,7 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
             }
         } else if !(line_prefix == "call" || line_prefix == "call qword ptr")
             || !rest[close + 1..].split('\n').next().unwrap_or("").trim().is_empty()
-            || asm_memory_call_reg(&format!("[{addr}]")).is_none() {
+            || !asm_memory_call_address(&format!("[{addr}]")) {
             return None;
         }
         rest = &rest[close + 1..];
@@ -267,11 +267,16 @@ fn asm_has_call(s: &str) -> bool {
     s.lines().any(|line| line.trim_start().split_whitespace().next().is_some_and(|op| op.eq_ignore_ascii_case("call")))
 }
 
-fn asm_memory_call_reg(target: &str) -> Option<&str> {
-    let addr = target.strip_prefix("qword ptr ").unwrap_or(target)
-        .strip_prefix('[')?.strip_suffix(']')?;
-    REGS.iter().chain(SCRATCH.iter()).map(|names| names[0])
-        .find(|&reg| reg == addr)
+fn asm_memory_call_address(target: &str) -> bool {
+    let Some(addr) = target.strip_prefix("qword ptr ").unwrap_or(target)
+        .strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return false; };
+    let addr: String = addr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let regs = REGS.iter().chain(SCRATCH.iter()).map(|names| names[0]).chain(["rbp"]);
+    regs.into_iter().any(|reg| {
+        let Some(rest) = addr.strip_prefix(reg) else { return false; };
+        rest.is_empty() || rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))
+            .is_some_and(|offset| !offset.is_empty() && offset.bytes().all(|c| c.is_ascii_digit()))
+    })
 }
 
 fn has_global_decl(ss: &[Stmt]) -> bool {
@@ -301,7 +306,7 @@ fn eligible(f: &Func) -> bool {
         let mut targets = Vec::new();
         let mut pushed = Vec::new();
         let mut stack_ops = false;
-        let mut has_call_or_branch = false;
+        let mut has_branch = false;
         for line in s.lines() {
             let line = line.trim();
             if line.is_empty() || line.ends_with(':') { continue; }
@@ -318,12 +323,12 @@ fn eligible(f: &Func) -> bool {
             }
             if mn == "syscall" && !operands.is_empty() { return false; }
             if mn == "call" {
-                has_call_or_branch = true;
-                // A register target uses the same call barrier as a direct symbol. Stack
-                // changes around the call are rejected below, and the allocator reserves
-                // every register named by the asm block.
+                // Straight-line, balanced pushes are safe across a call. A callee that
+                // pops its arguments must still be paired with matching source assembly.
+                // The allocator treats the call as a barrier and reserves registers named
+                // by the assembly block.
                 let target = operands.to_ascii_lowercase();
-                if asm_memory_call_reg(&target).is_some() {
+                if asm_memory_call_address(&target) {
                     continue;
                 }
                 if REGS.iter().chain(SCRATCH.iter()).any(|names| names[0] == target) {
@@ -337,13 +342,13 @@ fn eligible(f: &Func) -> bool {
                     || ["rsp", "rbp", "r13", "r14", "r15"].contains(&target.as_str()) { return false; }
             }
             if branches.contains(&mn.as_str()) {
-                has_call_or_branch = true;
+                has_branch = true;
                 let target = operands.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
                 if !target.starts_with(".lasm") { return false; }
                 targets.push(target);
             }
         }
-        pushed.is_empty() && !(stack_ops && has_call_or_branch)
+        pushed.is_empty() && !(stack_ops && has_branch)
             && targets.iter().all(|target| labels.contains(target))
     }
     fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }

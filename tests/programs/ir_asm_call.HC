@@ -57,4 +57,59 @@ I64 MemoryCallAsm(I64 x)
   return n + 2;
 }
 
-"%d %d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm(), MemoryCallAsm(7);
+I64 FrameMemoryCall(I64 x)
+{
+  I64 fp = &Five;
+  asm { CALL [rbp-8] }
+  return x + 3;
+}
+
+I64 OffsetMemoryCall(I64 x)
+{
+  I64 fp = &Five;
+  asm {
+    LEA RAX, [rbp-8]
+    ADD RAX, 8
+    CALL [rax-8]
+  }
+  return x + 4;
+}
+
+I64 SeparatedStackCall()
+{
+  asm {
+    PUSH RDI
+    POP RDI
+    CALL &Five
+    PUSH RDI
+    POP RDI
+  }
+  return 11;
+}
+
+I64 PreservedStackCall()
+{
+  I64 reg RDI value = 17;
+  asm {
+    PUSH RDI
+    MOV RDI, 999
+    CALL &Five
+    POP RDI
+  }
+  return value;
+}
+
+I64 StackThrowAsm()
+{
+  I64 n = 1;
+  try {
+    asm {
+      PUSH RDI
+      CALL &Throws
+      POP RDI
+    }
+  } catch { n += except_ch; }
+  return n;
+}
+
+"%d %d %d %d %d %d %d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm(), MemoryCallAsm(7), FrameMemoryCall(7), OffsetMemoryCall(7), SeparatedStackCall(), PreservedStackCall(), StackThrowAsm();
