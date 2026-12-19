@@ -301,6 +301,7 @@ fn eligible(f: &Func) -> bool {
                 Stmt::If { then, els, .. } => { gather_convs(then, out); if let Some(e) = els { gather_convs(e, out); } }
                 Stmt::While { body, step, .. } => { gather_convs(body, out); gather_convs(step, out); }
                 Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => gather_convs(body, out),
+                Stmt::Try { body, handler } => { gather_convs(body, out); gather_convs(handler, out); }
                 _ => {}
             }
         }
@@ -2175,6 +2176,7 @@ fn lower(f: &Func) -> Option<(Vec<Op>, usize, usize)> {
             Stmt::If { then, els, .. } => { convs(then,out); if let Some(e)=els { convs(e,out); } }
             Stmt::While { body, step, .. } => { convs(body,out); convs(step,out); }
             Stmt::DoWhile { body, .. }|Stmt::Block(body)|Stmt::Switch { body, .. } => convs(body,out),
+            Stmt::Try { body, handler } => { convs(body, out); convs(handler, out); }
             _=>{}
         }}
     }
@@ -2253,4 +2255,31 @@ fn dump(f: &Func, ops: &[Op], a: &Alloc) {
         writeln!(s, "{i:4}: {o:?}").unwrap();
     }
     eprintln!("{s}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_local_in_try_uses_unsigned_switch_comparisons() {
+        let f = Func {
+            name: "SwitchInTry".into(), params: 0, returns_value: false,
+            param_convs: vec![], ret_conv: Conv::I64, variadic: false, pops: true,
+            body: vec![Stmt::Try {
+                body: vec![
+                    Stmt::Decl { loc: Loc::Local(0), init: Some(Expr::Num(0)), slots: 1, conv: Conv::U32 },
+                    Stmt::Switch {
+                        value: Expr::Var(Loc::Local(0)), unsigned: false,
+                        body: vec![Stmt::Case { lo: 0, hi: 1, subs: vec![] }],
+                    },
+                ],
+                handler: vec![],
+            }],
+            slots: 1,
+        };
+        let (ops, _, _) = lower(&f).unwrap();
+        assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::B, ..))));
+        assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::Be, ..))));
+    }
 }
