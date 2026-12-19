@@ -2562,26 +2562,32 @@ impl<'a> Parser<'a> {
     fn switch_stmt(&mut self) -> Result<Stmt, Error> {
         self.next();
         // `switch [e]` is HolyC's unchecked jump-table form; treat it like `switch (e)`.
-        let value = if self.peek().tok == Tok::LBracket {
+        let (value, unsigned) = if self.peek().tok == Tok::LBracket {
             self.next();
             let c = self.expr_t()?;
+            let unsigned=matches!(c.1,Ty::U8|Ty::U16|Ty::U32|Ty::U64|Ty::Ptr(_)|Ty::Func(..)|Ty::Arr(..));
             let c = self.truthy(c);
             self.expect(Tok::RBracket, "']' after condition")?;
-            c
+            (c,unsigned)
         } else {
-            self.paren_cond("switch")?
+            self.expect(Tok::LParen, "'(' after 'switch'")?;
+            let c=self.expr_t()?;
+            let unsigned=matches!(c.1,Ty::U8|Ty::U16|Ty::U32|Ty::U64|Ty::Ptr(_)|Ty::Func(..)|Ty::Arr(..));
+            let c=self.truthy(c);
+            self.expect(Tok::RParen, "')' after switch value")?;
+            (c,unsigned)
         };
         let open = self.peek();
         self.expect(Tok::LBrace, "'{' after switch condition")?;
         self.scopes.push(HashMap::new());
         self.switch_depth += 1;
-        let body = self.switch_body(open);
+        let body = self.switch_body(open, unsigned);
         self.switch_depth -= 1;
         self.scopes.pop();
-        Ok(Stmt::Switch { value, body: body? })
+        Ok(Stmt::Switch { value, unsigned, body: body? })
     }
 
-    fn switch_body(&mut self, open: &Token) -> Result<Vec<Stmt>, Error> {
+    fn switch_body(&mut self, open: &Token, unsigned: bool) -> Result<Vec<Stmt>, Error> {
         let mut body = Vec::new();
         let mut ranges: Vec<(i64, i64)> = Vec::new();
         let mut has_default = false;
@@ -2641,10 +2647,10 @@ impl<'a> Parser<'a> {
                             (lo, lo)
                         }
                     };
-                    if lo > hi {
+                    if if unsigned { (lo as u64) > (hi as u64) } else { lo > hi } {
                         return Self::err(t, "empty case range");
                     }
-                    if ranges.iter().any(|&(a, b)| lo <= b && a <= hi) {
+                    if ranges.iter().any(|&(a, b)| if unsigned { (lo as u64) <= (b as u64) && (a as u64) <= (hi as u64) } else { lo <= b && a <= hi }) {
                         return Self::err(t, "duplicate case value");
                     }
                     self.expect(Tok::Colon, "':' after case value")?;

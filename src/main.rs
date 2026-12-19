@@ -8,6 +8,7 @@ const USAGE: &str = "usage:
   hcc build --shared <file.HC>... [-o out.so]
                                  compile to a shared library, with a C header beside it
   hcc asm <file.HC>...           print the generated assembly
+  hcc vm <file.HC> [-o out.hcb]  compile to text bytecode
 several files form one program (later files see earlier ones)
 -i <header.HH> (repeatable) includes a header first, as if the file began with #include
 add --as to build/run to use binutils (`as` + `ld`) instead of the built-in assembler and ELF writer";
@@ -79,6 +80,15 @@ fn real_main() -> Result<ExitCode, String> {
         }
         fs::write(&h, lib.header).map_err(|e| format!("{}: {e}", h.display()))?;
         fs::write(&out, lib.so).map_err(|e| format!("{}: {e}", out.display()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "vm" {
+        if files.len() > 1 || !pre.is_empty() || use_as {
+            return Err("`vm` takes one file, without -i or --as".into());
+        }
+        let code = hcc::compile_to_bytecode(srcs[1].1, base.as_deref()).map_err(|e| map.render(&e, file))?;
+        let out = out.map(PathBuf::from).unwrap_or_else(|| Path::new(file).with_extension("hcb"));
+        fs::write(&out, code).map_err(|e| format!("{}: {e}", out.display()))?;
         return Ok(ExitCode::SUCCESS);
     }
     let (asm, notes) = hcc::compile_files_to_asm(&srcs, base.as_deref(), &mut map).map_err(|e| map.render(&e, file))?;

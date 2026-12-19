@@ -269,7 +269,8 @@ TempleOS's source and independent calculations, not just recorded.
 - [x] Link the runnable Kernel, Compiler and Adam into one image and run its start-up
 - [x] Run the window manager with a live screen, keyboard and mouse on Linux
 - [x] A command prompt in the window: run HolyC and open files
-- [ ] An IR with register allocation (today's code generator is a stack machine)
+- [x] An IR with register allocation (`src/ir.rs`): supports switches including unsigned 64-bit ranges and `start:` regions, integer power, floating-point arithmetic/remainder/conversions and `%f`, variadic functions/calls, address-taken locals and parameters, initialized local arrays and aggregates, multi-slot aggregate arguments, pointer calls with scalar or single-slot aggregate arguments, `goto`, register-bound inline `asm` with local `@@` branches, and `try` / `throw` / rethrow across calls. Other constructs still use the stack-machine path. `HCC_IR=1` dumps the IR and allocation, `HCC_NOIR=1` turns it off
+- [x] Extend IR coverage to multi-slot aggregate arguments, try/throw across calls and rethrow, and register-bound or control-flow inline `asm`
 - [x] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS
 

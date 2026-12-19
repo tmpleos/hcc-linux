@@ -2,6 +2,7 @@ pub mod asm;
 pub mod ast;
 pub mod codegen;
 pub mod error;
+pub mod ir;
 pub mod lexer;
 pub mod parser;
 pub mod prelude;
@@ -38,6 +39,16 @@ pub fn compile_files_to_asm(
     let mut prog = parser::parse(&all)?;
     let notes = std::mem::take(&mut prog.notes);
     Ok((codegen::generate(&prog), notes))
+}
+
+/// HolyC source -> bytecode for the VM in the s&box game (format: `ir/bytecode.rs`).
+pub fn compile_to_bytecode(src: &[u8], base: Option<&std::path::Path>) -> Result<String, error::Error> {
+    let mut map = error::SourceMap::default();
+    let mut tokens = lexer::lex_files(&[("", src)], base, &mut map)?;
+    let mut all = prelude::needed(&tokens)?;
+    all.append(&mut tokens);
+    let prog = parser::parse(&all)?;
+    ir::bytecode::generate(&prog).map_err(|m| error::Error::new(0, 0, m))
 }
 
 /// Several files compiled as one shared library. Exported are the functions the files
@@ -183,7 +194,11 @@ fn library_heap(asm: &mut String, sigs: &[ast::CSig], user: &[lexer::Token]) {
             (true, "MAlloc") => "ret 16",
             (true, _) => "ret 8",
         };
-        asm.push_str(&format!(".text\nhcf_{name}:\n    mov rdi, [rsp + 8]\n    call {body}\n    {ret}\n"));
+        // The heap code uses rsi, rdi, r10 and r11 (and `syscall` takes r11), which callers may keep values in.
+        asm.push_str(&format!(
+            ".text\nhcf_{name}:\n    push rsi\n    push rdi\n    push r10\n    push r11\n    mov rdi, [rsp + 40]\n    \
+             call {body}\n    pop r11\n    pop r10\n    pop rdi\n    pop rsi\n    {ret}\n"
+        ));
         heap = true;
     }
     if heap {

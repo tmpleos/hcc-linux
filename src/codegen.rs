@@ -11,7 +11,7 @@
 //! ones pushed, all popped by the caller. The result comes back in rax. A callee may clobber
 //! rax, rbx, rcx, rdx, r8 and r9 and keeps rsi, rdi and r10-r15, which TempleOS code holds
 //! variables in. Stack alignment is not maintained, as nothing here calls into libc.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use crate::ast::{BinOp, CSig, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
 use std::fmt::Write;
 
@@ -265,6 +265,7 @@ struct Gen {
     switches: Vec<(usize, usize)>,
     /// Number of enclosing `try` frames now, and when each entry of `loops` was entered.
     try_depth: usize,
+    goto_depths: HashMap<String, usize>,
     loop_tries: Vec<usize>,
     uses_exc: bool,
     /// The program defines TempleOS's `SysTry`, `SysUntry` and `throw` (Kernel/KExcept.HC): `try`
@@ -293,6 +294,29 @@ struct Gen {
     asm_globals: Vec<String>,
 }
 
+fn collect_goto_depths(stmts: &[Stmt], depth: usize, kexc: bool, out: &mut HashMap<String, usize>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Label(name) => { out.insert(name.clone(), depth); }
+            Stmt::If { then, els, .. } => {
+                collect_goto_depths(then, depth, kexc, out);
+                if let Some(els) = els { collect_goto_depths(els, depth, kexc, out); }
+            }
+            Stmt::While { body, step, .. } => {
+                collect_goto_depths(body, depth, kexc, out);
+                collect_goto_depths(step, depth, kexc, out);
+            }
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } =>
+                collect_goto_depths(body, depth, kexc, out),
+            Stmt::Try { body, handler } => {
+                collect_goto_depths(body, depth + 1, kexc, out);
+                collect_goto_depths(handler, depth + usize::from(kexc), kexc, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn generate(prog: &Program) -> String {
     generate_with(prog, None)
 }
@@ -310,6 +334,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
         loops: Vec::new(),
         switches: Vec::new(),
         try_depth: 0,
+        goto_depths: HashMap::new(),
         loop_tries: Vec::new(),
         uses_exc: false,
         kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| prog.funcs.iter().any(|f| f.name == *n)),
@@ -518,7 +543,97 @@ impl Gen {
         }
     }
 
+    /// Whether a global declaration is the asm's own data (a header's `U8 INT_WAKE[8];` for
+    /// `INT_WAKE::`, or `_extern SYM T name;`): it gets no storage and nothing to zero.
+    fn global_is_asm_data(&self, sym: &str, no_init: bool) -> Option<Result<(), String>> {
+        let label = format!(".globl {sym}\n{sym}:\n");
+        if no_init && self.asm_text.iter().any(|a| a.contains(&label)) {
+            return Some(Ok(()));
+        }
+        let defined = |l: &str| {
+            let def = format!(".globl {l}\n{l}:\n");
+            self.asm_text.iter().any(|a| a.contains(&def))
+        };
+        if no_init && let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && defined(l)) {
+            return Some(Err(l.clone()));
+        }
+        None
+    }
+
+    /// Emits a global's storage. Returns false when the declaration is asm data and needs no zeroing.
+    fn global_storage(&mut self, sym: &String, no_init: bool, slots: usize) -> bool {
+        match self.global_is_asm_data(sym, no_init) {
+            Some(Ok(())) => { self.asm_globals.push(sym.clone()); return false; }
+            Some(Err(l)) => { self.asm_aliases.push((l, sym.clone())); return false; }
+            None => {}
+        }
+        for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
+            writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
+        }
+        if self.asm_addrs.contains(sym) {
+            writeln!(self.bss, "hcf_{sym}:").unwrap();
+        }
+        writeln!(self.bss, "hc_{sym}: .zero {}", 8 * slots).unwrap();
+        true
+    }
+
     fn func(&mut self, f: &Func) {
+        // Functions the register-allocating IR handles skip the stack machine (HCC_NOIR=1 turns it off).
+        if std::env::var_os("HCC_NOIR").is_none() {
+            use crate::ir::{RegistrationArg as Arg, RegistrationCall as Call};
+            let mut registrations = Vec::new();
+            if f.name == "LinuxExportFuns" {
+                for name in &self.exports {
+                    let public = if name == "_throw_fn" { "throw" } else { name };
+                    registrations.push(Call { callee: "LinuxExportFun", args: vec![
+                        Arg::Symbol(format!("hcf_{name}")), Arg::Str(public.as_bytes().to_vec()),
+                    ] });
+                }
+                for (name, class, decl) in &self.glbl_exports {
+                    let prefix = if !decl.ends_with(");") { "hc_" }
+                        else if self.thunks.iter().any(|(n, _)| n == name) { "hct_" }
+                        else { "hcf_" };
+                    registrations.push(Call { callee: "LinuxExportGlbl", args: vec![
+                        Arg::Symbol(format!("{prefix}{name}")), Arg::Str(decl.as_bytes().to_vec()),
+                        Arg::Str(class.as_bytes().to_vec()), Arg::Str(name.as_bytes().to_vec()),
+                    ] });
+                }
+                for label in &self.asm_exports {
+                    registrations.push(Call { callee: "LinuxExportFun", args: vec![
+                        Arg::Symbol(label.clone()), Arg::Str(label.as_bytes().to_vec()),
+                    ] });
+                }
+            }
+            let mut globals = Vec::new();
+            crate::ir::global_decls(&f.body, &mut globals);
+            // A declaration that names the asm's own data has no zeroing store to lower.
+            let asm_data = globals.iter().any(|(sym, init, _)| self.global_is_asm_data(sym, !init).is_some());
+            let uid = self.label();
+            let (data, strings) = (&mut self.data, &mut self.strings);
+            let mut strs = |bytes: &[u8]| {
+                let n = *strings;
+                *strings += 1;
+                let list: Vec<String> = bytes.iter().chain(&[0u8]).map(|b| b.to_string()).collect();
+                writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
+                format!(".Lstr{n}")
+            };
+            let compiled = if asm_data { None }
+                else { crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, &registrations) };
+            if let Some(c) = compiled {
+                for (sym, init, slots) in &globals {
+                    self.global_storage(sym, !init, *slots);
+                }
+                self.funcs.push_str(&c.text);
+                self.uses_print |= c.uses_print;
+                self.uses_exc |= c.uses_exc;
+                if f.name == "LinuxExportFuns" {
+                    self.exports.clear();
+                    self.glbl_exports.clear();
+                    self.asm_exports.clear();
+                }
+                return;
+            }
+        }
         let main_text = std::mem::take(&mut self.text);
         self.cur_fn = f.name.clone();
         self.ret_conv = f.ret_conv;
@@ -547,6 +662,8 @@ impl Gen {
             self.emit("mov [rbp - 8], rax");
         }
         self.try_depth = 0;
+        self.goto_depths.clear();
+        collect_goto_depths(&f.body, 0, self.kexc, &mut self.goto_depths);
         if f.name == "LinuxExportFuns" {
             for name in std::mem::take(&mut self.exports) {
                 // Run-time compiled code knows the kernel's `throw()` by its own name.
@@ -709,32 +826,9 @@ impl Gen {
             }
             Stmt::Decl { loc, init, slots, conv } => {
                 if let Loc::Global(sym) = loc {
-                    // A header's declaration of an asm label (`U8 INT_WAKE[8];` for `INT_WAKE::`):
-                    // the name is the label, so no storage and nothing to zero.
-                    let label = format!(".globl {sym}\n{sym}:\n");
-                    if init.is_none() && self.asm_text.iter().any(|a| a.contains(&label)) {
-                        self.asm_globals.push(sym.clone());
+                    if !self.global_storage(sym, init.is_none(), *slots) {
                         return;
                     }
-                    // `_extern SYM T name;` where asm defines SYM (`CMP_TEMPLATES::`): the variable
-                    // is the asm's data.
-                    let defined = |l: &str| {
-                        let def = format!(".globl {l}\n{l}:\n");
-                        self.asm_text.iter().any(|a| a.contains(&def))
-                    };
-                    if init.is_none()
-                        && let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && defined(l))
-                    {
-                        self.asm_aliases.push((l.clone(), sym.clone()));
-                        return;
-                    }
-                    for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
-                        writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
-                    }
-                    if self.asm_addrs.contains(sym) {
-                        writeln!(self.bss, "hcf_{sym}:").unwrap();
-                    }
-                    writeln!(self.bss, "hc_{sym}: .zero {}", 8 * slots).unwrap();
                 }
                 let a = Self::addr(loc);
                 if *slots > 1 {
@@ -763,7 +857,7 @@ impl Gen {
                 self.unwind(self.try_depth);
                 self.emit(&format!("jmp .Lret_{}", self.cur_fn));
             }
-            Stmt::Switch { value, body } => self.switch(value, body),
+            Stmt::Switch { value, unsigned, body } => self.switch(value, body, *unsigned),
             Stmt::Case { subs, .. } => {
                 let (id, k) = self.switches.last_mut().unwrap();
                 let (id, k) = (*id, *k);
@@ -795,7 +889,12 @@ impl Gen {
                 self.loop_tries.pop();
                 self.place("end", r);
             }
-            Stmt::Goto(name) => self.emit(&format!("jmp .Lgt_{name}")),
+            Stmt::Goto(name) => {
+                if let Some(&depth) = self.goto_depths.get(name) {
+                    if self.try_depth > depth { self.unwind(self.try_depth - depth); }
+                }
+                self.emit(&format!("jmp .Lgt_{name}"));
+            }
             Stmt::Label(name) => writeln!(self.text, ".Lgt_{name}:").unwrap(),
             Stmt::Break => {
                 let (n, _) = *self.loops.last().unwrap();
@@ -921,7 +1020,7 @@ impl Gen {
 
     /// Compare the value against every case label, jump to the match (or `default`, or the end),
     /// then emit the body with labels at the markers so control falls through like C.
-    fn switch(&mut self, value: &Expr, body: &[Stmt]) {
+    fn switch(&mut self, value: &Expr, body: &[Stmt], unsigned: bool) {
         let n = self.label();
         // Sub-switch regions get the next label ids, so region `j` is `n + 1 + j`.
         let subs = body.iter().filter(|s| matches!(s, Stmt::SubStart(_))).count();
@@ -938,10 +1037,10 @@ impl Gen {
                     if lo == hi {
                         self.emit(&format!("je {hit}"));
                     } else {
-                        self.emit(&format!("jl .Lskip{n}_{k}"));
+                        self.emit(&format!("j{} .Lskip{n}_{k}", if unsigned { "b" } else { "l" }));
                         self.emit(&format!("mov rcx, {hi}"));
                         self.emit("cmp rax, rcx");
-                        self.emit(&format!("jle {hit}"));
+                        self.emit(&format!("j{} {hit}", if unsigned { "be" } else { "le" }));
                         writeln!(self.text, ".Lskip{n}_{k}:").unwrap();
                     }
                     k += 1;

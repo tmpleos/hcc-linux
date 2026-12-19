@@ -21,6 +21,254 @@ fn programs_produce_expected_output() {
 }
 
 #[test]
+fn pointer_writes_preserve_earlier_call_arguments_in_both_backends() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_arg_alias.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_arg_alias.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path);
+        if stack_backend {
+            cmd.env("HCC_NOIR", "1");
+        } else {
+            cmd.env_remove("HCC_NOIR");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+    }
+}
+
+#[test]
+fn integer_power_uses_ir_and_agrees_with_stack_backend() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_pow.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_pow.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend {
+            cmd.env("HCC_NOIR", "1");
+        } else {
+            cmd.env_remove("HCC_NOIR");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("; Power (params"));
+        }
+    }
+}
+
+#[test]
+fn try_gotos_use_ir_when_frames_can_be_unwound() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_try_goto.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_try_goto.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend {
+            cmd.env("HCC_NOIR", "1");
+        } else {
+            cmd.env_remove("HCC_NOIR");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            for name in ["LoopInTry", "LoopInCatch", "SkipTry", "CrossTry", "CheckCrossTry"] {
+                assert!(ir.contains(&format!("; {name} (params")), "{name} did not use IR: {ir}");
+            }
+            assert!(!ir.contains("; EnterTry (params"), "jump into a try frame used IR: {ir}");
+            assert!(!ir.contains("; SiblingTry (params"), "jump between try frames used IR: {ir}");
+        }
+    }
+}
+
+#[test]
+fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+    for (fixture, funcs) in [
+        ("asmblock", &["Main"][..]),
+        ("asmdef", &["Main"][..]),
+        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm", "StackCallAsm", "MemoryCallAsm", "FrameMemoryCall", "OffsetMemoryCall", "SeparatedStackCall", "PreservedStackCall", "StackThrowAsm", "IndexedMemoryCall", "BranchAroundStackCall", "BranchInsideStackCall"][..]),
+    ] {
+        let path = format!("{dir}/{fixture}.HC");
+        let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
+        for stack_backend in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+            cmd.arg("run").arg(&path).env("HCC_IR", "1");
+            if stack_backend { cmd.env("HCC_NOIR", "1"); }
+            else { cmd.env_remove("HCC_NOIR"); }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{fixture}, stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, expected, "{fixture}, stack backend {stack_backend}");
+            if !stack_backend {
+                let ir = String::from_utf8_lossy(&out.stderr);
+                for name in funcs {
+                    assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn register_asm_memory_stores_preserve_frame_aliases() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_memory_store.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_memory_store.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; StoreIntoFrame (params"), "caller did not use IR: {ir}");
+            for name in ["StorePixels", "StoreOwnFrame", "ExchangeSecondOperand"] {
+                assert!(ir.contains(&format!("; {name} (params")), "{name} did not use IR: {ir}");
+            }
+        }
+    }
+}
+
+#[test]
+fn x87_asm_memory_store_uses_ir_and_matches_stack_backend() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_x87_store.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_x87_store.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path);
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR").env("HCC_IR", "1"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; RoundTrip (params"), "RoundTrip did not use IR: {ir}");
+        }
+    }
+}
+
+#[test]
+fn syscall_wrapper_uses_ir_with_balanced_asm_stack() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_syscall.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_syscall.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; Syscall (params"), "Syscall did not use IR: {ir}");
+            for name in ["UnbalancedAsm", "BranchAroundPop"] {
+                assert!(!ir.contains(&format!("; {name} (params")), "unsafe asm used IR: {ir}");
+            }
+        }
+    }
+}
+
+#[test]
+fn asm_branches_with_consistent_push_stacks_use_ir() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_branch_push.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_branch_push.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; PushAcrossBranch (params"), "PushAcrossBranch did not use IR: {ir}");
+            assert!(!ir.contains("; MismatchedBranch (params"), "mismatched stacks used IR: {ir}");
+        }
+    }
+}
+
+#[test]
+fn review_regressions_match_stack_backend() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+    // (fixture, functions that must use IR, functions that must stay on the stack path)
+    for (fixture, on_ir, on_stack) in [
+        ("ir_switch", &["SignedFromNarrow"][..], &[][..]),
+        ("ir_variadic_addr", &["SumAddr", "SumAsm"][..], &[][..]),
+        ("ir_asm_implicit_clobber", &[][..], &["KeepAcrossCpuid", "KeepAcrossXlat"][..]),
+        ("ir_subswitch_live", &["SubLive"][..], &[][..]),
+    ] {
+        let path = format!("{dir}/{fixture}.HC");
+        let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
+        for stack_backend in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+            cmd.arg("run").arg(&path).env("HCC_IR", "1");
+            if stack_backend { cmd.env("HCC_NOIR", "1"); }
+            else { cmd.env_remove("HCC_NOIR"); }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{fixture}, stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, expected, "{fixture}, stack backend {stack_backend}");
+            if !stack_backend {
+                let ir = String::from_utf8_lossy(&out.stderr);
+                for name in on_ir {
+                    assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
+                }
+                for name in on_stack {
+                    assert!(!ir.contains(&format!("; {name} (params")), "{fixture}: {name} used IR: {ir}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_exports_use_ir_and_match_stack_backend() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_exports.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_exports.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("; LinuxExportFuns (params"));
+        }
+    }
+}
+
+#[test]
+fn kernel_exceptions_use_ir_and_match_stack_backend() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_kernel_throw.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_kernel_throw.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            for name in ["Raise", "RaiseBare", "NormalTry", "ReturnTry", "BreakTry", "GotoTry"] {
+                assert!(ir.contains(&format!("; {name} (params")), "{name} did not use IR: {ir}");
+            }
+        }
+    }
+}
+
+#[test]
 fn compile_errors_are_reported() {
     let f = std::env::temp_dir().join(format!("hcc-bad-{}.HC", std::process::id()));
     fs::write(&f, "\"unterminated").unwrap();
