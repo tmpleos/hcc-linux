@@ -351,7 +351,10 @@ pub(crate) fn global_decls(ss: &[Stmt], out: &mut Vec<(String, bool, usize)>) {
 
 fn eligible(f: &Func) -> bool {
     fn asm_ok(s: &str, f: &Func) -> bool {
-        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "ret", "retf", "leave", "enter", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
+        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "ret", "retf", "leave", "enter", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq",
+            // Implicit uses of allocatable registers that the operand text does not name:
+            // RBX (CPUID, XLAT, CMPXCHG8B/16B, BH) and RSI/RDI (string port I/O).
+            "cpuid", "xlat", "xlatb", "cmpxchg8b", "cmpxchg16b", "bh", "insb", "insw", "insd", "outsb", "outsw", "outsd"];
         let branches = ["jmp", "jo", "jno", "js", "jns", "je", "jz", "jne", "jnz", "jb", "jnae", "jc", "jnb", "jae", "jnc", "jbe", "jna", "ja", "jnbe", "jl", "jnge", "jge", "jnl", "jle", "jng", "jg", "jnle", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopne"];
         let tokens: Vec<String> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect();
         if tokens.iter().any(|t| hard_bad.contains(&t.as_str())) || asm_frame_slots(s, f).is_none() {
@@ -434,7 +437,6 @@ fn eligible(f: &Func) -> bool {
         }
         (!reachable || pushed.is_empty()) && targets.iter().all(|target| labels.contains(target))
     }
-    fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }
     fn gather_convs(ss: &[Stmt], out: &mut [Option<Conv>]) {
         for s in ss {
             match s {
@@ -445,21 +447,6 @@ fn eligible(f: &Func) -> bool {
                 Stmt::Try { body, handler } => { gather_convs(body, out); gather_convs(handler, out); }
                 _ => {}
             }
-        }
-    }
-    fn unsigned_expr(e: &Expr, locals: &[Option<Conv>], params: &[Conv]) -> bool {
-        match e {
-            Expr::Var(Loc::Local(n)) => locals.get(*n).copied().flatten().is_some_and(unsigned_conv),
-            Expr::Var(Loc::Param(n)) => params.get(*n).copied().is_some_and(unsigned_conv),
-            Expr::Load { conv, .. } => unsigned_conv(*conv),
-            // Conservatively reject mixed expressions if any operand has unsigned type.
-            Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => unsigned_expr(a, locals, params) || unsigned_expr(b, locals, params),
-            Expr::Neg(x) | Expr::Not(x) | Expr::Seq(_, x) => unsigned_expr(x, locals, params),
-            Expr::Set { dest, value, .. } => match dest {
-                Dest::Var { conv, .. } => unsigned_conv(*conv) || unsigned_expr(value, locals, params),
-                Dest::Mem { conv, .. } => unsigned_conv(*conv) || unsigned_expr(value, locals, params),
-            },
-            _ => false,
         }
     }
     let mut local_convs = vec![None; f.slots];
@@ -516,10 +503,7 @@ fn eligible(f: &Func) -> bool {
             }
             Stmt::While { cond, body, step } => expr_ok(cond, f) && stmts(body, f, locals) && stmts(step, f, locals),
             Stmt::DoWhile { body, cond } => expr_ok(cond, f) && stmts(body, f, locals),
-            Stmt::Switch { value, body, unsigned: switch_unsigned } => {
-                // Switch comparisons follow the expression's signedness, including unsigned
-                // conversions on locals, parameters and loads.
-                let _unsigned = *switch_unsigned || unsigned_expr(value, locals, &f.param_convs);
+            Stmt::Switch { value, body, .. } => {
                 expr_ok(value, f) && body.iter().all(|s| match s {
                     Stmt::Case { .. } => true,
                     Stmt::Default { .. } => true,
@@ -625,19 +609,6 @@ fn fold_conv(conv: Conv, n: i64) -> i64 {
         Conv::I32 => n as i32 as i64,
         Conv::U32 => n as u32 as i64,
         Conv::I64 => n,
-    }
-}
-
-fn is_unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8|Conv::U16|Conv::U32) }
-fn expr_unsigned(e:&Expr, locals:&[Conv], params:&[Conv])->bool {
-    match e {
-        Expr::Var(Loc::Local(n))=>locals.get(*n).copied().is_some_and(is_unsigned_conv),
-        Expr::Var(Loc::Param(n))=>params.get(*n).copied().is_some_and(is_unsigned_conv),
-        Expr::Load{conv,..}=>is_unsigned_conv(*conv),
-        Expr::Bin(_,a,b)|Expr::And(a,b)|Expr::Or(a,b)|Expr::Xor(a,b)=>expr_unsigned(a,locals,params)||expr_unsigned(b,locals,params),
-        Expr::Neg(x)|Expr::Not(x)|Expr::Seq(_,x)=>expr_unsigned(x,locals,params),
-        Expr::Set{dest,value,..}=>match dest{Dest::Var{conv,..}|Dest::Mem{conv,..}=>is_unsigned_conv(*conv)||expr_unsigned(value,locals,params)},
-        _=>false
     }
 }
 
@@ -1195,7 +1166,7 @@ impl<'a> Lower<'a> {
                 }
                 self.switches.push((base,0,default,case_labels.clone()));
                 let reg = self.reg(val);
-                let unsigned = *switch_unsigned || expr_unsigned(value,&self.local_convs,&self.f.param_convs);
+                let unsigned = *switch_unsigned;
                 for (lo, hi, label) in &cases {
                     let next = self.label();
                     let lo_v=self.imm(*lo); let hi_v=self.imm(*hi);
@@ -1544,7 +1515,7 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
     leader[0] = true;
     for (i, o) in ops.iter().enumerate() {
         match o {
-            Op::Label(_) => leader[i] = true,
+            Op::Label(_) | Op::SubEntry(_) => leader[i] = true,
             Op::Jmp(_) | Op::CmpJmp(..) | Op::TestJmp(..) | Op::Ret(_) => leader[i + 1] = true,
             _ => {}
         }
@@ -1558,15 +1529,36 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
             by_label.insert(l, b);
         }
     }
+    // `start:`/`end:` sub-regions are entered by `call` and left by `ret`, which the plain
+    // jump edges do not show. A block that calls a sub-region flows into its entry, and a
+    // `ret` flows back to every block that makes such a call (a superset of the real
+    // return points, which only lengthens live ranges).
+    let mut sub_entry: HashMap<usize, usize> = HashMap::new();
+    for (b, &s) in starts.iter().enumerate() {
+        if let Op::SubEntry(l) = ops[s] {
+            sub_entry.insert(l, b);
+        }
+    }
+    let call_blocks: Vec<usize> = (0..nb)
+        .filter(|&b| ops[starts[b]..end_of(b)].iter().any(|o| matches!(o, Op::CallLabel(_))))
+        .collect();
     let succ: Vec<Vec<usize>> = (0..nb)
         .map(|b| {
             let next = (b + 1 < nb).then_some(b + 1);
-            match &ops[end_of(b) - 1] {
+            let mut out: Vec<usize> = match &ops[end_of(b) - 1] {
                 Op::Jmp(l) => vec![by_label[l]],
                 Op::CmpJmp(.., l) | Op::TestJmp(_, _, l) => [Some(by_label[l]), next].into_iter().flatten().collect(),
                 Op::Ret(_) => vec![],
                 _ => next.into_iter().collect(),
+            };
+            for o in &ops[starts[b]..end_of(b)] {
+                match o {
+                    Op::CallLabel(l) => out.extend(sub_entry.get(l)),
+                    Op::RawRet => out.extend(&call_blocks),
+                    _ => {}
+                }
             }
+            out
         })
         .collect();
     let mut gen_ = vec![vec![0u64; nw]; nb];
@@ -2516,7 +2508,14 @@ fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Ve
     if f.variadic && f.slots > 0 {
         // The parser assigns the synthetic `argv` local slot zero. It points just past
         // the fixed arguments and argc in the caller's stack argument area.
-        ops.push(Op::ArgvPtr(0, f.params - 1));
+        if l.addressed[0] {
+            // Memory-backed: every read goes through the frame slot, so fill it.
+            let t = l.tmp();
+            ops.push(Op::ArgvPtr(t, f.params - 1));
+            ops.push(Op::LocalStore(Conv::I64, 0, Val::R(t)));
+        } else {
+            ops.push(Op::ArgvPtr(0, f.params - 1));
+        }
     }
     ops.append(&mut l.ops);
     let nv = l.nv as usize;
@@ -2565,7 +2564,7 @@ mod tests {
                 body: vec![
                     Stmt::Decl { loc: Loc::Local(0), init: Some(Expr::Num(0)), slots: 1, conv: Conv::U32 },
                     Stmt::Switch {
-                        value: Expr::Var(Loc::Local(0)), unsigned: false,
+                        value: Expr::Var(Loc::Local(0)), unsigned: true,
                         body: vec![Stmt::Case { lo: 0, hi: 1, subs: vec![] }],
                     },
                 ],
