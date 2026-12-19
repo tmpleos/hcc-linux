@@ -21,6 +21,24 @@ fn programs_produce_expected_output() {
 }
 
 #[test]
+fn pointer_writes_preserve_earlier_call_arguments_in_both_backends() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_arg_alias.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_arg_alias.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path);
+        if stack_backend {
+            cmd.env("HCC_NOIR", "1");
+        } else {
+            cmd.env_remove("HCC_NOIR");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+    }
+}
+
+#[test]
 fn compile_errors_are_reported() {
     let f = std::env::temp_dir().join(format!("hcc-bad-{}.HC", std::process::id()));
     fs::write(&f, "\"unterminated").unwrap();
