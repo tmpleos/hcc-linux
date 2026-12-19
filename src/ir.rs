@@ -118,6 +118,7 @@ enum Op {
     GLoad(V, String),
     GStore(String, Val),
     GAddr(V, String),
+    SymAddr(V, String),
     Str(V, Vec<u8>),
     FnAddr(V, String),
     LoadParam(V, usize),
@@ -469,8 +470,7 @@ fn eligible(f: &Func) -> bool {
         scan(ss, &[], &mut next_try, &mut labels, &mut jumps);
         jumps.iter().all(|(name, active)| labels.get(name).is_some_and(|target| active.starts_with(target)))
     }
-    f.name != "LinuxExportFuns"
-        && f.param_convs.len() >= f.params
+    f.param_convs.len() >= f.params
         && gotos_stay_in_try(&f.body)
         && stmts(&f.body, f, &local_convs)
 }
@@ -1241,7 +1241,7 @@ fn val_uses(v: &Val, out: &mut Vec<V>) {
 fn uses(op: &Op) -> Vec<V> {
     let mut u = Vec::new();
     match op {
-        Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) | Op::ArgvPtr(..) => {}
+        Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::SymAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) | Op::ArgvPtr(..) => {}
         Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet | Op::Asm(_)
         | Op::TryEnter(_) | Op::TryExit | Op::TryCatch | Op::UnwindTry(_) | Op::Throw => {}
         Op::Mov(_, v) | Op::GStore(_, v) => val_uses(v, &mut u),
@@ -1286,6 +1286,7 @@ fn def_mut(op: &mut Op) -> Option<&mut V> {
         | Op::Load(_, d, _)
         | Op::GLoad(d, _)
         | Op::GAddr(d, _)
+        | Op::SymAddr(d, _)
         | Op::Str(d, _)
         | Op::FnAddr(d, _)
         | Op::LoadParam(d, _) | Op::ArgvPtr(d,_) => Some(d),
@@ -1880,6 +1881,11 @@ impl Em<'_> {
                 self.line(&format!("lea {rd}, [rip + hc_{sym}]"));
                 self.fin(*d, &rd);
             }
+            Op::SymAddr(d, sym) => {
+                let rd = self.def_reg(*d);
+                self.line(&format!("lea {rd}, [rip + {sym}]"));
+                self.fin(*d, &rd);
+            }
             Op::Str(d, bytes) => {
                 let label = strs(bytes);
                 let rd = self.def_reg(*d);
@@ -2170,10 +2176,27 @@ pub struct Compiled {
     pub uses_exc: bool,
 }
 
+pub(crate) enum RegistrationArg {
+    Str(Vec<u8>),
+    Symbol(String),
+}
+
+pub(crate) struct RegistrationCall {
+    pub callee: &'static str,
+    /// Arguments in the order the caller pushes them.
+    pub args: Vec<RegistrationArg>,
+}
+
 /// Compiles `f` to assembly text (label, prologue, body, epilogue), or `None` when it uses
 /// something this generator does not handle. `uid` makes the local labels unique; `strs` places
 /// a string literal in the data section and returns its label.
 pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc: bool) -> Option<Compiled> {
+    if f.name == "LinuxExportFuns" { return None; }
+    compile_with_registrations(f, uid, strs, kexc, &[])
+}
+
+pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String,
+                                         kexc: bool, registrations: &[RegistrationCall]) -> Option<Compiled> {
     fn has_exception(ss: &[Stmt]) -> bool {
         ss.iter().any(|s| match s {
             Stmt::Try { .. } | Stmt::Throw(_) => true,
@@ -2187,7 +2210,7 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc
     if !eligible(f) || has_global_decl(&f.body) || (kexc && has_exception(&f.body)) {
         return None;
     }
-    let (ops, nv, local_space) = lower(f)?;
+    let (ops, nv, local_space) = lower(f, registrations)?;
     let a = alloc(&ops, nv);
     if std::env::var_os("HCC_IR").is_some() {
         dump(f, &ops, &a);
@@ -2229,7 +2252,7 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc
 
 /// AST to IR, shared by the x86 and bytecode backends: the ops, the number of virtual
 /// registers and the number of 8-byte local slots.
-fn lower(f: &Func) -> Option<(Vec<Op>, usize, usize)> {
+fn lower(f: &Func, registrations: &[RegistrationCall]) -> Option<(Vec<Op>, usize, usize)> {
     let nvars = (f.slots + f.params) as u32;
     fn scan_expr(e: &Expr, addressed: &mut [bool], param_base: usize) {
         visit(e, &mut |x| match x { Expr::AddrOf(Loc::Local(n)) if *n < param_base=>addressed[*n]=true, Expr::AddrOf(Loc::Param(n)) if param_base+*n < addressed.len()=>addressed[param_base+*n]=true, _=>{} });
@@ -2293,6 +2316,18 @@ fn lower(f: &Func) -> Option<(Vec<Op>, usize, usize)> {
         addressed,
         ok: true,
     };
+    for call in registrations {
+        let mut args = Vec::new();
+        for arg in &call.args {
+            let v = l.tmp();
+            match arg {
+                RegistrationArg::Str(bytes) => l.push(Op::Str(v, bytes.clone())),
+                RegistrationArg::Symbol(sym) => l.push(Op::SymAddr(v, sym.clone())),
+            }
+            args.push(Val::R(v));
+        }
+        l.push(Op::Call { d: None, name: call.callee.into(), args, pops: true });
+    }
     l.block(&f.body);
     // Falling off the end returns 0 (unless the body already ends in a `return`).
     if !matches!(l.ops.last(), Some(Op::Ret(_))) {
@@ -2364,7 +2399,7 @@ mod tests {
             }],
             slots: 1,
         };
-        let (ops, _, _) = lower(&f).unwrap();
+        let (ops, _, _) = lower(&f, &[]).unwrap();
         assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::B, ..))));
         assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::Be, ..))));
     }

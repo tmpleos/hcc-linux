@@ -80,8 +80,9 @@ fn declared(ss: &[Stmt], out: &mut BTreeMap<String, usize>) {
 
 fn function(f: &Func, out: &mut String, wanted: &mut BTreeSet<String>) -> Result<(), String> {
     let (ops, regs, slots) = Some(f)
-        .filter(|f| eligible(f))
-        .and_then(lower)
+        // Native codegen supplies registrations that the text VM cannot represent yet.
+        .filter(|f| f.name != "LinuxExportFuns" && eligible(f))
+        .and_then(|f| lower(f, &[]))
         .ok_or_else(|| format!("vm: `{}` uses something the IR does not handle", f.name))?;
     writeln!(out, "fn {} {} {regs} {slots}", f.name, f.params).unwrap();
     for o in &ops {

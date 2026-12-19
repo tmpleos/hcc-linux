@@ -546,6 +546,30 @@ impl Gen {
     fn func(&mut self, f: &Func) {
         // Functions the register-allocating IR handles skip the stack machine (HCC_NOIR=1 turns it off).
         if std::env::var_os("HCC_NOIR").is_none() {
+            use crate::ir::{RegistrationArg as Arg, RegistrationCall as Call};
+            let mut registrations = Vec::new();
+            if f.name == "LinuxExportFuns" {
+                for name in &self.exports {
+                    let public = if name == "_throw_fn" { "throw" } else { name };
+                    registrations.push(Call { callee: "LinuxExportFun", args: vec![
+                        Arg::Symbol(format!("hcf_{name}")), Arg::Str(public.as_bytes().to_vec()),
+                    ] });
+                }
+                for (name, class, decl) in &self.glbl_exports {
+                    let prefix = if !decl.ends_with(");") { "hc_" }
+                        else if self.thunks.iter().any(|(n, _)| n == name) { "hct_" }
+                        else { "hcf_" };
+                    registrations.push(Call { callee: "LinuxExportGlbl", args: vec![
+                        Arg::Symbol(format!("{prefix}{name}")), Arg::Str(decl.as_bytes().to_vec()),
+                        Arg::Str(class.as_bytes().to_vec()), Arg::Str(name.as_bytes().to_vec()),
+                    ] });
+                }
+                for label in &self.asm_exports {
+                    registrations.push(Call { callee: "LinuxExportFun", args: vec![
+                        Arg::Symbol(label.clone()), Arg::Str(label.as_bytes().to_vec()),
+                    ] });
+                }
+            }
             let uid = self.label();
             let (data, strings) = (&mut self.data, &mut self.strings);
             let mut strs = |bytes: &[u8]| {
@@ -555,10 +579,15 @@ impl Gen {
                 writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
                 format!(".Lstr{n}")
             };
-            if let Some(c) = crate::ir::compile(f, uid, &mut strs, self.kexc) {
+            if let Some(c) = crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, &registrations) {
                 self.funcs.push_str(&c.text);
                 self.uses_print |= c.uses_print;
                 self.uses_exc |= c.uses_exc;
+                if f.name == "LinuxExportFuns" {
+                    self.exports.clear();
+                    self.glbl_exports.clear();
+                    self.asm_exports.clear();
+                }
                 return;
             }
         }
