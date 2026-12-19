@@ -25,13 +25,25 @@ I64 CatchAsm()
   return n;
 }
 
-I64 IndirectAsm()
+I64 IndirectAsm(I64 x)
 {
+  I64 n = x;
   asm {
     MOV RAX, &Five
     CALL RAX
   }
-  return 1;
+  return n + 1;
 }
 
-"%d %d\n", Caller(), CatchAsm();
+I64 StackCallAsm()
+{
+  asm {
+    PUSH RDI
+    MOV RAX, &Five
+    CALL RAX
+    POP RDI
+  }
+  return 9;
+}
+
+"%d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm();

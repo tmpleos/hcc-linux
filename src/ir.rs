@@ -307,12 +307,16 @@ fn eligible(f: &Func) -> bool {
             if mn == "syscall" && !operands.is_empty() { return false; }
             if mn == "call" {
                 has_call_or_branch = true;
-                // A direct call follows the usual register convention. Indirect calls can
-                // change the stack contract and need their own lowering.
+                // A register target uses the same call barrier as a direct symbol. Stack
+                // changes around the call are rejected below, and the allocator reserves
+                // every register named by the asm block.
+                let target = operands.to_ascii_lowercase();
+                if REGS.iter().chain(SCRATCH.iter()).any(|names| names[0] == target) {
+                    continue;
+                }
                 let mut chars = operands.chars();
                 if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                     || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') { return false; }
-                let target = operands.to_ascii_lowercase();
                 if asm_reg_index(&target).is_some()
                     || SCRATCH.iter().any(|names| names.contains(&target.as_str()))
                     || ["rsp", "rbp", "r13", "r14", "r15"].contains(&target.as_str()) { return false; }

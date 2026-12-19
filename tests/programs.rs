@@ -86,12 +86,12 @@ fn try_gotos_use_ir_when_frames_can_be_unwound() {
 }
 
 #[test]
-fn direct_calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
+fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
     for (fixture, funcs) in [
         ("asmblock", &["Main"][..]),
         ("asmdef", &["Main"][..]),
-        ("ir_asm_call", &["ClobberRdi", "CatchAsm"][..]),
+        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm"][..]),
     ] {
         let path = format!("{dir}/{fixture}.HC");
         let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
@@ -109,7 +109,7 @@ fn direct_calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
                     assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
                 }
                 if fixture == "ir_asm_call" {
-                    assert!(!ir.contains("; IndirectAsm (params"), "indirect asm call used IR: {ir}");
+                    assert!(!ir.contains("; StackCallAsm (params"), "stack-changing asm call used IR: {ir}");
                 }
             }
         }
