@@ -117,6 +117,28 @@ fn direct_calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
 }
 
 #[test]
+fn syscall_wrapper_uses_ir_with_balanced_asm_stack() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_syscall.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_syscall.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; Syscall (params"), "Syscall did not use IR: {ir}");
+            for name in ["UnbalancedAsm", "BranchAroundPop"] {
+                assert!(!ir.contains(&format!("; {name} (params")), "unsafe asm used IR: {ir}");
+            }
+        }
+    }
+}
+
+#[test]
 fn compile_errors_are_reported() {
     let f = std::env::temp_dir().join(format!("hcc-bad-{}.HC", std::process::id()));
     fs::write(&f, "\"unterminated").unwrap();

@@ -272,7 +272,7 @@ fn has_global_decl(ss: &[Stmt]) -> bool {
 
 fn eligible(f: &Func) -> bool {
     fn asm_ok(s: &str, f: &Func) -> bool {
-        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "ret", "retf", "push", "pop", "leave", "enter", "syscall", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
+        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "ret", "retf", "leave", "enter", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
         let branches = ["jmp", "jo", "jno", "js", "jns", "je", "jz", "jne", "jnz", "jb", "jnae", "jc", "jnb", "jae", "jnc", "jbe", "jna", "ja", "jnbe", "jl", "jnge", "jge", "jnl", "jle", "jng", "jg", "jnle", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopne"];
         let tokens: Vec<String> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect();
         if tokens.iter().any(|t| hard_bad.contains(&t.as_str())) || asm_frame_slots(s, f).is_none() {
@@ -284,12 +284,26 @@ fn eligible(f: &Func) -> bool {
             label.starts_with(".lasm").then_some(label)
         }).collect();
         let mut targets = Vec::new();
+        let mut pushed = Vec::new();
+        let mut stack_ops = false;
+        let mut has_call_or_branch = false;
         for line in s.lines() {
             let line = line.trim();
             if line.is_empty() || line.ends_with(':') { continue; }
             let (mn, operands) = line.split_once(char::is_whitespace).map_or((line, ""), |(m, o)| (m, o.trim()));
             let mn = mn.to_ascii_lowercase();
+            if (mn.starts_with("push") || mn.starts_with("pop")) && mn != "push" && mn != "pop" { return false; }
+            if mn == "push" || mn == "pop" {
+                // A straight-line LIFO sequence leaves the IR frame at its expected RSP.
+                stack_ops = true;
+                let reg = operands.to_ascii_lowercase();
+                if !REGS.iter().chain(SCRATCH.iter()).any(|names| names[0] == reg) { return false; }
+                if mn == "push" { pushed.push(reg); }
+                else if pushed.pop().as_deref() != Some(reg.as_str()) { return false; }
+            }
+            if mn == "syscall" && !operands.is_empty() { return false; }
             if mn == "call" {
+                has_call_or_branch = true;
                 // A direct call follows the usual register convention. Indirect calls can
                 // change the stack contract and need their own lowering.
                 let mut chars = operands.chars();
@@ -301,12 +315,14 @@ fn eligible(f: &Func) -> bool {
                     || ["rsp", "rbp", "r13", "r14", "r15"].contains(&target.as_str()) { return false; }
             }
             if branches.contains(&mn.as_str()) {
+                has_call_or_branch = true;
                 let target = operands.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
                 if !target.starts_with(".lasm") { return false; }
                 targets.push(target);
             }
         }
-        targets.iter().all(|target| labels.contains(target))
+        pushed.is_empty() && !(stack_ops && has_call_or_branch)
+            && targets.iter().all(|target| labels.contains(target))
     }
     fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }
     fn gather_convs(ss: &[Stmt], out: &mut [Option<Conv>]) {
