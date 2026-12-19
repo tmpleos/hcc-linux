@@ -347,7 +347,7 @@ fn eligible(f: &Func) -> bool {
                 Expr::FBin(..) => true,
                 Expr::Var(l) => loc_ok(l, f),
                 Expr::AddrOf(l) => matches!(l, Loc::Global(_) | Loc::Local(_) | Loc::Param(_)),
-                Expr::Bin(op, ..) => *op != BinOp::Pow,
+                Expr::Bin(..) => true,
                 Expr::Set { dest: Dest::Var { loc, .. }, .. } => loc_ok(loc, f),
                 Expr::Set { .. } => true,
                 // `visit` checks each nested expression independently, and lowering handles
@@ -727,6 +727,31 @@ impl<'a> Lower<'a> {
                 let lv = self.expr(l);
                 let lv = self.snap(lv, &[&**r]);
                 let rv = self.expr(r);
+                if *op == BinOp::Pow {
+                    // Power repeatedly changes its operands. Copy variable registers first so
+                    // the loop cannot change a local or parameter used by the source expression.
+                    let base_v = self.copy(lv);
+                    let exponent_v = self.copy(rv);
+                    let base = self.reg(base_v);
+                    let exponent = self.reg(exponent_v);
+                    let result = self.tmp();
+                    let loop_label = self.label();
+                    let skip_multiply = self.label();
+                    let done = self.label();
+                    self.push(Op::Imm(result, 1));
+                    self.push(Op::CmpJmp(Cc::Le, exponent, Val::I(0), done));
+                    self.push(Op::Label(loop_label));
+                    let bit = self.tmp();
+                    self.push(Op::Arith(AOp::And, bit, exponent, Val::I(1)));
+                    self.push(Op::CmpJmp(Cc::E, bit, Val::I(0), skip_multiply));
+                    self.push(Op::Arith(AOp::Mul, result, result, Val::R(base)));
+                    self.push(Op::Label(skip_multiply));
+                    self.push(Op::Arith(AOp::Mul, base, base, Val::R(base)));
+                    self.push(Op::Arith(AOp::Shr, exponent, exponent, Val::I(1)));
+                    self.push(Op::CmpJmp(Cc::G, exponent, Val::I(0), loop_label));
+                    self.push(Op::Label(done));
+                    return Val::R(result);
+                }
                 if let (Val::I(a), Val::I(b)) = (lv, rv)
                     && let Some(n) = fold(*op, a as i64, b as i64)
                 {
