@@ -255,6 +255,10 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
     Some(slots)
 }
 
+fn asm_has_call(s: &str) -> bool {
+    s.lines().any(|line| line.trim_start().split_whitespace().next().is_some_and(|op| op.eq_ignore_ascii_case("call")))
+}
+
 fn has_global_decl(ss: &[Stmt]) -> bool {
     ss.iter().any(|s| match s {
         Stmt::Decl { loc: Loc::Global(_), .. } => true,
@@ -268,7 +272,7 @@ fn has_global_decl(ss: &[Stmt]) -> bool {
 
 fn eligible(f: &Func) -> bool {
     fn asm_ok(s: &str, f: &Func) -> bool {
-        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "call", "ret", "retf", "push", "pop", "leave", "enter", "syscall", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
+        let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "ret", "retf", "push", "pop", "leave", "enter", "syscall", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
         let branches = ["jmp", "jo", "jno", "js", "jns", "je", "jz", "jne", "jnz", "jb", "jnae", "jc", "jnb", "jae", "jnc", "jbe", "jna", "ja", "jnbe", "jl", "jnge", "jge", "jnl", "jle", "jng", "jg", "jnle", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopne"];
         let tokens: Vec<String> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect();
         if tokens.iter().any(|t| hard_bad.contains(&t.as_str())) || asm_frame_slots(s, f).is_none() {
@@ -285,6 +289,17 @@ fn eligible(f: &Func) -> bool {
             if line.is_empty() || line.ends_with(':') { continue; }
             let (mn, operands) = line.split_once(char::is_whitespace).map_or((line, ""), |(m, o)| (m, o.trim()));
             let mn = mn.to_ascii_lowercase();
+            if mn == "call" {
+                // A direct call follows the usual register convention. Indirect calls can
+                // change the stack contract and need their own lowering.
+                let mut chars = operands.chars();
+                if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') { return false; }
+                let target = operands.to_ascii_lowercase();
+                if asm_reg_index(&target).is_some()
+                    || SCRATCH.iter().any(|names| names.contains(&target.as_str()))
+                    || ["rsp", "rbp", "r13", "r14", "r15"].contains(&target.as_str()) { return false; }
+            }
             if branches.contains(&mn.as_str()) {
                 let target = operands.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
                 if !target.starts_with(".lasm") { return false; }
@@ -1465,7 +1480,8 @@ fn alloc(ops: &[Op], nv: usize) -> Alloc {
     // Calls strictly inside an interval clobber the registers a call loses.
     let mut calls = vec![0usize; n + 1];
     for (i, o) in ops.iter().enumerate() {
-        calls[i + 1] = calls[i] + matches!(o, Op::Call { .. } | Op::CallPtr { .. } | Op::CallVar { .. } | Op::CallLabel(_)) as usize;
+        calls[i + 1] = calls[i] + (matches!(o, Op::Call { .. } | Op::CallPtr { .. } | Op::CallVar { .. } | Op::CallLabel(_))
+            || matches!(o, Op::Asm(s) if asm_has_call(s))) as usize;
     }
     let crosses: Vec<bool> = span
         .iter()
@@ -1937,7 +1953,10 @@ impl Em<'_> {
             Op::CallLabel(l) => { self.snapshot_try_regs(); let s=format!(".Lsubi{}_{}",self.uid,l); self.line(&format!("call {s}")); }
             Op::SubEntry(l) => writeln!(self.out,".Lsubi{}_{}:",self.uid,l).unwrap(),
             Op::RawRet => self.line("ret"),
-            Op::Asm(s) => self.out.push_str(s),
+            Op::Asm(s) => {
+                if asm_has_call(s) { self.snapshot_try_regs(); }
+                self.out.push_str(s);
+            }
             Op::ExcStore(v) => { self.line(&format!("mov rax, {}",self.vo(*v))); self.line("mov [rip + hc__exc_val], rax"); }
             Op::TryEnter(label) => {
                 self.line("sub rsp, 80");

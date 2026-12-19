@@ -86,6 +86,37 @@ fn try_gotos_use_ir_when_frames_can_be_unwound() {
 }
 
 #[test]
+fn direct_calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+    for (fixture, funcs) in [
+        ("asmblock", &["Main"][..]),
+        ("asmdef", &["Main"][..]),
+        ("ir_asm_call", &["ClobberRdi", "CatchAsm"][..]),
+    ] {
+        let path = format!("{dir}/{fixture}.HC");
+        let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
+        for stack_backend in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+            cmd.arg("run").arg(&path).env("HCC_IR", "1");
+            if stack_backend { cmd.env("HCC_NOIR", "1"); }
+            else { cmd.env_remove("HCC_NOIR"); }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{fixture}, stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, expected, "{fixture}, stack backend {stack_backend}");
+            if !stack_backend {
+                let ir = String::from_utf8_lossy(&out.stderr);
+                for name in funcs {
+                    assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
+                }
+                if fixture == "ir_asm_call" {
+                    assert!(!ir.contains("; IndirectAsm (params"), "indirect asm call used IR: {ir}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn compile_errors_are_reported() {
     let f = std::env::temp_dir().join(format!("hcc-bad-{}.HC", std::process::id()));
     fs::write(&f, "\"unterminated").unwrap();
