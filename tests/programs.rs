@@ -117,6 +117,28 @@ fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
 }
 
 #[test]
+fn register_asm_memory_stores_preserve_frame_aliases() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_memory_store.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_memory_store.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; StoreIntoFrame (params"), "caller did not use IR: {ir}");
+            for name in ["StorePixels", "StoreOwnFrame"] {
+                assert!(!ir.contains(&format!("; {name} (params")), "aliasing asm store used IR: {ir}");
+            }
+        }
+    }
+}
+
+#[test]
 fn syscall_wrapper_uses_ir_with_balanced_asm_stack() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_syscall.HC");
     let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_syscall.expected")).unwrap();
