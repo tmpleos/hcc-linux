@@ -134,6 +134,8 @@ enum Op {
     TryEnter(usize),
     TryExit,
     TryCatch,
+    KTryEnter(usize, usize),
+    KTryExit,
     UnwindTry(usize),
     Throw,
     MemCopy(V,V,V,usize),
@@ -458,7 +460,10 @@ fn eligible(f: &Func) -> bool {
                         let mut inside = active.to_vec();
                         inside.push(*next_try);
                         scan(body, &inside, next_try, labels, jumps);
-                        scan(handler, active, next_try, labels, jumps);
+                        *next_try += 1;
+                        let mut in_handler = active.to_vec();
+                        in_handler.push(*next_try);
+                        scan(handler, &in_handler, next_try, labels, jumps);
                     }
                     _ => {}
                 }
@@ -1184,15 +1189,29 @@ impl<'a> Lower<'a> {
             Stmt::Asm(s) => self.push(Op::Asm(s.clone())),
             Stmt::Try { body, handler } => {
                 let catch=self.label(); let end=self.label();
-                self.push(Op::TryEnter(catch));
-                self.try_depth += 1;
-                self.block(body);
-                self.try_depth -= 1;
-                self.push(Op::TryExit);
-                self.push(Op::Jmp(end));
-                self.push(Op::Label(catch));
-                self.push(Op::TryCatch);
-                self.block(handler);
+                if self.kexc {
+                    let untry=self.label();
+                    self.push(Op::KTryEnter(catch, untry));
+                    self.try_depth += 1;
+                    self.block(body);
+                    self.push(Op::Label(untry));
+                    self.push(Op::KTryExit);
+                    self.push(Op::Jmp(end));
+                    self.push(Op::Label(catch));
+                    self.block(handler);
+                    self.try_depth -= 1;
+                    self.push(Op::RawRet);
+                } else {
+                    self.push(Op::TryEnter(catch));
+                    self.try_depth += 1;
+                    self.block(body);
+                    self.try_depth -= 1;
+                    self.push(Op::TryExit);
+                    self.push(Op::Jmp(end));
+                    self.push(Op::Label(catch));
+                    self.push(Op::TryCatch);
+                    self.block(handler);
+                }
                 self.push(Op::Label(end));
             }
             Stmt::Throw(Some(e)) => {
@@ -1253,7 +1272,8 @@ fn uses(op: &Op) -> Vec<V> {
     match op {
         Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::SymAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) | Op::ArgvPtr(..) => {}
         Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet | Op::Asm(_)
-        | Op::TryEnter(_) | Op::TryExit | Op::TryCatch | Op::UnwindTry(_) | Op::Throw => {}
+        | Op::TryEnter(_) | Op::TryExit | Op::TryCatch | Op::KTryEnter(..) | Op::KTryExit
+        | Op::UnwindTry(_) | Op::Throw => {}
         Op::Mov(_, v) | Op::GStore(_, v) => val_uses(v, &mut u),
         Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) => {
             u.push(*a);
@@ -1409,7 +1429,7 @@ fn set(s: &mut [u64], i: usize) {
     s[i / 64] |= 1 << (i % 64);
 }
 
-fn alloc(ops: &[Op], nv: usize) -> Alloc {
+fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
     let n = ops.len();
     let nw = nv.div_ceil(64).max(1);
     // Basic blocks.
@@ -1537,6 +1557,7 @@ fn alloc(ops: &[Op], nv: usize) -> Alloc {
     }
     let mut active: Vec<usize> = Vec::new();
     for &v in &order {
+        if force_stack { continue; }
         let (start, end) = span[v].unwrap();
         active.retain(|&w| {
             if span[w].unwrap().1 < start {
@@ -1626,6 +1647,7 @@ struct Em<'a> {
     uid: usize,
     spill_base: usize,
     try_depth: usize,
+    kexc: bool,
 }
 
 impl Em<'_> {
@@ -1633,7 +1655,7 @@ impl Em<'_> {
         writeln!(self.out, "    {s}").unwrap();
     }
     fn snapshot_try_regs(&mut self) {
-        if self.try_depth == 0 { return; }
+        if self.try_depth == 0 || self.kexc { return; }
         for (off, reg) in [(32, "rsi"), (40, "rdi"), (48, "r10"), (56, "r11"), (64, "r12")] {
             self.line(&format!("mov qword ptr [rsp + {off}], {reg}"));
         }
@@ -2014,10 +2036,28 @@ impl Em<'_> {
                 }
                 self.line("add rsp, 80");
             }
+            Op::KTryEnter(catch, untry) => {
+                self.line(&format!("lea rax, [rip + {}]", self.label(*untry)));
+                self.line("push rax");
+                self.line(&format!("lea rax, [rip + {}]", self.label(*catch)));
+                self.line("push rax");
+                self.line("call hcf_SysTry");
+                self.try_depth += 1;
+            }
+            Op::KTryExit => {
+                self.line("call hcf_SysUntry");
+                self.try_depth = self.try_depth.saturating_sub(1);
+            }
             Op::UnwindTry(n) if *n > 0 => {
-                self.line(&format!("mov rdx, [rsp + {}]", 80 * (n - 1)));
-                self.line("mov [rip + hc__exc_top], rdx");
-                self.line(&format!("add rsp, {}", 80 * n));
+                if self.kexc {
+                    self.line("push rax");
+                    for _ in 0..*n { self.line("call hcf_SysUntry"); }
+                    self.line("pop rax");
+                } else {
+                    self.line(&format!("mov rdx, [rsp + {}]", 80 * (n - 1)));
+                    self.line("mov [rip + hc__exc_top], rdx");
+                    self.line(&format!("add rsp, {}", 80 * n));
+                }
             }
             Op::UnwindTry(_) => {}
             Op::Throw => { self.snapshot_try_regs(); self.line("jmp _throw"); }
@@ -2217,15 +2257,17 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
         })
     }
     // A global declared in a body is only lowered for the bytecode VM.
-    if !eligible(f) || has_global_decl(&f.body) || (kexc && has_try(&f.body)) {
+    if !eligible(f) || has_global_decl(&f.body) {
         return None;
     }
     let (ops, nv, local_space) = lower(f, registrations, kexc)?;
-    let a = alloc(&ops, nv);
+    // TempleOS restores the registers saved at SysTry entry before running a catch block.
+    // Keep virtual values in the frame so writes made inside the try remain visible there.
+    let a = alloc(&ops, nv, kexc && has_try(&f.body));
     if std::env::var_os("HCC_IR").is_some() {
         dump(f, &ops, &a);
     }
-    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, spill_base: local_space, try_depth: 0 };
+    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, spill_base: local_space, try_depth: 0, kexc };
     let frame = ((a.nspill + a.saved.len() + local_space) * 8 + 15) & !15;
     writeln!(em.out, "hcf_{}:", f.name).unwrap();
     em.line("push rbp");
@@ -2297,18 +2339,18 @@ fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Ve
         }}
     }
     convs(&f.body, &mut local_convs);
-    fn collect_labels(ss:&[Stmt], depth:usize, map:&mut HashMap<String,usize>, depths:&mut HashMap<String,usize>, next:&mut usize) {
+    fn collect_labels(ss:&[Stmt], depth:usize, kexc:bool, map:&mut HashMap<String,usize>, depths:&mut HashMap<String,usize>, next:&mut usize) {
         for s in ss { match s {
             Stmt::Label(n)=>{if !map.contains_key(n){*next+=1;map.insert(n.clone(),*next);depths.insert(n.clone(),depth);}}
-            Stmt::If{then,els,..}=>{collect_labels(then,depth,map,depths,next);if let Some(e)=els{collect_labels(e,depth,map,depths,next);}}
-            Stmt::While{body,step,..}=>{collect_labels(body,depth,map,depths,next);collect_labels(step,depth,map,depths,next);}
-            Stmt::DoWhile{body,..}|Stmt::Block(body)|Stmt::Switch{body,..}=>collect_labels(body,depth,map,depths,next),
-            Stmt::Try{body,handler}=>{collect_labels(body,depth+1,map,depths,next);collect_labels(handler,depth,map,depths,next);}
+            Stmt::If{then,els,..}=>{collect_labels(then,depth,kexc,map,depths,next);if let Some(e)=els{collect_labels(e,depth,kexc,map,depths,next);}}
+            Stmt::While{body,step,..}=>{collect_labels(body,depth,kexc,map,depths,next);collect_labels(step,depth,kexc,map,depths,next);}
+            Stmt::DoWhile{body,..}|Stmt::Block(body)|Stmt::Switch{body,..}=>collect_labels(body,depth,kexc,map,depths,next),
+            Stmt::Try{body,handler}=>{collect_labels(body,depth+1,kexc,map,depths,next);collect_labels(handler,depth+usize::from(kexc),kexc,map,depths,next);}
             _=>{}
         }}
     }
     let mut named_labels=HashMap::new(); let mut named_depths=HashMap::new(); let mut named_max=0;
-    collect_labels(&f.body,0,&mut named_labels,&mut named_depths,&mut named_max);
+    collect_labels(&f.body,0,kexc,&mut named_labels,&mut named_depths,&mut named_max);
     let mut l = Lower {
         f,
         ops: Vec::new(),

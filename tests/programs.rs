@@ -157,7 +157,7 @@ fn generated_exports_use_ir_and_match_stack_backend() {
 }
 
 #[test]
-fn kernel_throw_calls_use_ir_without_local_try() {
+fn kernel_exceptions_use_ir_and_match_stack_backend() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_kernel_throw.HC");
     let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_kernel_throw.expected")).unwrap();
     for stack_backend in [false, true] {
@@ -170,7 +170,7 @@ fn kernel_throw_calls_use_ir_without_local_try() {
         assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
         if !stack_backend {
             let ir = String::from_utf8_lossy(&out.stderr);
-            for name in ["Raise", "RaiseBare"] {
+            for name in ["Raise", "RaiseBare", "NormalTry", "ReturnTry", "BreakTry", "GotoTry"] {
                 assert!(ir.contains(&format!("; {name} (params")), "{name} did not use IR: {ir}");
             }
         }
