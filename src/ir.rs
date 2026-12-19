@@ -271,9 +271,20 @@ fn asm_memory_call_address(target: &str) -> bool {
     let Some(addr) = target.strip_prefix("qword ptr ").unwrap_or(target)
         .strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return false; };
     let addr: String = addr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let regs = REGS.iter().chain(SCRATCH.iter()).map(|names| names[0]).chain(["rbp"]);
-    regs.into_iter().any(|reg| {
-        let Some(rest) = addr.strip_prefix(reg) else { return false; };
+    let regs: Vec<&str> = REGS.iter().chain(SCRATCH.iter()).map(|names| names[0]).collect();
+    regs.iter().copied().chain(["rbp"]).any(|base| {
+        let Some(mut rest) = addr.strip_prefix(base) else { return false; };
+        if let Some(after_plus) = rest.strip_prefix('+') {
+            if let Some((_, after_index)) = regs.iter().filter_map(|reg| after_plus.strip_prefix(reg).map(|tail| (reg, tail)))
+                .find(|(_, tail)| tail.is_empty() || tail.starts_with('*') || tail.starts_with('+') || tail.starts_with('-')) {
+                rest = after_index;
+                if let Some(after_scale) = rest.strip_prefix('*') {
+                    let Some(scale) = after_scale.chars().next() else { return false; };
+                    if !['1', '2', '4', '8'].contains(&scale) { return false; }
+                    rest = &after_scale[1..];
+                }
+            }
+        }
         rest.is_empty() || rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))
             .is_some_and(|offset| !offset.is_empty() && offset.bytes().all(|c| c.is_ascii_digit()))
     })
@@ -305,17 +316,18 @@ fn eligible(f: &Func) -> bool {
         }).collect();
         let mut targets = Vec::new();
         let mut pushed = Vec::new();
-        let mut stack_ops = false;
-        let mut has_branch = false;
         for line in s.lines() {
             let line = line.trim();
-            if line.is_empty() || line.ends_with(':') { continue; }
+            if line.is_empty() { continue; }
+            if line.ends_with(':') {
+                if !pushed.is_empty() { return false; }
+                continue;
+            }
             let (mn, operands) = line.split_once(char::is_whitespace).map_or((line, ""), |(m, o)| (m, o.trim()));
             let mn = mn.to_ascii_lowercase();
             if (mn.starts_with("push") || mn.starts_with("pop")) && mn != "push" && mn != "pop" { return false; }
             if mn == "push" || mn == "pop" {
-                // A straight-line LIFO sequence leaves the IR frame at its expected RSP.
-                stack_ops = true;
+                // A LIFO sequence leaves the IR frame at its expected RSP.
                 let reg = operands.to_ascii_lowercase();
                 if !REGS.iter().chain(SCRATCH.iter()).any(|names| names[0] == reg) { return false; }
                 if mn == "push" { pushed.push(reg); }
@@ -342,14 +354,14 @@ fn eligible(f: &Func) -> bool {
                     || ["rsp", "rbp", "r13", "r14", "r15"].contains(&target.as_str()) { return false; }
             }
             if branches.contains(&mn.as_str()) {
-                has_branch = true;
+                // Branches can skip a balanced sequence, but cannot enter or leave one.
+                if !pushed.is_empty() { return false; }
                 let target = operands.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
                 if !target.starts_with(".lasm") { return false; }
                 targets.push(target);
             }
         }
-        pushed.is_empty() && !(stack_ops && has_branch)
-            && targets.iter().all(|target| labels.contains(target))
+        pushed.is_empty() && targets.iter().all(|target| labels.contains(target))
     }
     fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }
     fn gather_convs(ss: &[Stmt], out: &mut [Option<Conv>]) {

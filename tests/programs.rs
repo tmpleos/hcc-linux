@@ -91,7 +91,7 @@ fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
     for (fixture, funcs) in [
         ("asmblock", &["Main"][..]),
         ("asmdef", &["Main"][..]),
-        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm", "StackCallAsm", "MemoryCallAsm", "FrameMemoryCall", "OffsetMemoryCall", "SeparatedStackCall", "PreservedStackCall", "StackThrowAsm"][..]),
+        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm", "StackCallAsm", "MemoryCallAsm", "FrameMemoryCall", "OffsetMemoryCall", "SeparatedStackCall", "PreservedStackCall", "StackThrowAsm", "IndexedMemoryCall", "BranchAroundStackCall"][..]),
     ] {
         let path = format!("{dir}/{fixture}.HC");
         let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
@@ -107,6 +107,9 @@ fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
                 let ir = String::from_utf8_lossy(&out.stderr);
                 for name in funcs {
                     assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
+                }
+                if fixture == "ir_asm_call" {
+                    assert!(!ir.contains("; BranchInsideStackCall (params"), "branch through an active push used IR: {ir}");
                 }
             }
         }

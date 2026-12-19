@@ -112,4 +112,50 @@ I64 StackThrowAsm()
   return n;
 }
 
-"%d %d %d %d %d %d %d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm(), MemoryCallAsm(7), FrameMemoryCall(7), OffsetMemoryCall(7), SeparatedStackCall(), PreservedStackCall(), StackThrowAsm();
+I64 IndexedMemoryCall(I64 *table, I64 index)
+{
+  asm {
+    MOV RAX, [rbp+16]
+    MOV RCX, [rbp+24]
+    CALL [rax+rcx*8]
+  }
+  return index + 5;
+}
+
+I64 CallTable()
+{
+  I64 table[2];
+  table[0] = &Five;
+  table[1] = &Five;
+  return IndexedMemoryCall(table, 1);
+}
+
+I64 BranchAroundStackCall(I64 n)
+{
+  I64 reg R12 value = n;
+  asm {
+    CMP R12, 0
+    JZ @@01
+    PUSH RDI
+    CALL &Five
+    POP RDI
+@@01:
+  }
+  return value + 1;
+}
+
+I64 BranchInsideStackCall()
+{
+  asm {
+    PUSH RDI
+    MOV RAX, 0
+    CMP RAX, 0
+    JZ @@01
+    CALL &Five
+@@01:
+    POP RDI
+  }
+  return 8;
+}
+
+"%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm(), MemoryCallAsm(7), FrameMemoryCall(7), OffsetMemoryCall(7), SeparatedStackCall(), PreservedStackCall(), StackThrowAsm(), CallTable(), BranchAroundStackCall(0), BranchAroundStackCall(2), BranchInsideStackCall();
