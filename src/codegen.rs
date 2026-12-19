@@ -543,6 +543,40 @@ impl Gen {
         }
     }
 
+    /// Whether a global declaration is the asm's own data (a header's `U8 INT_WAKE[8];` for
+    /// `INT_WAKE::`, or `_extern SYM T name;`): it gets no storage and nothing to zero.
+    fn global_is_asm_data(&self, sym: &str, no_init: bool) -> Option<Result<(), String>> {
+        let label = format!(".globl {sym}\n{sym}:\n");
+        if no_init && self.asm_text.iter().any(|a| a.contains(&label)) {
+            return Some(Ok(()));
+        }
+        let defined = |l: &str| {
+            let def = format!(".globl {l}\n{l}:\n");
+            self.asm_text.iter().any(|a| a.contains(&def))
+        };
+        if no_init && let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && defined(l)) {
+            return Some(Err(l.clone()));
+        }
+        None
+    }
+
+    /// Emits a global's storage. Returns false when the declaration is asm data and needs no zeroing.
+    fn global_storage(&mut self, sym: &String, no_init: bool, slots: usize) -> bool {
+        match self.global_is_asm_data(sym, no_init) {
+            Some(Ok(())) => { self.asm_globals.push(sym.clone()); return false; }
+            Some(Err(l)) => { self.asm_aliases.push((l, sym.clone())); return false; }
+            None => {}
+        }
+        for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
+            writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
+        }
+        if self.asm_addrs.contains(sym) {
+            writeln!(self.bss, "hcf_{sym}:").unwrap();
+        }
+        writeln!(self.bss, "hc_{sym}: .zero {}", 8 * slots).unwrap();
+        true
+    }
+
     fn func(&mut self, f: &Func) {
         // Functions the register-allocating IR handles skip the stack machine (HCC_NOIR=1 turns it off).
         if std::env::var_os("HCC_NOIR").is_none() {
@@ -570,6 +604,10 @@ impl Gen {
                     ] });
                 }
             }
+            let mut globals = Vec::new();
+            crate::ir::global_decls(&f.body, &mut globals);
+            // A declaration that names the asm's own data has no zeroing store to lower.
+            let asm_data = globals.iter().any(|(sym, init, _)| self.global_is_asm_data(sym, !init).is_some());
             let uid = self.label();
             let (data, strings) = (&mut self.data, &mut self.strings);
             let mut strs = |bytes: &[u8]| {
@@ -579,7 +617,12 @@ impl Gen {
                 writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
                 format!(".Lstr{n}")
             };
-            if let Some(c) = crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, &registrations) {
+            let compiled = if asm_data { None }
+                else { crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, &registrations) };
+            if let Some(c) = compiled {
+                for (sym, init, slots) in &globals {
+                    self.global_storage(sym, !init, *slots);
+                }
                 self.funcs.push_str(&c.text);
                 self.uses_print |= c.uses_print;
                 self.uses_exc |= c.uses_exc;
@@ -783,32 +826,9 @@ impl Gen {
             }
             Stmt::Decl { loc, init, slots, conv } => {
                 if let Loc::Global(sym) = loc {
-                    // A header's declaration of an asm label (`U8 INT_WAKE[8];` for `INT_WAKE::`):
-                    // the name is the label, so no storage and nothing to zero.
-                    let label = format!(".globl {sym}\n{sym}:\n");
-                    if init.is_none() && self.asm_text.iter().any(|a| a.contains(&label)) {
-                        self.asm_globals.push(sym.clone());
+                    if !self.global_storage(sym, init.is_none(), *slots) {
                         return;
                     }
-                    // `_extern SYM T name;` where asm defines SYM (`CMP_TEMPLATES::`): the variable
-                    // is the asm's data.
-                    let defined = |l: &str| {
-                        let def = format!(".globl {l}\n{l}:\n");
-                        self.asm_text.iter().any(|a| a.contains(&def))
-                    };
-                    if init.is_none()
-                        && let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && defined(l))
-                    {
-                        self.asm_aliases.push((l.clone(), sym.clone()));
-                        return;
-                    }
-                    for (label, _) in self.var_labels.iter().filter(|(_, g)| g == sym) {
-                        writeln!(self.bss, ".globl {label}\n{label}:").unwrap();
-                    }
-                    if self.asm_addrs.contains(sym) {
-                        writeln!(self.bss, "hcf_{sym}:").unwrap();
-                    }
-                    writeln!(self.bss, "hc_{sym}: .zero {}", 8 * slots).unwrap();
                 }
                 let a = Self::addr(loc);
                 if *slots > 1 {
