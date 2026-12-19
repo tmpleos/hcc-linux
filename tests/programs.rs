@@ -131,9 +131,28 @@ fn register_asm_memory_stores_preserve_frame_aliases() {
         if !stack_backend {
             let ir = String::from_utf8_lossy(&out.stderr);
             assert!(ir.contains("; StoreIntoFrame (params"), "caller did not use IR: {ir}");
-            for name in ["StorePixels", "StoreOwnFrame"] {
-                assert!(!ir.contains(&format!("; {name} (params")), "aliasing asm store used IR: {ir}");
+            for name in ["StorePixels", "StoreOwnFrame", "ExchangeSecondOperand"] {
+                assert!(ir.contains(&format!("; {name} (params")), "{name} did not use IR: {ir}");
             }
+        }
+    }
+}
+
+#[test]
+fn x87_asm_memory_store_uses_ir_and_matches_stack_backend() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_x87_store.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_x87_store.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path);
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR").env("HCC_IR", "1"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; RoundTrip (params"), "RoundTrip did not use IR: {ir}");
         }
     }
 }

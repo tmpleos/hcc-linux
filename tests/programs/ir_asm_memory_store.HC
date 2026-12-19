@@ -1,5 +1,4 @@
-// GrUpdateTextBG writes through register-bound pointers. Keep these functions on the
-// stack path until the IR models writes that can alias its frame slots.
+// GrUpdateTextBG-style stores through register-bound pointers can alias frame slots.
 I64 StorePixels(I64 *base, I64 stride, I64 color)
 {
   I64 reg RSI *dst=base, reg R12 step=stride, reg R13 c=color;
@@ -19,6 +18,14 @@ I64 StoreOwnFrame()
   return x;
 }
 
+I64 ExchangeSecondOperand()
+{
+  I64 x=3;
+  I64 reg RSI *dst=&x, reg R13 c=9;
+  asm { XCHG R13,U64 [RSI] }
+  return x;
+}
+
 I64 StoreIntoFrame()
 {
   I64 slots[3];
@@ -29,4 +36,4 @@ I64 StoreIntoFrame()
   return result+slots[0]+slots[1]+slots[2];
 }
 
-"%d %d\n",StoreIntoFrame(),StoreOwnFrame();
+"%d %d %d\n",StoreIntoFrame(),StoreOwnFrame(),ExchangeSecondOperand();

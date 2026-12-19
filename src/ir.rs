@@ -244,10 +244,13 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
                 if i >= f.params { return None; }
                 slots.push(f.slots + i);
             }
-        } else if !(line_prefix == "call" || line_prefix == "call qword ptr")
-            || !rest[close + 1..].split('\n').next().unwrap_or("").trim().is_empty()
-            || !asm_memory_call_address(&format!("[{addr}]")) {
-            return None;
+        } else {
+            let end = rest[close + 1..].split('\n').next().unwrap_or("").trim();
+            let call_target = line_prefix == "call" || line_prefix == "call qword ptr";
+            if !asm_memory_call_address(&format!("[{addr}]"))
+                || (call_target && !end.is_empty()) {
+                return None;
+            }
         }
         rest = &rest[close + 1..];
     }
@@ -261,6 +264,44 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
     slots.sort_unstable();
     slots.dedup();
     Some(slots)
+}
+
+/// A memory destination in inline asm may point at any local or parameter. Those variables are
+/// therefore kept in their frame slots and loaded from memory at each read.
+fn asm_memory_effect(mn: &str, operands: &str) -> Option<bool> {
+    let mn = mn.to_ascii_lowercase();
+    let (first, second) = operands.split_once(',').unwrap_or((operands, ""));
+    let first = first.trim();
+    Some(match mn.as_str() {
+        // Integer and scalar instructions with a memory destination.
+        "mov" | "movabs" | "add" | "adc" | "sub" | "sbb" | "and" | "or" | "xor"
+        | "inc" | "dec" | "neg" | "not" | "shl" | "sal" | "shr" | "sar" | "rol"
+        | "ror" | "rcl" | "rcr" | "xadd" | "bts" | "btr" | "btc" => first.contains('['),
+        "xchg" => first.contains('[') || second.contains('['),
+        "pop" => first.contains('['),
+        // These forms write a register destination, or only read their memory operand.
+        "movzx" | "movsx" | "movsxd" | "lea" | "imul" | "cmp" | "test" | "call"
+        | "push" | "jmp" | "bt" | "div" | "idiv" => false,
+        // Condition-set instructions only accept a byte destination.
+        "seta" | "setae" | "setb" | "setbe" | "sete" | "setg" | "setge" | "setl"
+        | "setle" | "setne" | "setno" | "setnp" | "setns" | "seto" | "setp" | "sets" => true,
+        // x87 stores modify memory; loads, comparisons and arithmetic read it.
+        "fst" | "fstp" | "fist" | "fistp" | "fisttp" | "fstcw" | "fnstcw" | "fstsw"
+        | "fnstsw" | "fxsave" => first.contains('['),
+        "fld" | "fild" | "fcom" | "fcomp" | "fldcw" | "fxrstor"
+        | "fadd" | "fmul" | "fsub" | "fsubr" | "fdiv" | "fdivr" => false,
+        _ if mn.starts_with("cmov") => false,
+        _ => return None,
+    })
+}
+
+fn asm_writes_memory(s: &str) -> bool {
+    s.lines().any(|line| {
+        let line = line.trim();
+        let Some((mn, operands)) = line.split_once(char::is_whitespace) else { return false; };
+        if !operands.contains('[') { return false; }
+        asm_memory_effect(mn, operands).unwrap_or(false)
+    })
 }
 
 fn asm_has_call(s: &str) -> bool {
@@ -325,6 +366,9 @@ fn eligible(f: &Func) -> bool {
             }
             let (mn, operands) = line.split_once(char::is_whitespace).map_or((line, ""), |(m, o)| (m, o.trim()));
             let mn = mn.to_ascii_lowercase();
+            if operands.contains('[') && asm_memory_effect(&mn, operands).is_none() {
+                return false;
+            }
             if (mn.starts_with("push") || mn.starts_with("pop")) && mn != "push" && mn != "pop" { return false; }
             if mn == "push" || mn == "pop" {
                 // A LIFO sequence leaves the IR frame at its expected RSP.
@@ -2356,7 +2400,12 @@ fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Ve
                 Stmt::Try { body, handler } => { scan_stmts(body, addressed, param_base, f); scan_stmts(handler, addressed, param_base, f); }
                 Stmt::Return(Some(e)) | Stmt::Expr(e) => scan_expr(e,addressed,param_base),
                 Stmt::Print(ps) => for p in ps { match p { Piece::Int(e,_)|Piece::Str(e,_)|Piece::Char(e,_)|Piece::Float(e,_,_)=>scan_expr(e,addressed,param_base), Piece::Lit(_)=>{} } },
-                Stmt::Asm(text) => if let Some(slots) = asm_frame_slots(text, f) { for slot in slots { if slot < addressed.len() { addressed[slot] = true; } } },
+                Stmt::Asm(text) => {
+                    if let Some(slots) = asm_frame_slots(text, f) {
+                        for slot in slots { if slot < addressed.len() { addressed[slot] = true; } }
+                    }
+                    if asm_writes_memory(text) { addressed.fill(true); }
+                }
                 _ => {}
             }
         }
@@ -2470,6 +2519,16 @@ fn dump(f: &Func, ops: &[Op], a: &Alloc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asm_memory_effects_cover_both_exchange_operands_and_read_only_forms() {
+        assert_eq!(asm_memory_effect("XCHG", "R13,U64 [RSI]"), Some(true));
+        assert_eq!(asm_memory_effect("XCHG", "U64 [RSI],R13"), Some(true));
+        assert_eq!(asm_memory_effect("CMOVNZ", "RAX,U64 [RSI]"), Some(false));
+        assert_eq!(asm_memory_effect("FADD", "U64 [RAX]"), Some(false));
+        assert_eq!(asm_memory_effect("BT", "U64 [RAX],3"), Some(false));
+        assert_eq!(asm_memory_effect("UNKNOWN", "U64 [RAX]"), None);
+    }
 
     #[test]
     fn unsigned_local_in_try_uses_unsigned_switch_comparisons() {
