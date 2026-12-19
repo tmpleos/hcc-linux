@@ -46,4 +46,15 @@ I64 StackCallAsm()
   return 9;
 }
 
-"%d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm();
+I64 MemoryCallAsm(I64 x)
+{
+  I64 n = x;
+  I64 fp = &Five;
+  asm {
+    LEA RAX, [rbp-16]
+    CALL [RAX]
+  }
+  return n + 2;
+}
+
+"%d %d %d %d %d\n", Caller(), CatchAsm(), IndirectAsm(6), StackCallAsm(), MemoryCallAsm(7);

@@ -91,7 +91,7 @@ fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
     for (fixture, funcs) in [
         ("asmblock", &["Main"][..]),
         ("asmdef", &["Main"][..]),
-        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm"][..]),
+        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm", "MemoryCallAsm"][..]),
     ] {
         let path = format!("{dir}/{fixture}.HC");
         let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();

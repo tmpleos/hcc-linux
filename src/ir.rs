@@ -219,6 +219,7 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
     let mut saw_rbp = false;
     let mut outside = String::new();
     while let Some(open) = rest.find('[') {
+        let line_prefix = lower[..lower.len() - rest.len() + open].rsplit('\n').next().unwrap_or("").trim();
         outside.push_str(&rest[..open]);
         rest = &rest[open + 1..];
         let close = rest.find(']')?;
@@ -243,6 +244,10 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
                 if i >= f.params { return None; }
                 slots.push(f.slots + i);
             }
+        } else if !(line_prefix == "call" || line_prefix == "call qword ptr")
+            || !rest[close + 1..].split('\n').next().unwrap_or("").trim().is_empty()
+            || asm_memory_call_reg(&format!("[{addr}]")).is_none() {
+            return None;
         }
         rest = &rest[close + 1..];
     }
@@ -260,6 +265,13 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
 
 fn asm_has_call(s: &str) -> bool {
     s.lines().any(|line| line.trim_start().split_whitespace().next().is_some_and(|op| op.eq_ignore_ascii_case("call")))
+}
+
+fn asm_memory_call_reg(target: &str) -> Option<&str> {
+    let addr = target.strip_prefix("qword ptr ").unwrap_or(target)
+        .strip_prefix('[')?.strip_suffix(']')?;
+    REGS.iter().chain(SCRATCH.iter()).map(|names| names[0])
+        .find(|&reg| reg == addr)
 }
 
 fn has_global_decl(ss: &[Stmt]) -> bool {
@@ -311,6 +323,9 @@ fn eligible(f: &Func) -> bool {
                 // changes around the call are rejected below, and the allocator reserves
                 // every register named by the asm block.
                 let target = operands.to_ascii_lowercase();
+                if asm_memory_call_reg(&target).is_some() {
+                    continue;
+                }
                 if REGS.iter().chain(SCRATCH.iter()).any(|names| names[0] == target) {
                     continue;
                 }
