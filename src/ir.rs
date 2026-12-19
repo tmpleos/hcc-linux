@@ -402,28 +402,45 @@ fn eligible(f: &Func) -> bool {
             _ => false,
         }
     }
-    fn contains_try(ss: &[Stmt]) -> bool {
-        ss.iter().any(|s| match s {
-            Stmt::Try { .. } => true,
-            Stmt::If { then, els, .. } => contains_try(then) || els.as_ref().is_some_and(|b| contains_try(b)),
-            Stmt::While { body, step, .. } => contains_try(body) || contains_try(step),
-            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => contains_try(body),
-            _ => false,
-        })
-    }
-    fn contains_goto(ss: &[Stmt]) -> bool {
-        ss.iter().any(|s| match s {
-            Stmt::Goto(_) | Stmt::Label(_) => true,
-            Stmt::If { then, els, .. } => contains_goto(then) || els.as_ref().is_some_and(|b| contains_goto(b)),
-            Stmt::While { body, step, .. } => contains_goto(body) || contains_goto(step),
-            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => contains_goto(body),
-            Stmt::Try { body, handler } => contains_goto(body) || contains_goto(handler),
-            _ => false,
-        })
+    fn gotos_stay_in_try(ss: &[Stmt]) -> bool {
+        // A jump may leave active try frames, but cannot enter a new one.
+        // Depth alone would allow jumps between unrelated try bodies.
+        fn scan(ss: &[Stmt], active: &[usize], next_try: &mut usize,
+                labels: &mut HashMap<String, Vec<usize>>, jumps: &mut Vec<(String, Vec<usize>)>) {
+            for s in ss {
+                match s {
+                    Stmt::Label(name) => { labels.insert(name.clone(), active.to_vec()); }
+                    Stmt::Goto(name) => jumps.push((name.clone(), active.to_vec())),
+                    Stmt::If { then, els, .. } => {
+                        scan(then, active, next_try, labels, jumps);
+                        if let Some(els) = els { scan(els, active, next_try, labels, jumps); }
+                    }
+                    Stmt::While { body, step, .. } => {
+                        scan(body, active, next_try, labels, jumps);
+                        scan(step, active, next_try, labels, jumps);
+                    }
+                    Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } =>
+                        scan(body, active, next_try, labels, jumps),
+                    Stmt::Try { body, handler } => {
+                        *next_try += 1;
+                        let mut inside = active.to_vec();
+                        inside.push(*next_try);
+                        scan(body, &inside, next_try, labels, jumps);
+                        scan(handler, active, next_try, labels, jumps);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut labels = HashMap::new();
+        let mut jumps = Vec::new();
+        let mut next_try = 0;
+        scan(ss, &[], &mut next_try, &mut labels, &mut jumps);
+        jumps.iter().all(|(name, active)| labels.get(name).is_some_and(|target| active.starts_with(target)))
     }
     f.name != "LinuxExportFuns"
         && f.param_convs.len() >= f.params
-        && !(contains_try(&f.body) && contains_goto(&f.body))
+        && gotos_stay_in_try(&f.body)
         && stmts(&f.body, f, &local_convs)
 }
 
@@ -443,6 +460,7 @@ struct Lower<'a> {
     breaks: Vec<(usize, usize)>,
     switches: Vec<(usize, usize, Option<usize>, Vec<usize>)>,
     named_labels: HashMap<String, usize>,
+    named_depths: HashMap<String, usize>,
     try_depth: usize,
     params_used: Vec<bool>,
     local_convs: Vec<Conv>,
@@ -1149,7 +1167,12 @@ impl<'a> Lower<'a> {
                 let v=self.expr(e); self.push(Op::ExcStore(v)); self.push(Op::Throw);
             }
             Stmt::Throw(None) => self.push(Op::Throw),
-            Stmt::Goto(name) => { if let Some(&l)=self.named_labels.get(name) { self.push(Op::Jmp(l)); } else { self.ok=false; } }
+            Stmt::Goto(name) => {
+                if let (Some(&l), Some(&depth)) = (self.named_labels.get(name), self.named_depths.get(name)) {
+                    if self.try_depth > depth { self.push(Op::UnwindTry(self.try_depth - depth)); }
+                    self.push(Op::Jmp(l));
+                } else { self.ok=false; }
+            }
             Stmt::Label(name) => { if let Some(&l)=self.named_labels.get(name) { self.push(Op::Label(l)); } else { self.ok=false; } }
             _ => self.ok = false,
         }
@@ -2206,16 +2229,18 @@ fn lower(f: &Func) -> Option<(Vec<Op>, usize, usize)> {
         }}
     }
     convs(&f.body, &mut local_convs);
-    fn collect_labels(ss:&[Stmt], map:&mut HashMap<String,usize>, next:&mut usize) {
+    fn collect_labels(ss:&[Stmt], depth:usize, map:&mut HashMap<String,usize>, depths:&mut HashMap<String,usize>, next:&mut usize) {
         for s in ss { match s {
-            Stmt::Label(n)=>{if !map.contains_key(n){*next+=1;map.insert(n.clone(),*next);}}
-            Stmt::If{then,els,..}=>{collect_labels(then,map,next);if let Some(e)=els{collect_labels(e,map,next);}}
-            Stmt::While{body,step,..}=>{collect_labels(body,map,next);collect_labels(step,map,next);}
-            Stmt::DoWhile{body,..}|Stmt::Block(body)|Stmt::Switch{body,..}=>collect_labels(body,map,next),
+            Stmt::Label(n)=>{if !map.contains_key(n){*next+=1;map.insert(n.clone(),*next);depths.insert(n.clone(),depth);}}
+            Stmt::If{then,els,..}=>{collect_labels(then,depth,map,depths,next);if let Some(e)=els{collect_labels(e,depth,map,depths,next);}}
+            Stmt::While{body,step,..}=>{collect_labels(body,depth,map,depths,next);collect_labels(step,depth,map,depths,next);}
+            Stmt::DoWhile{body,..}|Stmt::Block(body)|Stmt::Switch{body,..}=>collect_labels(body,depth,map,depths,next),
+            Stmt::Try{body,handler}=>{collect_labels(body,depth+1,map,depths,next);collect_labels(handler,depth,map,depths,next);}
             _=>{}
         }}
     }
-    let mut named_labels=HashMap::new(); let mut named_max=0; collect_labels(&f.body,&mut named_labels,&mut named_max);
+    let mut named_labels=HashMap::new(); let mut named_depths=HashMap::new(); let mut named_max=0;
+    collect_labels(&f.body,0,&mut named_labels,&mut named_depths,&mut named_max);
     let mut l = Lower {
         f,
         ops: Vec::new(),
@@ -2226,6 +2251,7 @@ fn lower(f: &Func) -> Option<(Vec<Op>, usize, usize)> {
         breaks: Vec::new(),
         switches: Vec::new(),
         named_labels,
+        named_depths,
         try_depth: 0,
         params_used: vec![false; f.params],
         local_convs,

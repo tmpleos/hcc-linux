@@ -11,7 +11,7 @@
 //! ones pushed, all popped by the caller. The result comes back in rax. A callee may clobber
 //! rax, rbx, rcx, rdx, r8 and r9 and keeps rsi, rdi and r10-r15, which TempleOS code holds
 //! variables in. Stack alignment is not maintained, as nothing here calls into libc.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use crate::ast::{BinOp, CSig, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
 use std::fmt::Write;
 
@@ -265,6 +265,7 @@ struct Gen {
     switches: Vec<(usize, usize)>,
     /// Number of enclosing `try` frames now, and when each entry of `loops` was entered.
     try_depth: usize,
+    goto_depths: HashMap<String, usize>,
     loop_tries: Vec<usize>,
     uses_exc: bool,
     /// The program defines TempleOS's `SysTry`, `SysUntry` and `throw` (Kernel/KExcept.HC): `try`
@@ -293,6 +294,29 @@ struct Gen {
     asm_globals: Vec<String>,
 }
 
+fn collect_goto_depths(stmts: &[Stmt], depth: usize, kexc: bool, out: &mut HashMap<String, usize>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Label(name) => { out.insert(name.clone(), depth); }
+            Stmt::If { then, els, .. } => {
+                collect_goto_depths(then, depth, kexc, out);
+                if let Some(els) = els { collect_goto_depths(els, depth, kexc, out); }
+            }
+            Stmt::While { body, step, .. } => {
+                collect_goto_depths(body, depth, kexc, out);
+                collect_goto_depths(step, depth, kexc, out);
+            }
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } =>
+                collect_goto_depths(body, depth, kexc, out),
+            Stmt::Try { body, handler } => {
+                collect_goto_depths(body, depth + 1, kexc, out);
+                collect_goto_depths(handler, depth + usize::from(kexc), kexc, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn generate(prog: &Program) -> String {
     generate_with(prog, None)
 }
@@ -310,6 +334,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
         loops: Vec::new(),
         switches: Vec::new(),
         try_depth: 0,
+        goto_depths: HashMap::new(),
         loop_tries: Vec::new(),
         uses_exc: false,
         kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| prog.funcs.iter().any(|f| f.name == *n)),
@@ -565,6 +590,8 @@ impl Gen {
             self.emit("mov [rbp - 8], rax");
         }
         self.try_depth = 0;
+        self.goto_depths.clear();
+        collect_goto_depths(&f.body, 0, self.kexc, &mut self.goto_depths);
         if f.name == "LinuxExportFuns" {
             for name in std::mem::take(&mut self.exports) {
                 // Run-time compiled code knows the kernel's `throw()` by its own name.
@@ -813,7 +840,12 @@ impl Gen {
                 self.loop_tries.pop();
                 self.place("end", r);
             }
-            Stmt::Goto(name) => self.emit(&format!("jmp .Lgt_{name}")),
+            Stmt::Goto(name) => {
+                if let Some(&depth) = self.goto_depths.get(name) {
+                    if self.try_depth > depth { self.unwind(self.try_depth - depth); }
+                }
+                self.emit(&format!("jmp .Lgt_{name}"));
+            }
             Stmt::Label(name) => writeln!(self.text, ".Lgt_{name}:").unwrap(),
             Stmt::Break => {
                 let (n, _) = *self.loops.last().unwrap();
