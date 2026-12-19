@@ -82,7 +82,7 @@ fn function(f: &Func, out: &mut String, wanted: &mut BTreeSet<String>) -> Result
     let (ops, regs, slots) = Some(f)
         // Native codegen supplies registrations that the text VM cannot represent yet.
         .filter(|f| f.name != "LinuxExportFuns" && eligible(f))
-        .and_then(|f| lower(f, &[]))
+        .and_then(|f| lower(f, &[], false))
         .ok_or_else(|| format!("vm: `{}` uses something the IR does not handle", f.name))?;
     writeln!(out, "fn {} {} {regs} {slots}", f.name, f.params).unwrap();
     for o in &ops {

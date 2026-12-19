@@ -157,6 +157,27 @@ fn generated_exports_use_ir_and_match_stack_backend() {
 }
 
 #[test]
+fn kernel_throw_calls_use_ir_without_local_try() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_kernel_throw.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_kernel_throw.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            for name in ["Raise", "RaiseBare"] {
+                assert!(ir.contains(&format!("; {name} (params")), "{name} did not use IR: {ir}");
+            }
+        }
+    }
+}
+
+#[test]
 fn compile_errors_are_reported() {
     let f = std::env::temp_dir().join(format!("hcc-bad-{}.HC", std::process::id()));
     fs::write(&f, "\"unterminated").unwrap();

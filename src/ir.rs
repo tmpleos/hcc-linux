@@ -493,6 +493,7 @@ struct Lower<'a> {
     named_labels: HashMap<String, usize>,
     named_depths: HashMap<String, usize>,
     try_depth: usize,
+    kexc: bool,
     params_used: Vec<bool>,
     local_convs: Vec<Conv>,
     addressed: Vec<bool>,
@@ -1195,9 +1196,18 @@ impl<'a> Lower<'a> {
                 self.push(Op::Label(end));
             }
             Stmt::Throw(Some(e)) => {
-                let v=self.expr(e); self.push(Op::ExcStore(v)); self.push(Op::Throw);
+                let v=self.expr(e);
+                if self.kexc {
+                    self.push(Op::Call { d: None, name: "_throw_fn".into(), args: vec![Val::I(1), v], pops: true });
+                } else {
+                    self.push(Op::ExcStore(v)); self.push(Op::Throw);
+                }
             }
-            Stmt::Throw(None) => self.push(Op::Throw),
+            Stmt::Throw(None) => {
+                if self.kexc {
+                    self.push(Op::Call { d: None, name: "_throw_fn".into(), args: vec![Val::I(1), Val::I(0)], pops: true });
+                } else { self.push(Op::Throw); }
+            }
             Stmt::Goto(name) => {
                 if let (Some(&l), Some(&depth)) = (self.named_labels.get(name), self.named_depths.get(name)) {
                     if self.try_depth > depth { self.push(Op::UnwindTry(self.try_depth - depth)); }
@@ -2197,20 +2207,20 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc
 
 pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String,
                                          kexc: bool, registrations: &[RegistrationCall]) -> Option<Compiled> {
-    fn has_exception(ss: &[Stmt]) -> bool {
+    fn has_try(ss: &[Stmt]) -> bool {
         ss.iter().any(|s| match s {
-            Stmt::Try { .. } | Stmt::Throw(_) => true,
-            Stmt::If { then, els, .. } => has_exception(then) || els.as_ref().is_some_and(|b| has_exception(b)),
-            Stmt::While { body, step, .. } => has_exception(body) || has_exception(step),
-            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => has_exception(body),
+            Stmt::Try { .. } => true,
+            Stmt::If { then, els, .. } => has_try(then) || els.as_ref().is_some_and(|b| has_try(b)),
+            Stmt::While { body, step, .. } => has_try(body) || has_try(step),
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => has_try(body),
             _ => false,
         })
     }
     // A global declared in a body is only lowered for the bytecode VM.
-    if !eligible(f) || has_global_decl(&f.body) || (kexc && has_exception(&f.body)) {
+    if !eligible(f) || has_global_decl(&f.body) || (kexc && has_try(&f.body)) {
         return None;
     }
-    let (ops, nv, local_space) = lower(f, registrations)?;
+    let (ops, nv, local_space) = lower(f, registrations, kexc)?;
     let a = alloc(&ops, nv);
     if std::env::var_os("HCC_IR").is_some() {
         dump(f, &ops, &a);
@@ -2252,7 +2262,7 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
 
 /// AST to IR, shared by the x86 and bytecode backends: the ops, the number of virtual
 /// registers and the number of 8-byte local slots.
-fn lower(f: &Func, registrations: &[RegistrationCall]) -> Option<(Vec<Op>, usize, usize)> {
+fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Vec<Op>, usize, usize)> {
     let nvars = (f.slots + f.params) as u32;
     fn scan_expr(e: &Expr, addressed: &mut [bool], param_base: usize) {
         visit(e, &mut |x| match x { Expr::AddrOf(Loc::Local(n)) if *n < param_base=>addressed[*n]=true, Expr::AddrOf(Loc::Param(n)) if param_base+*n < addressed.len()=>addressed[param_base+*n]=true, _=>{} });
@@ -2311,6 +2321,7 @@ fn lower(f: &Func, registrations: &[RegistrationCall]) -> Option<(Vec<Op>, usize
         named_labels,
         named_depths,
         try_depth: 0,
+        kexc,
         params_used: vec![false; f.params],
         local_convs,
         addressed,
@@ -2399,7 +2410,7 @@ mod tests {
             }],
             slots: 1,
         };
-        let (ops, _, _) = lower(&f, &[]).unwrap();
+        let (ops, _, _) = lower(&f, &[], false).unwrap();
         assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::B, ..))));
         assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::Be, ..))));
     }
