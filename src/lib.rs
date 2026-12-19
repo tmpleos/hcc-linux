@@ -41,6 +41,16 @@ pub fn compile_files_to_asm(
     Ok((codegen::generate(&prog), notes))
 }
 
+/// HolyC source -> bytecode for the VM in the s&box game (format: `ir/bytecode.rs`).
+pub fn compile_to_bytecode(src: &[u8], base: Option<&std::path::Path>) -> Result<String, error::Error> {
+    let mut map = error::SourceMap::default();
+    let mut tokens = lexer::lex_files(&[("", src)], base, &mut map)?;
+    let mut all = prelude::needed(&tokens)?;
+    all.append(&mut tokens);
+    let prog = parser::parse(&all)?;
+    ir::bytecode::generate(&prog).map_err(|m| error::Error::new(0, 0, m))
+}
+
 /// Several files compiled as one shared library. Exported are the functions the files
 /// themselves define with a body; top-level code runs when the library is loaded.
 pub fn compile_files_to_so(

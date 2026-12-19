@@ -19,6 +19,8 @@ use crate::ast::{BinOp, Conv, Dest, Expr, FOp, Func, Loc, Piece, Spec, Stmt};
 use std::collections::HashMap;
 use std::fmt::Write;
 
+pub mod bytecode;
+
 type V = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -253,6 +255,17 @@ fn asm_frame_slots(s: &str, f: &Func) -> Option<Vec<usize>> {
     Some(slots)
 }
 
+fn has_global_decl(ss: &[Stmt]) -> bool {
+    ss.iter().any(|s| match s {
+        Stmt::Decl { loc: Loc::Global(_), .. } => true,
+        Stmt::If { then, els, .. } => has_global_decl(then) || els.as_ref().is_some_and(|b| has_global_decl(b)),
+        Stmt::While { body, step, .. } => has_global_decl(body) || has_global_decl(step),
+        Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => has_global_decl(body),
+        Stmt::Try { body, handler } => has_global_decl(body) || has_global_decl(handler),
+        _ => false,
+    })
+}
+
 fn eligible(f: &Func) -> bool {
     fn asm_ok(s: &str, f: &Func) -> bool {
         let hard_bad = ["rsp", "esp", "sp", "ebp", "bp", "call", "ret", "retf", "push", "pop", "leave", "enter", "syscall", "sysret", "int", "iret", "iretq", "movsb", "movsw", "movsd", "movsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw", "stosd", "stosq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "scasb", "scasw", "scasd", "scasq"];
@@ -348,6 +361,7 @@ fn eligible(f: &Func) -> bool {
     }
     fn stmt(s: &Stmt, f: &Func, locals: &[Option<Conv>]) -> bool {
         match s {
+            Stmt::Decl { loc: Loc::Global(_), init, .. } => init.as_ref().is_none_or(|e| expr_ok(e, f)),
             Stmt::Decl { loc: Loc::Local(n), init, slots, .. } => {
                 *slots > 0 && *n < f.slots && *slots <= *n + 1
                     // Multi-slot locals are aggregate storage. The IR can zero their backing
@@ -887,6 +901,25 @@ impl<'a> Lower<'a> {
     fn stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Decl { loc, init, conv, slots, .. } => {
+                if let Loc::Global(sym) = loc {
+                    if *slots > 1 {
+                        // Arrays are zeroed on every execution of the declaration.
+                        let (at, end, top) = (self.tmp(), self.tmp(), self.label());
+                        self.push(Op::GAddr(at, sym.clone()));
+                        self.push(Op::Arith(AOp::Add, end, at, Val::I(8 * *slots as i32)));
+                        self.push(Op::Label(top));
+                        self.push(Op::Store(Conv::I64, at, Val::I(0)));
+                        self.push(Op::Arith(AOp::Add, at, at, Val::I(8)));
+                        self.push(Op::CmpJmp(Cc::B, at, Val::R(end), top));
+                    } else {
+                        let val = match init {
+                            Some(e) => { let raw = self.expr(e); self.narrowed(raw, *conv) }
+                            None => Val::I(0),
+                        };
+                        self.push(Op::GStore(sym.clone(), val));
+                    }
+                    return;
+                }
                 if let Loc::Local(n) = loc && *slots > 1 {
                     for i in 0..*slots {
                         self.push(Op::LocalStore(Conv::I64, n - i, Val::I(0)));
@@ -2066,9 +2099,53 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc
             _ => false,
         })
     }
-    if !eligible(f) || (kexc && has_exception(&f.body)) {
+    // A global declared in a body is only lowered for the bytecode VM.
+    if !eligible(f) || has_global_decl(&f.body) || (kexc && has_exception(&f.body)) {
         return None;
     }
+    let (ops, nv, local_space) = lower(f)?;
+    let a = alloc(&ops, nv);
+    if std::env::var_os("HCC_IR").is_some() {
+        dump(f, &ops, &a);
+    }
+    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, spill_base: local_space, try_depth: 0 };
+    let frame = ((a.nspill + a.saved.len() + local_space) * 8 + 15) & !15;
+    writeln!(em.out, "hcf_{}:", f.name).unwrap();
+    em.line("push rbp");
+    em.line("mov rbp, rsp");
+    if frame > 0 {
+        em.line(&format!("sub rsp, {frame}"));
+    }
+    for (k, &r) in a.saved.iter().enumerate() {
+        em.line(&format!("mov [rbp - {}], {}", 8 * (local_space + a.nspill + k + 1), REGS[r][0]));
+    }
+    for i in 0..ops.len() {
+        em.op(i, &ops, strs);
+    }
+    writeln!(em.out, ".Lret_i{uid}:").unwrap();
+    for (k, &r) in a.saved.iter().enumerate() {
+        em.line(&format!("mov {}, [rbp - {}]", REGS[r][0], 8 * (local_space + a.nspill + k + 1)));
+    }
+    em.line("leave");
+    if f.pops && f.variadic {
+        let fixed=f.params-2;
+        em.line("pop rcx");
+        em.line(&format!("mov rdx, [rsp + {}]",8*fixed));
+        em.line(&format!("lea rsp, [rsp + rdx*8 + {}]",8*(fixed+1)));
+        em.line("jmp rcx");
+    } else if f.pops && f.params > 0 {
+        em.line(&format!("ret {}", 8 * f.params));
+    } else {
+        em.line("ret");
+    }
+    let uses_print = ops.iter().any(|o| matches!(o, Op::Print(_)));
+    let uses_exc=ops.iter().any(|o|matches!(o,Op::ExcStore(_) | Op::TryEnter(_) | Op::Throw));
+    Some(Compiled { text: em.out, uses_print, uses_exc })
+}
+
+/// AST to IR, shared by the x86 and bytecode backends: the ops, the number of virtual
+/// registers and the number of 8-byte local slots.
+fn lower(f: &Func) -> Option<(Vec<Op>, usize, usize)> {
     let nvars = (f.slots + f.params) as u32;
     fn scan_expr(e: &Expr, addressed: &mut [bool], param_base: usize) {
         visit(e, &mut |x| match x { Expr::AddrOf(Loc::Local(n)) if *n < param_base=>addressed[*n]=true, Expr::AddrOf(Loc::Param(n)) if param_base+*n < addressed.len()=>addressed[param_base+*n]=true, _=>{} });
@@ -2157,44 +2234,7 @@ pub fn compile(f: &Func, uid: usize, strs: &mut dyn FnMut(&[u8]) -> String, kexc
     ops.append(&mut l.ops);
     let nv = l.nv as usize;
     dce(&mut ops, nv);
-    let a = alloc(&ops, nv);
-    if std::env::var_os("HCC_IR").is_some() {
-        dump(f, &ops, &a);
-    }
-    let local_space = l.addressed.len();
-    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, spill_base: local_space, try_depth: 0 };
-    let frame = ((a.nspill + a.saved.len() + local_space) * 8 + 15) & !15;
-    writeln!(em.out, "hcf_{}:", f.name).unwrap();
-    em.line("push rbp");
-    em.line("mov rbp, rsp");
-    if frame > 0 {
-        em.line(&format!("sub rsp, {frame}"));
-    }
-    for (k, &r) in a.saved.iter().enumerate() {
-        em.line(&format!("mov [rbp - {}], {}", 8 * (local_space + a.nspill + k + 1), REGS[r][0]));
-    }
-    for i in 0..ops.len() {
-        em.op(i, &ops, strs);
-    }
-    writeln!(em.out, ".Lret_i{uid}:").unwrap();
-    for (k, &r) in a.saved.iter().enumerate() {
-        em.line(&format!("mov {}, [rbp - {}]", REGS[r][0], 8 * (local_space + a.nspill + k + 1)));
-    }
-    em.line("leave");
-    if f.pops && f.variadic {
-        let fixed=f.params-2;
-        em.line("pop rcx");
-        em.line(&format!("mov rdx, [rsp + {}]",8*fixed));
-        em.line(&format!("lea rsp, [rsp + rdx*8 + {}]",8*(fixed+1)));
-        em.line("jmp rcx");
-    } else if f.pops && f.params > 0 {
-        em.line(&format!("ret {}", 8 * f.params));
-    } else {
-        em.line("ret");
-    }
-    let uses_print = ops.iter().any(|o| matches!(o, Op::Print(_)));
-    let uses_exc=ops.iter().any(|o|matches!(o,Op::ExcStore(_) | Op::TryEnter(_) | Op::Throw));
-    Some(Compiled { text: em.out, uses_print, uses_exc })
+    Some((ops, nv, l.addressed.len()))
 }
 
 fn dump(f: &Func, ops: &[Op], a: &Alloc) {

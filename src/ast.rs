@@ -173,7 +173,7 @@ pub enum Loc {
     Param(usize),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stmt {
     /// A string statement such as `"x = %d\n", x;`, which prints its pieces in order.
     Print(Vec<Piece>),
@@ -242,7 +242,7 @@ impl Spec {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
     /// Literal bytes (`%%` already collapsed to `%`).
     Lit(Vec<u8>),
