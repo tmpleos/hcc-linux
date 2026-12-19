@@ -331,15 +331,22 @@ fn asm_memory_call_address(target: &str) -> bool {
     })
 }
 
-fn has_global_decl(ss: &[Stmt]) -> bool {
-    ss.iter().any(|s| match s {
-        Stmt::Decl { loc: Loc::Global(_), .. } => true,
-        Stmt::If { then, els, .. } => has_global_decl(then) || els.as_ref().is_some_and(|b| has_global_decl(b)),
-        Stmt::While { body, step, .. } => has_global_decl(body) || has_global_decl(step),
-        Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => has_global_decl(body),
-        Stmt::Try { body, handler } => has_global_decl(body) || has_global_decl(handler),
-        _ => false,
-    })
+/// Global declarations in a body as `(symbol, has initializer, slots)`. Their storage is emitted
+/// by the caller; the IR only lowers the zeroing or initializing stores.
+pub(crate) fn global_decls(ss: &[Stmt], out: &mut Vec<(String, bool, usize)>) {
+    for s in ss {
+        match s {
+            Stmt::Decl { loc: Loc::Global(sym), init, slots, .. } => out.push((sym.clone(), init.is_some(), *slots)),
+            Stmt::If { then, els, .. } => {
+                global_decls(then, out);
+                if let Some(b) = els { global_decls(b, out); }
+            }
+            Stmt::While { body, step, .. } => { global_decls(body, out); global_decls(step, out); }
+            Stmt::DoWhile { body, .. } | Stmt::Block(body) | Stmt::Switch { body, .. } => global_decls(body, out),
+            Stmt::Try { body, handler } => { global_decls(body, out); global_decls(handler, out); }
+            _ => {}
+        }
+    }
 }
 
 fn eligible(f: &Func) -> bool {
@@ -2336,8 +2343,7 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
             _ => false,
         })
     }
-    // A global declared in a body is only lowered for the bytecode VM.
-    if !eligible(f) || has_global_decl(&f.body) {
+    if !eligible(f) {
         return None;
     }
     let (ops, nv, local_space) = lower(f, registrations, kexc)?;
@@ -2550,5 +2556,23 @@ mod tests {
         let (ops, _, _) = lower(&f, &[], false).unwrap();
         assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::B, ..))));
         assert!(ops.iter().any(|o| matches!(o, Op::CmpJmp(Cc::Be, ..))));
+    }
+
+    #[test]
+    fn global_declarations_in_bodies_compile_natively() {
+        let f = Func {
+            name: "GlobalDecls".into(), params: 0, returns_value: false,
+            param_convs: vec![], ret_conv: Conv::I64, variadic: false, pops: true,
+            body: vec![
+                Stmt::Decl { loc: Loc::Global("g.1".into()), init: Some(Expr::Num(7)), slots: 1, conv: Conv::I64 },
+                Stmt::Block(vec![Stmt::Decl { loc: Loc::Global("a.2".into()), init: None, slots: 3, conv: Conv::I64 }]),
+            ],
+            slots: 0,
+        };
+        let mut found = Vec::new();
+        global_decls(&f.body, &mut found);
+        assert_eq!(found, vec![("g.1".to_string(), true, 1), ("a.2".to_string(), false, 3)]);
+        let compiled = compile(&f, 0, &mut |_| String::new(), false).expect("global declarations lower natively");
+        assert!(compiled.text.contains("hc_g.1") && compiled.text.contains("hc_a.2"), "{}", compiled.text);
     }
 }
