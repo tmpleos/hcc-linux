@@ -197,6 +197,39 @@ fn asm_branches_with_consistent_push_stacks_use_ir() {
 }
 
 #[test]
+fn review_regressions_match_stack_backend() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
+    // (fixture, functions that must use IR, functions that must stay on the stack path)
+    for (fixture, on_ir, on_stack) in [
+        ("ir_switch", &["SignedFromNarrow"][..], &[][..]),
+        ("ir_variadic_addr", &["SumAddr", "SumAsm"][..], &[][..]),
+        ("ir_asm_implicit_clobber", &[][..], &["KeepAcrossCpuid", "KeepAcrossXlat"][..]),
+        ("ir_subswitch_live", &["SubLive"][..], &[][..]),
+    ] {
+        let path = format!("{dir}/{fixture}.HC");
+        let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
+        for stack_backend in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+            cmd.arg("run").arg(&path).env("HCC_IR", "1");
+            if stack_backend { cmd.env("HCC_NOIR", "1"); }
+            else { cmd.env_remove("HCC_NOIR"); }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{fixture}, stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, expected, "{fixture}, stack backend {stack_backend}");
+            if !stack_backend {
+                let ir = String::from_utf8_lossy(&out.stderr);
+                for name in on_ir {
+                    assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
+                }
+                for name in on_stack {
+                    assert!(!ir.contains(&format!("; {name} (params")), "{fixture}: {name} used IR: {ir}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn generated_exports_use_ir_and_match_stack_backend() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_exports.HC");
     let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_exports.expected")).unwrap();

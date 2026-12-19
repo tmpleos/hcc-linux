@@ -12,6 +12,14 @@ I64 WideSigned(I64 x)
     default: return 0;
   }
 }
+I64 SignedFromNarrow(I64 x)
+{
+  U8 b = 3;
+  switch (x - b) {
+    case -2...2: return 1;
+    default: return 0;
+  }
+}
 "%d %d %d\n", NarrowUnsigned(0xFFFFFFFF), WideSigned(0x7000000000000001), WideSigned(0);
 I64 WideUnsigned(U64 x)
 {
@@ -21,3 +29,4 @@ I64 WideUnsigned(U64 x)
   }
 }
 "%d %d\n", WideUnsigned(0x7FFFFFFFFFFFFFFF), WideUnsigned(0x8000000000000000);
+"%d\n", SignedFromNarrow(3);
