@@ -91,7 +91,7 @@ fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
     for (fixture, funcs) in [
         ("asmblock", &["Main"][..]),
         ("asmdef", &["Main"][..]),
-        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm", "StackCallAsm", "MemoryCallAsm", "FrameMemoryCall", "OffsetMemoryCall", "SeparatedStackCall", "PreservedStackCall", "StackThrowAsm", "IndexedMemoryCall", "BranchAroundStackCall"][..]),
+        ("ir_asm_call", &["ClobberRdi", "CatchAsm", "IndirectAsm", "StackCallAsm", "MemoryCallAsm", "FrameMemoryCall", "OffsetMemoryCall", "SeparatedStackCall", "PreservedStackCall", "StackThrowAsm", "IndexedMemoryCall", "BranchAroundStackCall", "BranchInsideStackCall"][..]),
     ] {
         let path = format!("{dir}/{fixture}.HC");
         let expected = fs::read(format!("{dir}/{fixture}.expected")).unwrap();
@@ -107,9 +107,6 @@ fn calls_in_inline_asm_use_ir_and_agree_with_stack_backend() {
                 let ir = String::from_utf8_lossy(&out.stderr);
                 for name in funcs {
                     assert!(ir.contains(&format!("; {name} (params")), "{fixture}: {name} did not use IR: {ir}");
-                }
-                if fixture == "ir_asm_call" {
-                    assert!(!ir.contains("; BranchInsideStackCall (params"), "branch through an active push used IR: {ir}");
                 }
             }
         }
@@ -175,6 +172,26 @@ fn syscall_wrapper_uses_ir_with_balanced_asm_stack() {
             for name in ["UnbalancedAsm", "BranchAroundPop"] {
                 assert!(!ir.contains(&format!("; {name} (params")), "unsafe asm used IR: {ir}");
             }
+        }
+    }
+}
+
+#[test]
+fn asm_branches_with_consistent_push_stacks_use_ir() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_branch_push.HC");
+    let expected = fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/ir_asm_branch_push.expected")).unwrap();
+    for stack_backend in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        cmd.arg("run").arg(path).env("HCC_IR", "1");
+        if stack_backend { cmd.env("HCC_NOIR", "1"); }
+        else { cmd.env_remove("HCC_NOIR"); }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "stack backend {stack_backend}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, expected, "stack backend {stack_backend}");
+        if !stack_backend {
+            let ir = String::from_utf8_lossy(&out.stderr);
+            assert!(ir.contains("; PushAcrossBranch (params"), "PushAcrossBranch did not use IR: {ir}");
+            assert!(!ir.contains("; MismatchedBranch (params"), "mismatched stacks used IR: {ir}");
         }
     }
 }

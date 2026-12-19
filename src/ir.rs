@@ -363,12 +363,27 @@ fn eligible(f: &Func) -> bool {
             label.starts_with(".lasm").then_some(label)
         }).collect();
         let mut targets = Vec::new();
-        let mut pushed = Vec::new();
+        let mut pushed: Vec<String> = Vec::new();
+        // The pushed registers every branch to a label saw. A label must be reached with
+        // the same stack on every path, or the IR frame would end at an unexpected RSP.
+        let mut label_stacks: HashMap<String, Vec<String>> = HashMap::new();
+        let mut reachable = true;
         for line in s.lines() {
             let line = line.trim();
             if line.is_empty() { continue; }
-            if line.ends_with(':') {
-                if !pushed.is_empty() { return false; }
+            if let Some(label) = line.strip_suffix(':') {
+                let label = label.to_ascii_lowercase();
+                match label_stacks.get(&label) {
+                    Some(seen) => {
+                        if reachable && *seen != pushed { return false; }
+                        pushed = seen.clone();
+                    }
+                    // Code after an unconditional jump with no recorded stack is entered
+                    // from somewhere unknown.
+                    None if !reachable => return false,
+                    None => { label_stacks.insert(label, pushed.clone()); }
+                }
+                reachable = true;
                 continue;
             }
             let (mn, operands) = line.split_once(char::is_whitespace).map_or((line, ""), |(m, o)| (m, o.trim()));
@@ -405,14 +420,19 @@ fn eligible(f: &Func) -> bool {
                     || ["rsp", "rbp", "r13", "r14", "r15"].contains(&target.as_str()) { return false; }
             }
             if branches.contains(&mn.as_str()) {
-                // Branches can skip a balanced sequence, but cannot enter or leave one.
-                if !pushed.is_empty() { return false; }
+                // A branch must carry the same pushed registers to its target as it has now.
                 let target = operands.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
                 if !target.starts_with(".lasm") { return false; }
+                match label_stacks.get(&target) {
+                    Some(seen) if *seen != pushed => return false,
+                    Some(_) => {}
+                    None => { label_stacks.insert(target.clone(), pushed.clone()); }
+                }
                 targets.push(target);
+                if mn == "jmp" { reachable = false; }
             }
         }
-        pushed.is_empty() && targets.iter().all(|target| labels.contains(target))
+        (!reachable || pushed.is_empty()) && targets.iter().all(|target| labels.contains(target))
     }
     fn unsigned_conv(c: Conv) -> bool { matches!(c, Conv::U8 | Conv::U16 | Conv::U32) }
     fn gather_convs(ss: &[Stmt], out: &mut [Option<Conv>]) {
