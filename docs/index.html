@@ -46,8 +46,21 @@ code{background:var(--code);border:1px solid var(--line);padding:1px 5px;border-
 pre{position:relative;background:var(--code);border:1px solid var(--line);
   border-radius:6px;padding:14px 16px;overflow:auto;font-size:13.5px;line-height:1.55}
 pre code{background:none;border:0;padding:0;font-size:inherit}
-pre .out{color:var(--green);display:block;margin-top:.7em;padding-top:.6em;border-top:1px dashed var(--line)}
+pre .out{color:var(--text);display:block;margin-top:.7em;padding-top:.6em;border-top:1px dashed var(--line)}
+pre .out::before{content:"output";display:block;font:600 10px ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin-bottom:2px}
 pre .cm{color:var(--dim)}
+pre .cm{font-style:italic}
+:root{--s-kw:#8f8fff;--s-ty:#ff7fff;--s-str:#7fe07f;--s-num:#ffb066;--s-fn:#5fe0e0;--s-pp:#ff8080;--s-esc:#5fc0c0}
+@media (prefers-color-scheme:light){:root{--s-kw:#0000aa;--s-ty:#8a008a;--s-str:#006400;--s-num:#9a4a00;--s-fn:#00607a;--s-pp:#a0002a;--s-esc:#00707a}}
+pre .k{color:var(--s-kw);font-weight:600}
+pre .ty{color:var(--s-ty)}
+pre .st{color:var(--s-str)}
+pre .nu{color:var(--s-num)}
+pre .fn{color:var(--s-fn)}
+pre .pp{color:var(--s-pp)}
+pre .fs,pre .es{color:var(--s-esc);font-weight:600}
+pre .pr{color:var(--dim);user-select:none}
+
 pre button{position:absolute;top:6px;right:6px;background:var(--panel);border:1px solid var(--line);color:var(--dim);
   border-radius:4px;font-size:11px;padding:2px 8px;cursor:pointer;opacity:0;transition:opacity .15s}
 pre:hover button,pre button:focus{opacity:1}
@@ -677,6 +690,55 @@ for(const t of document.querySelectorAll("table[data-api]")){
     tr.dataset.k=(s+" "+d).toLowerCase();
     t.appendChild(tr);
   }
+}
+// syntax highlighting
+const KW=new Set("if else while do for switch case default break continue return goto try catch throw class union asm static extern _extern import reg noreg lock start end sizeof public interrupt haserrcode argpop noargpop no_warn offset import def from".split(" "));
+const TY=new Set("I8 I16 I32 I64 U8 U16 U32 U64 F64 U0 Bool".split(" "));
+const CO=new Set("NULL TRUE FALSE ON OFF".split(" "));
+const TOK=/(\/\/[^\n]*|\/\*[\s\S]*?\*\/|^[ \t]*#(?= |$)[^\n]*)|("(?:\\.|[^"\\\n])*")|('(?:\\.|[^'\\\n])*')|(^[ \t]*#[ \t]*[A-Za-z_]+)|(\b(?:0x[0-9A-Fa-f]+|\d+\.?\d*(?:[eE][+-]?\d+)?)\b)|([A-Za-z_][A-Za-z0-9_]*)/gm;
+const sp=(c,t)=>`<span class="${c}">${esc(t)}</span>`;
+function hlStr(t){
+  return esc(t).replace(/%[-+ 0#]*\d*(?:\.\d+)?[a-zA-Z%]/g,m=>`<span class="fs">${m}</span>`)
+               .replace(/\\[nrt0\\"']/g,m=>`<span class="es">${m}</span>`);
+}
+function hl(text){
+  let out="",last=0,m;
+  TOK.lastIndex=0;
+  while((m=TOK.exec(text))){
+    out+=esc(text.slice(last,m.index));
+    if(m[1]!==undefined)out+=sp("cm",m[1]);
+    else if(m[2]!==undefined)out+=`<span class="st">${hlStr(m[2])}</span>`;
+    else if(m[3]!==undefined)out+=sp("st",m[3]);
+    else if(m[4]!==undefined)out+=sp("pp",m[4]);
+    else if(m[5]!==undefined)out+=sp("nu",m[5]);
+    else{
+      const w=m[6];
+      if(KW.has(w))out+=sp("k",w);
+      else if(TY.has(w))out+=sp("ty",w);
+      else if(CO.has(w))out+=sp("nu",w);
+      else if(/^\s*\(/.test(text.slice(TOK.lastIndex,TOK.lastIndex+3)))out+=sp("fn",w);
+      else out+=esc(w);
+    }
+    last=TOK.lastIndex;
+  }
+  return out+esc(text.slice(last));
+}
+for(const code of document.querySelectorAll("pre code")){
+  const outs=[...code.querySelectorAll(".out")].map(e=>{e.remove();return e.outerHTML});
+  const text=code.textContent.replace(/\n+$/,"");
+  if(/^(git|cd|cargo|\.\/|hcc )/.test(text)){ // plain shell block
+    code.innerHTML=esc(text);
+  }else{
+    let html="",chunk=[];
+    const flush=()=>{if(chunk.length){html+=hl(chunk.join("\n"))+"\n";chunk=[]}};
+    for(const line of text.split("\n")){
+      if(line.startsWith("$ ")){flush();html+=`<span class="pr">$ </span>${esc(line.slice(2))}\n`}
+      else chunk.push(line);
+    }
+    flush();
+    code.innerHTML=html.replace(/\n$/,"");
+  }
+  if(outs.length)code.innerHTML+="\n"+outs.join("");
 }
 // copy buttons
 for(const pre of document.querySelectorAll("pre")){
