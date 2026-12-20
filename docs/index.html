@@ -22,7 +22,7 @@
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;scroll-padding-top:70px;background:var(--white);color-scheme:light}
-body{margin:0;min-height:100vh;background:var(--white);color:var(--black);font:16px/24px var(--mono);font-synthesis:none;text-rendering:geometricPrecision;
+body{margin:0;min-height:100vh;background:var(--white);color:var(--black);font:12px/18px var(--mono);font-synthesis:none;text-rendering:geometricPrecision;
   border:6px double var(--blue)}
 ::selection{background:var(--blue);color:var(--white)}
 a{color:var(--red)}
@@ -30,36 +30,36 @@ a:hover{color:var(--blue);text-decoration:underline}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 header{position:sticky;top:0;z-index:10;display:flex;gap:14px;align-items:center;padding:8px 18px;
   background:var(--white);color:var(--blue);border-bottom:3px double var(--blue)}
-header .brand{font-size:16px;color:var(--blue);text-decoration:none;white-space:nowrap}
+header .brand{font-size:12px;color:var(--blue);text-decoration:none;white-space:nowrap}
 header .brand:hover{color:var(--blue);text-decoration:none}
 header .brand::after{content:"\2588";margin-left:6px;animation:blink 1.1s steps(1) infinite}
 @keyframes blink{50%{opacity:0}}
 @media (prefers-reduced-motion:reduce){header .brand::after{animation:none}}
 header input{flex:1;max-width:420px;margin-left:auto;padding:5px 10px;border:2px solid var(--black);border-radius:0;
-  background:var(--white);color:var(--black);font:inherit;font-size:16px}
+  background:var(--white);color:var(--black);font:inherit;font-size:12px}
 header input::placeholder{color:var(--dgray)}
-header .gh{font-size:16px;white-space:nowrap}
-#menu{display:none;background:var(--blue);border:0;color:var(--white);padding:3px 10px;font:inherit;font-size:16px}
+header .gh{font-size:12px;white-space:nowrap}
+#menu{display:none;background:var(--blue);border:0;color:var(--white);padding:3px 10px;font:inherit;font-size:12px}
 
 .wrap{display:flex;max-width:1560px;margin:0 auto}
-nav{width:300px;flex:none;position:sticky;top:56px;align-self:flex-start;max-height:calc(100vh - 68px);overflow:auto;
-  padding:20px 12px 40px 16px;font-size:16px;line-height:24px}
-nav h4{margin:20px 0 4px;font-size:16px;font-weight:400;text-transform:uppercase;color:var(--purple)}
+nav{width:240px;flex:none;position:sticky;top:56px;align-self:flex-start;max-height:calc(100vh - 68px);overflow:auto;
+  padding:20px 12px 40px 16px;font-size:12px;line-height:18px}
+nav h4{margin:20px 0 4px;font-size:12px;font-weight:400;text-transform:uppercase;color:var(--purple)}
 nav a{display:block;padding:2px 8px;color:var(--red);text-decoration:none}
 nav a:hover{color:var(--blue);text-decoration:underline}
 nav a.on{background:var(--blue);color:var(--white)}
 main{flex:1;min-width:0;padding:28px 28px 100px}
-h1{font-size:32px;line-height:40px;font-weight:400;margin:.2em 0 .4em;color:var(--purple)}
-h2{margin:2.4em 0 .7em;padding-bottom:.3em;border-bottom:3px double var(--blue);font-size:24px;line-height:32px;font-weight:400;color:var(--purple)}
-h3{margin:1.8em 0 .4em;font-size:16px;font-weight:400;color:var(--purple)}
-p.lead{font-size:16px;color:var(--dgray)}
+h1{font-size:24px;line-height:30px;font-weight:400;margin:.2em 0 .4em;color:var(--purple)}
+h2{margin:2.4em 0 .7em;padding-bottom:.3em;border-bottom:3px double var(--blue);font-size:16px;line-height:24px;font-weight:400;color:var(--purple)}
+h3{margin:1.8em 0 .4em;font-size:12px;font-weight:400;color:var(--purple)}
+p.lead{font-size:12px;color:var(--dgray)}
 code,pre{font-family:var(--mono)}
 code{color:var(--blue);font-size:inherit}
 pre{position:relative;background:var(--white);color:var(--black);border:3px double var(--blue);
-  padding:14px 16px;overflow:auto;font-size:16px;line-height:24px}
+  padding:14px 16px;overflow:auto;font-size:12px;line-height:18px}
 pre code{color:inherit;font-size:inherit}
 pre .out{color:var(--black);display:block;margin-top:.7em;padding-top:.6em;border-top:1px dashed var(--dgray)}
-pre .out::before{content:"output";display:block;font-size:16px;text-transform:uppercase;color:var(--dgray)}
+pre .out::before{content:"output";display:block;font-size:12px;text-transform:uppercase;color:var(--dgray)}
 pre .cm{color:var(--cmt)}
 pre .k{color:var(--blue)}
 pre .ty{color:var(--blue)}
@@ -70,13 +70,13 @@ pre .pp{color:var(--blue)}
 pre .fs,pre .es{color:var(--red)}
 pre .pr{color:var(--cmt);user-select:none}
 pre button{position:absolute;top:6px;right:6px;background:var(--blue);border:0;color:var(--white);
-  font:inherit;font-size:16px;padding:0 8px;cursor:pointer;opacity:0;transition:opacity .15s}
+  font:inherit;font-size:12px;padding:0 8px;cursor:pointer;opacity:0;transition:opacity .15s}
 pre:hover button,pre button:focus{opacity:1}
-table{border-collapse:collapse;width:100%;margin:1em 0;font-size:16px}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:12px}
 th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--lgray);vertical-align:top}
-th{font-size:16px;font-weight:400;text-transform:uppercase;color:var(--purple);border-bottom:2px solid var(--blue)}
+th{font-size:12px;font-weight:400;text-transform:uppercase;color:var(--purple);border-bottom:2px solid var(--blue)}
 td:first-child code{white-space:nowrap}
-.sig{font-size:16px}
+.sig{font-size:12px}
 .sig .t{color:var(--blue)}.sig .n{color:var(--purple)}
 .note{background:var(--yellow);color:var(--black);border:3px double var(--blue);padding:10px 14px;margin:1.2em 0}
 .note b:first-child{color:var(--black)}
@@ -87,11 +87,11 @@ td:first-child code{white-space:nowrap}
 .cards b,.cards span{color:inherit}
 .cards b{display:block;margin-bottom:2px}
 .cards a b{color:var(--red)}
-.cards span{font-size:16px}
+.cards span{font-size:12px}
 ul{padding-left:1.3em}
 tr.hide,section.hide{display:none}
 #nores{display:none;color:var(--dgray)}
-footer{border-top:3px double var(--blue);padding:20px;text-align:center;color:var(--dgray);font-size:16px}
+footer{border-top:3px double var(--blue);padding:20px;text-align:center;color:var(--dgray);font-size:12px}
 @media (max-width:860px){
   #menu{display:block}
   nav{position:fixed;left:0;top:57px;bottom:0;max-height:none;background:var(--white);z-index:9;border-right:3px double var(--blue);
