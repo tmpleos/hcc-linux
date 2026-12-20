@@ -1,4 +1,5 @@
-// A one-connection TCP echo server on a free port, with a client in a forked child.
+// One-connection TCP echo server on a free port.
+// The client is a forked child.
 I64 listener = TcpListen("127.0.0.1", 0);
 I64 port = TcpPort(listener);
 "listening on %d\n", port;
