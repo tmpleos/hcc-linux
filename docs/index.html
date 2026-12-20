@@ -46,7 +46,7 @@ code{background:var(--code);border:1px solid var(--line);padding:1px 5px;border-
 pre{position:relative;background:var(--code);border:1px solid var(--line);
   border-radius:6px;padding:14px 16px;overflow:auto;font-size:13.5px;line-height:1.55}
 pre code{background:none;border:0;padding:0;font-size:inherit}
-pre .out{color:var(--green)}
+pre .out{color:var(--green);display:block;margin-top:.7em;padding-top:.6em;border-top:1px dashed var(--line)}
 pre .cm{color:var(--dim)}
 pre button{position:absolute;top:6px;right:6px;background:var(--panel);border:1px solid var(--line);color:var(--dim);
   border-radius:4px;font-size:11px;padding:2px 8px;cursor:pointer;opacity:0;transition:opacity .15s}
@@ -104,6 +104,16 @@ footer{border-top:1px solid var(--line);padding:20px;text-align:center;color:var
   <a href="#asm">Inline assembly</a>
   <a href="#preprocessor">Preprocessor</a>
   <a href="#semantics">Semantics</a>
+  <h4>Templates</h4>
+  <a href="#templates">Overview</a>
+  <a href="#t-args">Command-line arguments and environment</a>
+  <a href="#t-cat">Read stdin line by line</a>
+  <a href="#t-list">A linked list with a class</a>
+  <a href="#t-fileio">Write, read and delete a file</a>
+  <a href="#t-try">Error handling</a>
+  <a href="#t-fork">Run another program</a>
+  <a href="#t-echo_server">TCP echo server and client</a>
+  <a href="#t-lib">Shared library for C and Python</a>
   <h4>API reference</h4>
   <a href="#api-print">Printing</a>
   <a href="#api-mem">Memory</a>
@@ -132,6 +142,7 @@ $ hcc run hello.HC
     <a href="#install"><b>Install</b><span>Build hcc with cargo and run your first file.</span></a>
     <a href="#syntax"><b>HolyC syntax</b><span>Bare-string printing, default arguments, chained comparisons.</span></a>
     <a href="#api-print"><b>API reference</b><span>Every runtime function, with signature and notes.</span></a>
+    <a href="#templates"><b>Templates</b><span>Copy-and-run programs: files, TCP, processes, a library.</span></a>
     <a href="#shared"><b>Shared libraries</b><span>Call HolyC from C, Python and other FFIs.</span></a>
   </div>
   <div class="note"><b>Scope.</b> This page documents what hcc-linux implements, and every example here was run with it. It is not a copy of TempleOS's manual. TempleOS's own <code>Kernel</code>, <code>Compiler</code> and <code>Adam</code> sources compile unmodified; see the <a href="https://github.com/tmpleos/hcc-linux#readme">README</a> for coverage.</div>
@@ -271,6 +282,189 @@ _extern _ADD3 I64 Add3(I64 a);
     <li><b><code>F64</code> mixes with integers</b> by converting the integer. Storing an <code>F64</code> into an integer truncates it. A postfix cast converts, except between 64-bit integers and an <code>F64</code> in memory (<code>p-&gt;x(I64)</code>), which reads the bits.</li>
     <li><b>Redefining a function</b> makes a new symbol. Code after it calls the new one, and code before keeps the old one.</li>
   </ul>
+</section>
+
+<section id="templates">
+  <h2>Templates</h2>
+  <p>Small programs to start from. Each one was run with hcc, and the output shown is what it printed. The files are in <a href="https://github.com/tmpleos/hcc-linux/tree/master/examples/templates"><code>examples/templates/</code></a>.</p>
+  <h3 id="t-args">Command-line arguments and environment</h3>
+  <p>Read <code>ArgC</code>, <code>ArgV(i)</code> and <code>GetEnv</code>. Build first, then pass arguments. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/args.HC">args.HC</a></p>
+<pre><code><span class="cm">// Command-line arguments and environment.</span>
+<span class="cm">// Build it, then pass arguments:  hcc build args.HC -o args &amp;&amp; ./args one "two words"</span>
+<span class="cm">// (with "hcc run" only the program name is visible)</span>
+"%d argument(s)\n", ArgC;
+for (i = 0; i &lt; ArgC; i++)
+  "  [%d] %s\n", i, ArgV(i);
+U8 *home = GetEnv("HOME");
+if (home) "HOME = %s\n", home;
+<span class="out">3 argument(s)
+  [0] ./args
+  [1] one
+  [2] two words
+HOME = /home/you</span></code></pre>
+  <h3 id="t-cat">Read stdin line by line</h3>
+  <p><code>ReadLine</code> returns the line length, or a negative number at end of input. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/cat.HC">cat.HC</a></p>
+<pre><code><span class="cm">// Read stdin line by line, number the lines, count bytes.</span>
+U8 line[1024];
+I64 n, lines = 0, bytes = 0;
+while ((n = ReadLine(line, 1024)) &gt;= 0) {
+  lines++;
+  bytes += n;
+  "%4d  %s\n", lines, line;
+}
+"-- %d lines, %d bytes\n", lines, bytes;
+<span class="out">$ printf 'a b\nc\n' | hcc run cat.HC
+   1  a b
+   2  c
+-- 2 lines, 4 bytes</span></code></pre>
+  <h3 id="t-list">A linked list with a class</h3>
+  <p>Classes, <code>MAlloc</code>, <code>Free</code> and pointers to a class from inside itself. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/list.HC">list.HC</a></p>
+<pre><code><span class="cm">// A singly linked list built from a class, with MAlloc and Free.</span>
+class Node {
+  Node *next;
+  I64 val;
+};
+
+Node *Push(Node *head, I64 v) {
+  Node *n = MAlloc(sizeof(Node));
+  n-&gt;val = v;
+  n-&gt;next = head;
+  return n;
+}
+
+I64 Sum(Node *n) {
+  I64 s = 0;
+  while (n) { s += n-&gt;val; n = n-&gt;next; }
+  return s;
+}
+
+U0 FreeAll(Node *n) {
+  Node *next;
+  while (n) { next = n-&gt;next; Free(n); n = next; }
+}
+
+Node *head = NULL;
+I64 i;
+for (i = 1; i &lt;= 5; i++) head = Push(head, i * i);
+"sum = %d\n", Sum(head);
+FreeAll(head);
+<span class="out">sum = 55</span></code></pre>
+  <h3 id="t-fileio">Write, read and delete a file</h3>
+  <p><code>FileWrite</code>, <code>FileRead</code>, <code>FileFind</code>, <code>FileSize</code> and <code>SysUnlink</code>. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/fileio.HC">fileio.HC</a></p>
+<pre><code><span class="cm">// Write a file, read it back, test for it, delete it.</span>
+U8 *path = "/tmp/hcc_template.txt";
+I64 size;
+U8 *text = "one\ntwo\nthree\n";
+
+FileWrite(path, text, StrLen(text));
+"exists: %d, size: %d\n", FileFind(path), FileSize(path);
+
+U8 *buf = FileRead(path, &amp;size);
+"read %d bytes:\n%s", size, buf;
+Free(buf);
+
+SysUnlink(path);
+"exists after delete: %d\n", FileFind(path);
+<span class="out">exists: 1, size: 14
+read 14 bytes:
+one
+two
+three
+exists after delete: 0</span></code></pre>
+  <h3 id="t-try">Error handling</h3>
+  <p><code>throw</code> unwinds out of the call, and <code>catch</code> reads <code>except_ch</code>. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/try.HC">try.HC</a></p>
+<pre><code><span class="cm">// Error handling with throw / try / catch.</span>
+U0 Check(I64 x) {
+  if (x &lt; 0) throw('Neg');
+  "ok %d\n", x;
+}
+
+try {
+  Check(3);
+  Check(-1);
+  Check(5);          // not reached
+} catch {
+  "caught, code = 0x%X\n", except_ch;
+}
+"done\n";
+<span class="out">ok 3
+caught, code = 0x67654E
+done</span></code></pre>
+  <h3 id="t-fork">Run another program</h3>
+  <p>Fork, <code>SysExecve</code> in the child, <code>SysWait</code> in the parent. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/fork.HC">fork.HC</a></p>
+<pre><code><span class="cm">// Run a program in a child process and wait for it.</span>
+U8 *argv[3];
+argv[0] = "/bin/echo";
+argv[1] = "from the child";
+argv[2] = NULL;
+
+I64 pid = SysFork;
+if (pid == 0) {
+  SysExecve("/bin/echo", argv);
+  SysExit(127);       // only reached if exec failed
+}
+I64 status;
+SysWait(pid, &amp;status);
+"child exited, status %d\n", status;
+<span class="out">from the child
+child exited, status 0</span></code></pre>
+  <h3 id="t-echo_server">TCP echo server and client</h3>
+  <p>A listener on a free port (<code>TcpListen</code> with port 0, then <code>TcpPort</code>), a forked client, and <code>SysRead</code> / <code>SysWrite</code> on the connections. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/echo_server.HC">echo_server.HC</a></p>
+<pre><code><span class="cm">// A one-connection TCP echo server on a free port, with a client in a forked child.</span>
+I64 listener = TcpListen("127.0.0.1", 0);
+I64 port = TcpPort(listener);
+"listening on %d\n", port;
+
+if (SysFork == 0) {                  // child: the client
+  I64 c = TcpConnect("127.0.0.1", port);
+  SysWrite(c, "ping\n", 5);
+  U8 reply[16];
+  I64 n = SysRead(c, reply, 15);
+  reply[n] = 0;
+  "client got: %s", reply;
+  SysClose(c);
+  SysExit(0);
+}
+
+I64 conn = TcpAccept(listener);      // parent: the server
+U8 buf[256];
+I64 n = SysRead(conn, buf, 256);
+SysWrite(conn, buf, n);              // echo it back
+SysClose(conn);
+SysWait(-1);
+<span class="out">listening on 36565
+client got: ping</span></code></pre>
+  <h3 id="t-lib">Shared library for C and Python</h3>
+  <p>Build with <code>hcc build --shared lib.HC -o libmy.so</code>, then call it with <code>ctypes</code>. <code>F64 *</code> maps to <code>POINTER(c_double)</code>. <a href="https://github.com/tmpleos/hcc-linux/blob/master/examples/templates/lib.HC">lib.HC</a></p>
+<pre><code><span class="cm">// Build as a shared library and call it from C or Python:</span>
+<span class="cm">//   hcc build --shared lib.HC -o libmy.so</span>
+I64 Fib(I64 n) {
+  if (n &lt; 2) return n;
+  return Fib(n - 1) + Fib(n - 2);
+}
+
+F64 Mean(F64 *xs, I64 n) {
+  F64 s = 0;
+  I64 i;
+  for (i = 0; i &lt; n; i++) s += xs[i];
+  return s / n;
+}
+
+&lt;span class="cm"&gt;# use_lib.py&lt;/span&gt;
+# Call the library built from lib.HC.  Run from this folder after:
+#   hcc build --shared lib.HC -o libmy.so
+import ctypes
+lib = ctypes.CDLL("./libmy.so")
+lib.Fib.argtypes = [ctypes.c_int64]
+lib.Fib.restype = ctypes.c_int64
+lib.Mean.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int64]
+lib.Mean.restype = ctypes.c_double
+print(lib.Fib(20))
+xs = (ctypes.c_double * 4)(1, 2, 3, 4)
+print(lib.Mean(xs, 4))
+<span class="out">$ python3 use_lib.py
+6765
+2.5</span></code></pre>
 </section>
 
 <h1 style="margin-top:2.2em">API reference</h1>
