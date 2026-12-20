@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HolyC on Linux: language guide and API reference (hcc-linux)</title>
+<meta name="description" content="Language guide and runtime API reference for HolyC as compiled by hcc-linux, a HolyC compiler for Linux x86-64.">
+<style>
+:root{
+  --bg:#0b0b1e;--panel:#10102b;--line:#26264d;--text:#d9d9f0;--dim:#8d8db8;
+  --blue:#5555ff;--cyan:#55ffff;--yellow:#ffff55;--green:#55ff55;--red:#ff5555;--mag:#ff55ff;
+  --code:#07071a;
+}
+@media (prefers-color-scheme:light){
+  :root{--bg:#fbfbff;--panel:#f0f0fb;--line:#d6d6ee;--text:#1b1b3a;--dim:#5b5b86;
+  --blue:#0000aa;--cyan:#007a7a;--yellow:#8a6a00;--green:#007a00;--red:#b00020;--mag:#8a008a;--code:#f3f3fc}
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:70px}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--blue)}
+@media (prefers-color-scheme:dark){a{color:var(--cyan)}}
+header{position:sticky;top:0;z-index:10;display:flex;gap:14px;align-items:center;padding:10px 20px;
+  background:var(--panel);border-bottom:2px solid var(--blue)}
+header .brand{font:700 17px ui-monospace,Menlo,Consolas,monospace;color:var(--yellow);text-decoration:none;white-space:nowrap}
+@media (prefers-color-scheme:light){header .brand{color:#0000aa}}
+header input{flex:1;max-width:420px;margin-left:auto;padding:7px 12px;border-radius:6px;border:1px solid var(--line);
+  background:var(--bg);color:var(--text);font:inherit;font-size:14px}
+header .gh{font-size:14px;white-space:nowrap}
+#menu{display:none;background:none;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px 10px;font-size:18px}
+.wrap{display:flex;max-width:1200px;margin:0 auto}
+nav{width:250px;flex:none;position:sticky;top:57px;align-self:flex-start;max-height:calc(100vh - 57px);overflow:auto;
+  padding:22px 10px 40px 20px;font-size:14.5px}
+nav h4{margin:18px 0 4px;font:600 11px ui-monospace,monospace;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+nav a{display:block;padding:3px 10px;border-left:2px solid var(--line);color:var(--text);text-decoration:none}
+nav a:hover{color:var(--yellow);border-color:var(--yellow)}
+nav a.on{border-color:var(--blue);color:var(--blue);font-weight:600}
+@media (prefers-color-scheme:dark){nav a.on{color:var(--cyan);border-color:var(--cyan)}}
+main{flex:1;min-width:0;padding:30px 28px 100px}
+h1{font-size:2.1rem;line-height:1.2;margin:.2em 0 .4em}
+h2{margin:2.4em 0 .6em;padding-bottom:.25em;border-bottom:1px solid var(--line);font-size:1.5rem}
+h3{margin:1.8em 0 .4em;font-size:1.1rem}
+p.lead{font-size:1.1rem;color:var(--dim)}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+code{background:var(--code);border:1px solid var(--line);padding:1px 5px;border-radius:4px;font-size:.88em}
+pre{position:relative;background:var(--code);border:1px solid var(--line);border-left:3px solid var(--blue);
+  border-radius:6px;padding:14px 16px;overflow:auto;font-size:13.5px;line-height:1.55}
+pre code{background:none;border:0;padding:0;font-size:inherit}
+pre .out{color:var(--green)}
+pre .cm{color:var(--dim)}
+pre button{position:absolute;top:6px;right:6px;background:var(--panel);border:1px solid var(--line);color:var(--dim);
+  border-radius:4px;font-size:11px;padding:2px 8px;cursor:pointer;opacity:0;transition:opacity .15s}
+pre:hover button,pre button:focus{opacity:1}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:14.5px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:600 11px ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
+td:first-child code{white-space:nowrap}
+.sig{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+.sig .t{color:var(--mag)}.sig .n{color:var(--yellow)}
+@media (prefers-color-scheme:light){.sig .n{color:#0000aa}}
+.note{border:1px solid var(--line);border-left:3px solid var(--yellow);background:var(--panel);padding:10px 14px;border-radius:6px;margin:1.2em 0}
+.note b:first-child{color:var(--yellow)}
+@media (prefers-color-scheme:light){.note b:first-child{color:#8a6a00}}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:1.4em 0}
+.cards a{display:block;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--panel);
+  text-decoration:none;color:var(--text)}
+.cards a:hover{border-color:var(--blue)}
+.cards b{display:block;color:var(--yellow);font-family:ui-monospace,monospace;margin-bottom:2px}
+@media (prefers-color-scheme:light){.cards b{color:#0000aa}}
+.cards span{font-size:14px;color:var(--dim)}
+tr.hide,section.hide{display:none}
+#nores{display:none;color:var(--dim)}
+footer{border-top:1px solid var(--line);padding:20px;text-align:center;color:var(--dim);font-size:14px}
+@media (max-width:860px){
+  #menu{display:block}
+  nav{position:fixed;left:0;top:57px;bottom:0;max-height:none;background:var(--bg);z-index:9;border-right:1px solid var(--line);
+    transform:translateX(-100%);transition:transform .2s}
+  nav.open{transform:none}
+  main{padding:22px 16px 80px}
+  header .gh{display:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <button id="menu" aria-label="Toggle navigation">☰</button>
+  <a class="brand" href="#">HolyC · hcc-linux</a>
+  <input id="q" type="search" placeholder="Search the API (e.g. StrPrint, Tcp, Bt)" aria-label="Search the API reference" autocomplete="off">
+  <a class="gh" href="https://github.com/tmpleos/hcc-linux">GitHub</a>
+</header>
+
+<div class="wrap">
+<nav id="nav">
+  <h4>Start</h4>
+  <a href="#overview">Overview</a>
+  <a href="#install">Install</a>
+  <a href="#cli">Command line</a>
+  <h4>Language</h4>
+  <a href="#types">Types</a>
+  <a href="#syntax">HolyC syntax</a>
+  <a href="#control">Control flow</a>
+  <a href="#classes">Classes</a>
+  <a href="#exceptions">Exceptions</a>
+  <a href="#asm">Inline assembly</a>
+  <a href="#preprocessor">Preprocessor</a>
+  <a href="#semantics">Semantics</a>
+  <h4>API reference</h4>
+  <a href="#api-print">Printing</a>
+  <a href="#api-mem">Memory</a>
+  <a href="#api-str">Strings</a>
+  <a href="#api-math">Math</a>
+  <a href="#api-bits">Bits and atomics</a>
+  <a href="#api-file">Files</a>
+  <a href="#api-sys">System calls</a>
+  <a href="#api-proc">Processes</a>
+  <a href="#api-net">TCP</a>
+  <a href="#api-misc">Program and time</a>
+  <h4>Guides</h4>
+  <a href="#shared">Shared libraries</a>
+  <a href="#limits">Limits</a>
+</nav>
+
+<main>
+<section id="overview">
+  <h1>HolyC on Linux</h1>
+  <p class="lead">Language guide and runtime API for the HolyC that <b>hcc-linux</b> compiles: HolyC in, a static x86-64 ELF out, with no libc, no assembler and no linker.</p>
+<pre><code>$ cat hello.HC
+"Hello, World\n";
+$ hcc run hello.HC
+<span class="out">Hello, World</span></code></pre>
+  <div class="cards">
+    <a href="#install"><b>Install</b><span>Build hcc with cargo and run your first file.</span></a>
+    <a href="#syntax"><b>HolyC syntax</b><span>Bare-string printing, default arguments, chained comparisons.</span></a>
+    <a href="#api-print"><b>API reference</b><span>Every runtime function, with signature and notes.</span></a>
+    <a href="#shared"><b>Shared libraries</b><span>Call HolyC from C, Python and other FFIs.</span></a>
+  </div>
+  <div class="note"><b>Scope.</b> This page documents what hcc-linux implements, and every example here was run with it. It is not a copy of TempleOS's manual. TempleOS's own <code>Kernel</code>, <code>Compiler</code> and <code>Adam</code> sources compile unmodified; see the <a href="https://github.com/tmpleos/hcc-linux#readme">README</a> for coverage.</div>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <p>hcc is written in Rust and has no dependencies. You need a Rust toolchain and a Linux x86-64 machine.</p>
+<pre><code>git clone https://github.com/tmpleos/hcc-linux
+cd hcc-linux
+cargo build --release
+./target/release/hcc run tests/programs/hello.HC</code></pre>
+</section>
+
+<section id="cli">
+  <h2>Command line</h2>
+  <table>
+    <tr><th>Command</th><th>What it does</th></tr>
+    <tr><td><code>hcc build f.HC [-o out]</code></td><td>Compile to a native Linux executable.</td></tr>
+    <tr><td><code>hcc run f.HC...</code></td><td>Compile and run.</td></tr>
+    <tr><td><code>hcc build --shared f.HC... [-o out.so]</code></td><td>Compile to a shared library, with a C header written beside it. See <a href="#shared">Shared libraries</a>.</td></tr>
+    <tr><td><code>hcc asm f.HC...</code></td><td>Print the generated assembly (Intel syntax).</td></tr>
+  </table>
+  <p>Several files form one program, and later files see earlier ones. <code>-i header.HH</code> (repeatable) includes a header first, as if the file began with <code>#include</code>. <code>--as</code> builds through binutils (<code>as</code> and <code>ld</code>) instead of the built-in assembler and ELF writer.</p>
+</section>
+
+<section id="types">
+  <h2>Types</h2>
+  <table>
+    <tr><th>Type</th><th>Meaning</th></tr>
+    <tr><td><code>I8 I16 I32 I64</code></td><td>Signed integers of 8, 16, 32 and 64 bits.</td></tr>
+    <tr><td><code>U8 U16 U32 U64</code></td><td>Unsigned integers. <code>U8</code> is also the character type.</td></tr>
+    <tr><td><code>F64</code></td><td>The only float type, as in HolyC. Arithmetic uses SSE2.</td></tr>
+    <tr><td><code>Bool</code></td><td>Truth value.</td></tr>
+    <tr><td><code>U0</code></td><td>No value: the return type of a function that returns nothing.</td></tr>
+  </table>
+  <p>Pointers, multi-dimensional arrays, <code>class</code> and <code>union</code> (with inheritance and packed layout) and function pointers are supported.</p>
+</section>
+
+<section id="syntax">
+  <h2>HolyC syntax</h2>
+  <h3>Bare-string printing</h3>
+  <p>A string statement prints. Arguments follow after a comma, and the statement ends with a semicolon. A call with no arguments needs no parentheses.</p>
+<pre><code>I64 x = 7;
+"x = %d\n", x;
+Foo;                    <span class="cm">// same as Foo();</span></code></pre>
+  <h3>Default and skipped arguments</h3>
+<pre><code>I64 F(I64 a=1, I64 b=2) { return a*10+b; }
+"%d\n", F(,5);          <span class="cm">// skip a, pass b</span>
+<span class="out">15</span></code></pre>
+  <h3>Chained comparisons, power and character constants</h3>
+<pre><code>I64 i = 5;
+if (1 &lt; i &lt; 9) "in range\n";
+"%d\n", 2`10;           <span class="cm">// ` is the power operator</span>
+"%d\n", 'AB';           <span class="cm">// multi-character constant</span>
+<span class="out">in range
+1024
+16961</span></code></pre>
+  <p>Other HolyC forms that work: variadic <code>...</code> with <code>argc</code> and <code>argv</code>, <code>^^</code> for logical XOR, and <code>static</code> locals.</p>
+</section>
+
+<section id="control">
+  <h2>Control flow</h2>
+  <p><code>if</code>, <code>while</code>, <code>do</code>, <code>for</code> and <code>goto</code> work as in C. <code>switch</code> adds ranges, auto-numbered <code>case:</code> and <code>start:</code> / <code>end:</code> sub-switches.</p>
+<pre><code>I64 i;
+for (i = 0; i &lt; 12; i++) {
+  switch (i) {
+    case 0:    "zero ";       <span class="cm">// falls through</span>
+    case 3...9: "mid ";
+      break;
+    default:   "other ";
+  }
+}
+"\n";
+<span class="out">zero mid other other mid mid mid mid mid mid mid other other</span></code></pre>
+</section>
+
+<section id="classes">
+  <h2>Classes</h2>
+  <p>Classes are packed with no padding. A derived class places its base members first, so a pointer to the derived class works as a pointer to the base. Classes can be assigned, passed and returned by value, and declared class variables start zeroed.</p>
+<pre><code>class Pt  { I64 x, y; };
+class Pt3 : Pt { I64 z; };
+U0 Show(Pt *p) { "(%d,%d)\n", p-&gt;x, p-&gt;y; }
+
+Pt3 a; a.x = 1; a.y = 2; a.z = 3;
+Show(&amp;a);
+"%d\n", sizeof(Pt3);
+<span class="out">(1,2)
+24</span></code></pre>
+</section>
+
+<section id="exceptions">
+  <h2>Exceptions</h2>
+  <p><code>throw(code)</code> unwinds through calls, loops and <code>return</code>. A <code>catch</code> block reads the code from <code>except_ch</code>. An uncaught throw prints <code>unhandled exception</code> and exits with status 1.</p>
+<pre><code>U0 Boom() { throw('Oops'); }
+try { Boom; "not reached\n"; }
+catch { "caught %c%c%c%c\n", except_ch&amp;0xFF, (except_ch&gt;&gt;8)&amp;0xFF,
+        (except_ch&gt;&gt;16)&amp;0xFF, (except_ch&gt;&gt;24)&amp;0xFF; }
+<span class="out">caught Oops</span></code></pre>
+</section>
+
+<section id="asm">
+  <h2>Inline assembly</h2>
+  <p><code>asm { }</code> blocks use TempleOS syntax: <code>NAME::</code> global labels, <code>@@NN</code> local labels, <code>disp[reg]</code> addressing, <code>DU8</code> to <code>DU64</code> data, and <code>RET1</code>. Parameters live in the caller's stack slots, so the first one is at <code>16[RBP]</code>.</p>
+<pre><code>#define SF_ARG1 0x10
+asm {
+_ADD3::
+	PUSH	RBP
+	MOV	RBP,RSP
+	MOV	RAX,U64 SF_ARG1[RBP]
+	ADD	RAX,3
+	POP	RBP
+	RET1	8
+}
+_extern _ADD3 I64 Add3(I64 a);
+"%d\n", Add3(4);
+<span class="out">7</span></code></pre>
+  <p><code>reg</code> and <code>noreg</code> locals bind variables to registers, and <code>lock</code> statements are supported.</p>
+</section>
+
+<section id="preprocessor">
+  <h2>Preprocessor</h2>
+  <p><code>#include</code>, <code>#define</code>, <code>#if</code> / <code>#ifdef</code> / <code>#ifndef</code> / <code>#else</code> / <code>#endif</code> and <code>\</code> line continuation.</p>
+<pre><code>#define N 4
+#ifdef N
+"N=%d\n", N;
+#endif
+<span class="out">N=4</span></code></pre>
+</section>
+
+<section id="semantics">
+  <h2>Semantics</h2>
+  <ul>
+    <li><b>Precedence follows HolyC.</b> Bitwise operators bind tighter than comparisons, and shifts bind tighter than <code>*</code>.</li>
+    <li><b>Integers narrow on store</b> and sign- or zero-extend on load. Narrow parameters and return values are truncated.</li>
+    <li><b><code>U64</code> is unsigned.</b> An operator with a <code>U64</code> operand uses unsigned <code>/ % &gt;&gt; &lt; &lt;= &gt; &gt;=</code>.</li>
+    <li><b><code>F64</code> mixes with integers</b> by converting the integer. Storing an <code>F64</code> into an integer truncates it. A postfix cast converts, except between 64-bit integers and an <code>F64</code> in memory (<code>p-&gt;x(I64)</code>), which reads the bits.</li>
+    <li><b>Redefining a function</b> makes a new symbol. Code after it calls the new one, and code before keeps the old one.</li>
+  </ul>
+</section>
+
+<h1 style="margin-top:2.2em">API reference</h1>
+<p class="lead">Runtime functions that hcc provides. Search above to filter. Parameters written <code>x = v</code> are optional.</p>
+<p id="nores">No matching function.</p>
+
+<section id="api-print" class="api"><h2>Printing</h2>
+<p>Format codes: <code>%d %u %x %X %o %b %s %c %f %e %g</code>, with flags, width and precision (<code>%5d</code>, <code>%-5d</code>, <code>%05d</code>, <code>%8.3f</code>).</p>
+<table data-api>
+<tr><th>Function</th><th>Description</th></tr>
+</table>
+<pre><code>"%5d|%-5d|%05d|%x|%b|%c|%s|%8.3f\n", 42, 42, 42, 255, 5, 'A', "str", 3.14159;
+<span class="out">   42|42   |00042|ff|101|A|str|   3.142</span></code></pre>
+</section>
+
+<section id="api-mem" class="api"><h2>Memory</h2>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table>
+<pre><code>U8 *p = MAlloc(16);
+StrCpy(p, "hi");
+"%s %d\n", p, StrLen(p);
+Free(p);
+<span class="out">hi 2</span></code></pre>
+</section>
+
+<section id="api-str" class="api"><h2>Strings</h2>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table></section>
+
+<section id="api-math" class="api"><h2>Math</h2>
+<p><code>Round</code> sends halves to even, like TempleOS. <code>Min</code>, <code>Max</code> and <code>Clamp</code> are not defined: use the typed versions below.</p>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table>
+<pre><code>"%d %d %d\n", MinI64(3,4), MaxI64(3,4), ClampI64(15,0,10);
+"%.4f\n", Sqrt(2.0);
+<span class="out">3 4 10
+1.4142</span></code></pre>
+</section>
+
+<section id="api-bits" class="api"><h2>Bits and atomics</h2>
+<p>The <code>L</code> variants use the <code>lock</code> prefix. Bit tests return the previous bit.</p>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table></section>
+
+<section id="api-file" class="api"><h2>Files</h2>
+<p>These work on real Linux files and directories. Programs only, not shared libraries.</p>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table>
+<pre><code>I64 n;
+FileWrite("/tmp/note.txt", "hello\n", 6);
+U8 *b = FileRead("/tmp/note.txt", &amp;n);
+"%d bytes: %s", n, b;
+Free(b);
+<span class="out">6 bytes: hello</span></code></pre>
+</section>
+
+<section id="api-sys" class="api"><h2>System calls</h2>
+<p>Thin wrappers over Linux syscalls. A negative result is <code>-errno</code>. Any other syscall is reachable through <code>Syscall(n, a1, ..., a6)</code>.</p>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table></section>
+
+<section id="api-proc" class="api"><h2>Processes</h2>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table></section>
+
+<section id="api-net" class="api"><h2>TCP</h2>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table></section>
+
+<section id="api-misc" class="api"><h2>Program and time</h2>
+<table data-api><tr><th>Function</th><th>Description</th></tr></table></section>
+
+<section id="shared">
+  <h2>Shared libraries</h2>
+  <p><code>hcc build --shared</code> writes a <code>.so</code> and a C header beside it. Every function the input files define is exported with the C calling convention.</p>
+<pre><code>$ cat add.HC
+I64 Add(I64 a, I64 b) { return a + b; }
+$ hcc build --shared add.HC -o libadd.so
+$ cc main.c -L. -ladd -Wl,-rpath,'$ORIGIN' -o main</code></pre>
+  <table>
+    <tr><th>HolyC</th><th>C</th></tr>
+    <tr><td><code>I64</code></td><td><code>long</code> (<code>int64_t</code>)</td></tr>
+    <tr><td><code>F64</code></td><td><code>double</code></td></tr>
+    <tr><td><code>U8 *</code></td><td><code>char *</code></td></tr>
+    <tr><td>class pointers</td><td><code>void *</code></td></tr>
+  </table>
+  <p>A function named like a C or C++ keyword is declared as <code>hc_&lt;name&gt;</code>. A global <code>x</code> is declared as <code>hc_x</code>, a pointer to it. An uncaught <code>throw</code> does not end the host: the call returns 0, and <code>hcc_thrown_&lt;lib&gt;(&amp;code)</code> returns 1 and gives the thrown value.</p>
+</section>
+
+<section id="limits">
+  <h2>Limits</h2>
+  <ul>
+    <li>Functions that take <code>...</code>, or pass or return a class by value, are not exported from a shared library.</li>
+    <li>A <code>throw</code> in top-level code that nothing catches still ends the process while a library loads.</li>
+    <li>Globals and <code>static</code> variables are shared and unlocked between threads. Each thread has its own <code>try</code> handlers.</li>
+    <li>TempleOS Kernel code (tasks, <code>Fs</code>) is not set up in a library.</li>
+    <li>HolyC code cannot call C functions directly. A host can pass their addresses in, and an <code>asm</code> bridge can call them.</li>
+    <li>The Linux file, syscall, process and TCP functions are for programs, not libraries.</li>
+  </ul>
+</section>
+</main>
+</div>
+<footer>hcc-linux is MIT licensed. HolyC and TempleOS are by Terry A. Davis. <a href="https://github.com/tmpleos/hcc-linux">Source on GitHub</a>.</footer>
+
+<script>
+// API data: [section, signature, description]
+const API=[
+["print","U0 Print(U8 *fmt, ...)","Print to stdout. A bare string statement calls this."],
+["print","U8 *StrPrint(U8 *dst, U8 *fmt, ...)","Format into <code>dst</code> and return it. <code>dst</code> must be large enough."],
+["print","U8 *CatPrint(U8 *dst, U8 *fmt, ...)","Format and append to the string in <code>dst</code>."],
+["mem","U8 *MAlloc(I64 size, U8 *mem_task = 0)","Allocate <code>size</code> bytes. In a shared library the heap grows as needed."],
+["mem","U8 *CAlloc(I64 size, U8 *mem_task = 0)","Allocate zeroed memory."],
+["mem","U0 Free(U8 *p)","Release memory from <code>MAlloc</code>, <code>CAlloc</code> or <code>StrNew</code>."],
+["mem","I64 MSize(U8 *p)","Size of an allocation."],
+["mem","U8 *MemCpy(U8 *dst, U8 *src, I64 n)","Copy <code>n</code> bytes. Returns <code>dst</code>."],
+["mem","U8 *MemSet(U8 *dst, I64 val, I64 n)","Fill <code>n</code> bytes with <code>val</code>."],
+["mem","U16 *MemSetU16(U16 *dst, I64 v, I64 n)","Fill <code>n</code> 16-bit elements."],
+["mem","U32 *MemSetU32(U32 *dst, I64 v, I64 n)","Fill <code>n</code> 32-bit elements."],
+["mem","I64 *MemSetI64(I64 *dst, I64 v, I64 n)","Fill <code>n</code> 64-bit elements."],
+["mem","I64 MemCmp(U8 *a, U8 *b, I64 n)","Compare <code>n</code> bytes."],
+["str","I64 StrLen(U8 *s)","Length of a string. A null pointer gives 0."],
+["str","U8 *StrCpy(U8 *dst, U8 *src)","Copy a string, with its terminator."],
+["str","U8 *StrNew(U8 *s, U8 *mem_task = 0)","Allocate a copy of a string."],
+["str","I64 StrCmp(U8 *a, U8 *b)","Compare two strings. 0 when equal."],
+["str","I64 StrICmp(U8 *a, U8 *b)","Compare ignoring case."],
+["str","I64 StrNCmp(U8 *a, U8 *b, I64 n)","Compare the first <code>n</code> characters."],
+["str","I64 StrNICmp(U8 *a, U8 *b, I64 n)","Compare the first <code>n</code> characters, ignoring case."],
+["str","U8 *StrMatch(U8 *needle, U8 *hay)","Find <code>needle</code> in <code>hay</code>. Returns a pointer to it or 0."],
+["str","U8 *StrIMatch(U8 *needle, U8 *hay)","<code>StrMatch</code> ignoring case."],
+["str","I64 ToUpper(I64 ch)","Upper-case a character."],
+["math","F64 Sqrt(F64 d)","Square root."],
+["math","F64 Sqr(F64 d)","Square."],
+["math","F64 Pow(F64 b, F64 p)","<code>b</code> raised to <code>p</code>. The <code>`</code> operator does the same."],
+["math","F64 Pow10(F64 d)","10 raised to <code>d</code>."],
+["math","F64 Exp(F64 x)","e raised to <code>x</code>."],
+["math","F64 Ln(F64 x)","Natural logarithm."],
+["math","F64 Log2(F64 x)","Base-2 logarithm."],
+["math","F64 Log10(F64 x)","Base-10 logarithm."],
+["math","F64 Sin(F64 x)","Sine, in radians."],
+["math","F64 Cos(F64 x)","Cosine."],
+["math","F64 Tan(F64 x)","Tangent."],
+["math","F64 ATan(F64 x)","Arctangent."],
+["math","F64 Abs(F64 d)","Absolute value."],
+["math","F64 Round(F64 x)","Round to nearest, halves to even."],
+["math","F64 Floor(F64 x)","Round down."],
+["math","F64 Ceil(F64 x)","Round up."],
+["math","F64 Trunc(F64 x)","Round toward zero."],
+["math","F64 Sign(F64 d)","-1, 0 or 1."],
+["math","I64 AbsI64(I64 i)","Integer absolute value."],
+["math","I64 SignI64(I64 i)","-1, 0 or 1."],
+["math","I64 SqrI64(I64 i)","Integer square. <code>SqrU64</code> is the unsigned version."],
+["math","I64 MinI64(I64 a, I64 b)","Smaller of two. <code>MinU64</code> is the unsigned version."],
+["math","I64 MaxI64(I64 a, I64 b)","Larger of two. <code>MaxU64</code> is the unsigned version."],
+["math","I64 ClampI64(I64 n, I64 lo, I64 hi)","Limit <code>n</code> to a range. <code>ClampU64</code> is the unsigned version."],
+["math","F64 ToF64(I64 i)","Convert an integer to <code>F64</code>."],
+["math","I64 ToI64(F64 f)","Convert an <code>F64</code> to an integer."],
+["math","I64 ToBool(I64 i)","1 if non-zero, else 0."],
+["bits","I64 Bt(U8 *bf, I64 bit)","Test a bit in a bit field."],
+["bits","I64 Bts(U8 *bf, I64 bit)","Set a bit, return the old value. <code>LBts</code> is the locked version."],
+["bits","I64 Btr(U8 *bf, I64 bit)","Clear a bit, return the old value. <code>LBtr</code> is the locked version."],
+["bits","I64 Btc(U8 *bf, I64 bit)","Flip a bit, return the old value. <code>LBtc</code> is the locked version."],
+["bits","I64 Bsf(I64 v)","Index of the lowest set bit."],
+["bits","I64 Bsr(I64 v)","Index of the highest set bit."],
+["bits","I64 XchgI64(I64 *dst, I64 d)","Swap a value in memory. <code>XchgU32</code>, <code>XchgU16</code> and <code>XchgU8</code> exist too."],
+["bits","I64 LXchgI64(I64 *dst, I64 d)","Locked exchange."],
+["bits","U0 SwapI64(I64 *a, I64 *b)","Swap two variables. <code>SwapU32</code>, <code>SwapU16</code> and <code>SwapU8</code> exist too."],
+["file","U8 *FileRead(U8 *name, I64 *_size = NULL, I64 *_attr = NULL)","Read a whole file into a new buffer, with a trailing 0. <code>Free</code> it."],
+["file","Bool FileWrite(U8 *name, U8 *buf, I64 size)","Write a whole file."],
+["file","Bool FileFind(U8 *name)","True if the file exists."],
+["file","I64 FileSize(U8 *name)","Size in bytes."],
+["file","Bool IsDir(U8 *name)","True if the path is a directory."],
+["file","I64 DirRead(U8 *path, U8 *buf, I64 size)","List a directory into <code>buf</code>."],
+["file","I64 ReadLine(U8 *buf, I64 max)","Read a line from stdin."],
+["sys","I64 Syscall(I64 n, I64 a = 0, I64 b = 0, I64 c = 0, I64 d = 0, I64 e = 0, I64 f = 0)","Any Linux syscall by number, up to six arguments."],
+["sys","I64 SysOpen(U8 *path, I64 flags = 0, I64 mode = 0x1A4)","Open a file. Returns a descriptor."],
+["sys","I64 SysRead(I64 fd, U8 *buf, I64 n)","Read from a descriptor."],
+["sys","I64 SysWrite(I64 fd, U8 *buf, I64 n)","Write to a descriptor."],
+["sys","I64 SysClose(I64 fd)","Close a descriptor."],
+["sys","I64 SysLSeek(I64 fd, I64 off, I64 whence = 0)","Move the file offset."],
+["sys","I64 SysStat(U8 *path, U8 *st)","Fill a <code>stat</code> buffer."],
+["sys","I64 SysUnlink(U8 *path)","Delete a file."],
+["sys","I64 SysMkdir(U8 *path, I64 mode = 0x1ED)","Make a directory."],
+["sys","I64 SysRmdir(U8 *path)","Remove a directory."],
+["sys","I64 SysRename(U8 *from, U8 *to)","Rename a file or directory."],
+["sys","I64 SysChdir(U8 *path)","Change the working directory."],
+["sys","I64 SysGetCwd(U8 *buf, I64 size)","Get the working directory."],
+["sys","I64 SysGetPid()","Process id."],
+["sys","U0 SysExit(I64 code = 0)","End the process."],
+["proc","I64 SysFork()","Fork. Returns 0 in the child."],
+["proc","I64 SysExecve(U8 *path, U8 **argv, U8 **envp = NULL)","Replace the process image."],
+["proc","I64 SysWait(I64 pid, I64 *status = NULL)","Wait for a child."],
+["proc","I64 SysPipe(I32 *fds)","Make a pipe. <code>fds</code> receives two descriptors."],
+["proc","I64 SysDup2(I64 from, I64 to)","Duplicate a descriptor."],
+["proc","I64 SysKill(I64 pid, I64 sig)","Send a signal."],
+["proc","I64 Shell(U8 *cmd)","Run a shell command."],
+["net","I64 TcpConnect(U8 *ip, I64 port)","Connect to a server. Returns a descriptor."],
+["net","I64 TcpListen(U8 *ip, I64 port)","Listen on an address. Returns the listener."],
+["net","I64 TcpAccept(I64 listener)","Accept one connection. Returns its descriptor."],
+["net","I64 TcpPort(I64 fd)","The local port of a socket."],
+["misc","I64 ArgC()","Number of command-line arguments, including the program name."],
+["misc","U8 *ArgV(I64 i)","Command-line argument <code>i</code>."],
+["misc","U8 *GetEnv(U8 *name)","Value of an environment variable, or 0."],
+["misc","U0 Sleep(I64 ms)","Sleep for <code>ms</code> milliseconds."],
+["misc","I64 UnixMS()","Milliseconds since the Unix epoch."]
+];
+const esc=s=>s.replace(/&/g,"&amp;").replace(/</g,"&lt;");
+function sig(s){
+  const m=s.match(/^((?:[IUFB][A-Za-z0-9]*|Bool)(?: \**|\s+\**))([A-Za-z0-9_]+)(.*)$/);
+  if(!m)return esc(s);
+  return `<span class="t">${esc(m[1])}</span><span class="n">${m[2]}</span>${esc(m[3])}`;
+}
+for(const t of document.querySelectorAll("table[data-api]")){
+  const id=t.closest("section").id.replace("api-","");
+  for(const [sec,s,d] of API) if(sec===id){
+    const name=(s.match(/([A-Za-z0-9_]+)(?:\(|$)/)||[])[1]||"";
+    const tr=document.createElement("tr");
+    tr.innerHTML=`<td><span class="sig">${sig(s)}</span></td><td>${d}</td>`;
+    tr.dataset.k=(s+" "+d).toLowerCase();
+    t.appendChild(tr);
+  }
+}
+// copy buttons
+for(const pre of document.querySelectorAll("pre")){
+  const b=document.createElement("button");b.textContent="copy";
+  b.onclick=()=>{
+    const c=pre.querySelector("code").cloneNode(true);
+    c.querySelectorAll(".out").forEach(e=>e.remove());
+    navigator.clipboard.writeText(c.textContent.replace(/\n+$/,"")+"\n");
+    b.textContent="copied";setTimeout(()=>b.textContent="copy",1200);
+  };
+  pre.appendChild(b);
+}
+// search
+const q=document.getElementById("q"),nores=document.getElementById("nores");
+q.addEventListener("input",()=>{
+  const v=q.value.trim().toLowerCase();let any=false;
+  for(const sec of document.querySelectorAll("section.api")){
+    let n=0;
+    for(const tr of sec.querySelectorAll("tr[data-k]")){
+      const hit=!v||tr.dataset.k.includes(v);tr.classList.toggle("hide",!hit);if(hit)n++;
+    }
+    sec.classList.toggle("hide",!!v&&n===0);if(n)any=true;
+  }
+  nores.style.display=v&&!any?"block":"none";
+  if(v)document.getElementById("api-print").scrollIntoView();
+});
+// nav highlight and mobile menu
+const links=[...document.querySelectorAll("nav a")];
+const obs=new IntersectionObserver(es=>{
+  for(const e of es)if(e.isIntersecting){
+    links.forEach(a=>a.classList.toggle("on",a.getAttribute("href")==="#"+e.target.id));
+  }
+},{rootMargin:"-20% 0px -70% 0px"});
+document.querySelectorAll("main section[id]").forEach(s=>obs.observe(s));
+const nav=document.getElementById("nav");
+document.getElementById("menu").onclick=()=>nav.classList.toggle("open");
+nav.addEventListener("click",e=>{if(e.target.tagName==="A")nav.classList.remove("open")});
+</script>
+</body>
+</html>
