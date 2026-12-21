@@ -1,0 +1,5 @@
+{"type":"tool_call","tool_name":"shell","command":"cargo test","status":"ok","duration_ms":1840}
+{"type":"tool_call","tool_name":"editor","file_path":"src/main.rs","status":"ok"}
+{"type":"tool_call","tool_name":"shell","command":"cargo test","status":"error","error":"test failed; token=example-secret-do-not-print"}
+{"type":"file_change","file_path":"src/main.rs","status":"ok"}
+{"type":"tool_call","tool_name":"shell","cmd":"git diff --stat","status":"ok"}
