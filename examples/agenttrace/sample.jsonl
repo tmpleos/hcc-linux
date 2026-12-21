@@ -1,5 +1,6 @@
-{"type":"tool_call","tool_name":"shell","command":"cargo test","status":"ok","duration_ms":1840}
-{"type":"tool_call","tool_name":"editor","file_path":"src/main.rs","status":"ok"}
-{"type":"tool_call","tool_name":"shell","command":"cargo test","status":"error","error":"test failed; token=example-secret-do-not-print"}
-{"type":"file_change","file_path":"src/main.rs","status":"ok"}
-{"type":"tool_call","tool_name":"shell","cmd":"git diff --stat","status":"ok"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"src/agent.HC","content":"example-private-payload"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"command failed with private output"}]}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo build","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cargo build","status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"src/agent.HC","kind":"update"}]}}
