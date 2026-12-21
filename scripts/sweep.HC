@@ -49,6 +49,16 @@ U0 SweepRun(I64)
   //DolDoc demos print to the task's document: output still goes to stdout.
   Fs->put_doc=Fs->display_doc=DocNew;
   Fs->border_doc=DocNew;
+  // TempleOS MakeHome loads these before the user's programs.
+  ExePrint("#include \"B:/Adam/Opt/Boot/MakeBoot\";"
+        "#include \"B:/Adam/Opt/Utils/MakeUtils\";");
+  if (!StrCmp(sweep_name,"::/Demo/SortFileDemo/F64FileSort.HC"))
+    ExePrint("#include \"B:/Demo/SortFileDemo/F64FileGen\";");
+  if (!StrCmp(sweep_name,"::/Demo/DolDoc/NumBible.HC") ||
+      !StrCmp(sweep_name,"::/Demo/MultiCore/Palindrome.HC")) {
+    DirMk("B:/Misc");
+    LinuxCopyFile("@BIBLE@","B:/Misc/Bible.TXT");
+  }
   ExePrint("#include \"%s\";",sweep_name);
   "\n[done]\n";
   LinuxSyscall(60,0);

@@ -19,11 +19,14 @@ for d, subdirs, names in os.walk(f'{templeos}/Apps'):
     apps.append(f'DirMk("B:/{rel}");')
     apps += [f'LinuxCopyFile("{templeos}/{rel}/{x}","B:/{rel}/{x}");' for x in sorted(names)]
 # The dictionary, for ACInit().
-apps.append('DirMk("B:/Adam");DirMk("B:/Adam/AutoComplete");')
+apps.append('DirMk("B:/Adam");DirMk("B:/Adam/AutoComplete");DirMk("B:/Adam/Opt");DirMk("B:/Adam/Opt/Utils");')
+# The utilities MakeHome.HC loads (Find, FileOcc, Sort, ...).
+apps += [f'LinuxCopyFile("{templeos}/Adam/Opt/Utils/{x}","B:/Adam/Opt/Utils/{x}");'
+         for x in sorted(os.listdir(f'{templeos}/Adam/Opt/Utils'))]
 apps += [f'LinuxCopyFile("{templeos}/{x}","B:/{x}");'
          for x in (f'Adam/AutoComplete/{n}' for n in ('ACWords.DATA', 'ACDefs.DATA'))]
 with open(f'{repo}/scripts/sweep.HC') as f:
-    prog = f.read().replace('@APPS@', '\n'.join(apps))
+    prog = f.read().replace('@APPS@', '\n'.join(apps)).replace('@BIBLE@', f'{templeos}/Misc/Bible.TXT')
 with open(f'{out}/sweep.HC', 'w') as f:
     f.write(prog)
 subprocess.run([f'{repo}/scripts/imagerun.sh', f'{out}/sweep.HC', '-o', f'{out}/image'], check=True)
@@ -42,19 +45,31 @@ def run(f):
     except subprocess.TimeoutExpired as x:
         rc, o = 'timeout', x.stdout or b''
     o = o.decode('latin-1')
-    return f, rc, o.split('[sweep]\n', 1)[-1][-1500:], '[sweep]' in o
+    started = '[sweep]' in o
+    o = o.split('[sweep]\n', 1)[-1]
+    # Keep the error before trimming output: chatty demos can push it past the last 1500 bytes.
+    errors = [line for line in o.splitlines() if 'ERROR' in line]
+    error = next((line for line in errors if 'File not found' not in line),
+                 errors[0] if errors else '')
+    return f, rc, o[-1500:], started, error[-300:]
 
 with cf.ThreadPoolExecutor(8) as ex:
     res = list(ex.map(run, files))
 with open(f'{out}/res.json', 'w') as f:
     json.dump(res, f)
-for f, rc, o, _ in res:
-    # A compile error leaves the exit status 0: list those too.
-    errors = [l for l in o.split('\n') if 'ERROR' in l and 'File not found' not in l]
-    if errors:
-        print('!!', f, errors[0][-200:])
+for f, rc, o, _, error in res:
+    # ExePrint catches compiler errors, so a failed compile can still print [done].
+    if error:
+        print('!!', f, error[-200:])
     elif not (rc == 0 and '[done]' in o):
         print('##', f, rc, ' | '.join(o.strip().split('\n')[-4:])[-260:])
-# Keys: exit status, ran to the end, start-up finished.
-print(len(res), collections.Counter((str(r[1]), '[done]' in r[2], r[3]) for r in res))
+def outcome(r):
+    _, rc, output, started, error = r
+    if not started: return 'startup failed'
+    if error: return 'error reported'
+    if rc == 0 and '[done]' in output: return 'completed'
+    if rc == 'timeout': return 'timed out'
+    if rc == 139: return 'faulted'
+    return f'exit {rc}'
+print(len(res), collections.Counter(outcome(r) for r in res))
 print('results in', out)

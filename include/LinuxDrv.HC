@@ -5,7 +5,7 @@
 #define LINUX_SYS_OPEN	2
 #define LINUX_SYS_CLOSE	3
 #define LINUX_SYS_LSEEK	8
-#define LINUX_RAM_DSK_BLKS	0x10000 //32 Meg
+#define LINUX_RAM_DSK_BLKS	0x20000 //64 Meg; room for the Bible and generated demo files.
 
 U0 LinuxCopyFile(U8 *src,U8 *dst)
 {

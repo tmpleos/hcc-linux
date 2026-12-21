@@ -2361,7 +2361,9 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
     let (ops, nv, local_space) = lower(f, registrations, kexc)?;
     // TempleOS restores the registers saved at SysTry entry before running a catch block.
     // Keep virtual values in the frame so writes made inside the try remain visible there.
-    let a = alloc(&ops, nv, kexc && has_try(&f.body));
+    // SysTry calls SaveExceptRegs to capture its caller's registers. Its own values must not
+    // occupy those registers before that call, or a throw restores the wrong caller state.
+    let a = alloc(&ops, nv, kexc && (has_try(&f.body) || f.name == "SysTry"));
     if std::env::var_os("HCC_IR").is_some() {
         dump(f, &ops, &a);
     }

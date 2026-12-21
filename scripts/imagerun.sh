@@ -17,8 +17,16 @@ if [ "${1:-}" = --test ]; then
     echo 'image start OK' || { echo 'image start FAILED'; exit 1; }
   got=$("$0" "$dir/tests/image/window.HC") || { printf '%s\nimage window FAILED\n' "$got"; exit 1; }
   diff <(sed '1,/^\[image started\]$/d' <<<"$got") "$dir/tests/image/window.expected" &&
-    { echo 'image window OK'; exit 0; }
-  echo 'image window FAILED'; exit 1
+    echo 'image window OK' || { echo 'image window FAILED'; exit 1; }
+  got=$("$0" "$dir/tests/image/compile_error.HC") || { printf '%s\nimage compile error FAILED\n' "$got"; exit 1; }
+  if grep -q '^\[before error\]$' <<<"$got" &&
+     grep -q 'ERROR:' <<<"$got" &&
+     grep -q '^\[after error\] 42$' <<<"$got"; then
+    echo 'image compile error OK'
+    exit 0
+  fi
+  printf '%s\nimage compile error FAILED\n' "$got"
+  exit 1
 fi
 prog=${1:+$(realpath "$1")}
 out=; [ "${2:-}" = -o ] && out=$(realpath -m "$3")
