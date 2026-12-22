@@ -32,7 +32,8 @@ with open(f'{out}/sweep.HC', 'w') as f:
 subprocess.run([f'{repo}/scripts/imagerun.sh', f'{out}/sweep.HC', '-o', f'{out}/image'], check=True)
 
 os.chdir(templeos)
-files = sorted(glob.glob('Demo/**/*.HC', recursive=True))
+files = sorted(f for f in glob.glob('Demo/**/*.HC', recursive=True)
+               if not f.startswith('Demo/AcctExample/') or f == 'Demo/AcctExample/MakeHome.HC')
 for d in sorted(glob.glob('Apps/*')):
     entry = [f for f in (f'{d}/Run.HC', f'{d}/Load.HC') if os.path.exists(f)]
     files += entry[:1] or sorted(glob.glob(f'{d}/*.HC'))
@@ -71,5 +72,18 @@ def outcome(r):
     if rc == 'timeout': return 'timed out'
     if rc == 139: return 'faulted'
     return f'exit {rc}'
+# Keep the raw results, but distinguish tests requiring TempleOS's boot or hardware.
+platform_entries = {
+    'Demo/AcctExample/MakeHome.HC',  # Original boot maps and installed distro layout.
+    'Demo/Graphics/Balloon.HC', 'Demo/Graphics/LightTable.HC',
+    'Demo/Lectures/GraphicsCPULoad.HC', 'Demo/Lectures/InterruptDemo.HC',
+    'Demo/Lectures/MiniGrLib.HC', 'Demo/Lectures/PCIInterrupts.HC',
+    'Demo/Lectures/Ring3.HC', 'Demo/Lectures/ScrnMemory.HC',
+    'Demo/MultiCore/Interrupts.HC', 'Demo/MultiCore/LoadTest.HC',
+    'Demo/MultiCore/Lock.HC', 'Demo/MultiCore/MPRadix.HC',
+}
 print(len(res), collections.Counter(outcome(r) for r in res))
+for label, platform in [('Linux candidates', False), ('Platform-dependent', True)]:
+    group = [r for r in res if (r[0] in platform_entries) == platform]
+    print(label, len(group), collections.Counter(outcome(r) for r in group))
 print('results in', out)

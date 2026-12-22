@@ -161,6 +161,20 @@ old = 'U8 *LexStmt2Bin(CCmpCtrl *cc,I64 *_type,I64 cmp_flags=0)\n{'
 if text.count(old) != 1:
     sys.exit('imagerun: LexStmt2Bin definition not found')
 text = text.replace(old, old.replace('cmp_flags=0', 'cmp_flags=CMPF_PRS_SEMICOLON'))
+# The source compiler's array parser must mark [] as inferred and update the caller's
+# dimension chain, rather than the stack slot holding its pointer. Its initializer already
+# uses negative counts for inference. Keep these corrections in the generated image.
+for old, new in (
+    ("if (Lex(cc)==']' && !dim->next)\n\tj=0;",
+     "if (Lex(cc)==']' && !dim->next)\n\tj=-1;"),
+    ('tmpad1=&dim;\n      do {', 'tmpad1=dim;\n      do {'),
+    # Call returns the initializer's raw bits. hcc's scalar postfix cast converts
+    # numerically; read through an F64 pointer before assigning to the integer.
+    ('r=r(F64);', 'r=(&r)(F64 *)[0];'),
+):
+    if text.count(old) != 1:
+        sys.exit(f'imagerun: compiler initializer correction not found: {old!r}')
+    text = text.replace(old, new)
 # ChkPtr() reads the page tables, which Linux keeps to itself: ask msync(), which fails on a page
 # that is not mapped.
 old = 'Bool ChkPtr(U8 *ptr)\n{'

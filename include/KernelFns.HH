@@ -3,7 +3,19 @@ I64 GetChar(I64 *scan_code = NULL, Bool echo = TRUE, Bool raw_cursor = FALSE) { 
 U0 DbgHelp() { }
 I64 PopUp(U8 *buf,CTask *parent=NULL,CTask **_pu_task=NULL) {return 0;}
 F64 *pow10_I64;
-I64 GetTSC() { return 0; }
+// RDTSC is available in Linux user space. The real input handlers and
+// HolySpirit.HC must see changing timestamps, not a constant stand-in.
+I64 GetTSC()
+{
+  I64 reg R15 ticks=0;
+  asm {
+    RDTSC
+    SHL RDX,32
+    OR RAX,RDX
+    MOV R15,RAX
+  }
+  return ticks;
+}
 I64 InU8(I64 port) { return 0; }
 U0 OutU8(I64 port, I64 val) { }
 U8 *DocSave(CDoc *doc, I64 *_size=NULL) { return NULL; }

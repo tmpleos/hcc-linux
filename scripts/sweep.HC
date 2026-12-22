@@ -50,14 +50,29 @@ U0 SweepRun(I64)
   Fs->put_doc=Fs->display_doc=DocNew;
   Fs->border_doc=DocNew;
   // TempleOS MakeHome loads these before the user's programs.
-  ExePrint("#include \"B:/Adam/Opt/Boot/MakeBoot\";"
-        "#include \"B:/Adam/Opt/Utils/MakeUtils\";");
+  if (StrCmp(sweep_name,"::/Demo/AcctExample/MakeHome.HC"))
+    ExePrint("#include \"B:/Adam/Opt/Boot/MakeBoot\";"
+          "#include \"B:/Adam/Opt/Utils/MakeUtils\";");
   if (!StrCmp(sweep_name,"::/Demo/SortFileDemo/F64FileSort.HC"))
     ExePrint("#include \"B:/Demo/SortFileDemo/F64FileGen\";");
   if (!StrCmp(sweep_name,"::/Demo/DolDoc/NumBible.HC") ||
       !StrCmp(sweep_name,"::/Demo/MultiCore/Palindrome.HC")) {
     DirMk("B:/Misc");
     LinuxCopyFile("@BIBLE@","B:/Misc/Bible.TXT");
+  }
+  if (!StrCmp(sweep_name,"::/Apps/Budget/Run.HC")) {
+    // Install supplies Accts only. A new ledger has no strings, entries or templates.
+    DirMk("B:/Home/Budget");
+    Copy("B:/Apps/Budget/Accts.DD","B:/Home/Budget/Accts.DD.Z");
+    FileWrite("B:/Home/Budget/Strs.DD.Z","",0);
+    I64 empty_ledger[2]={0,0};
+    FileWrite("B:/Home/Budget/Bgt.DATA.Z",empty_ledger,sizeof(empty_ledger));
+  }
+  if (!StrCmp(sweep_name,"::/Demo/AcctExample/MakeHome.HC")) {
+    // These are one installed Home workflow, not independent source programs.
+    CopyTree("B:/Demo/AcctExample","B:/Home");
+    RegInit;
+    StrCpy(sweep_name,"B:/Home/MakeHome.HC");
   }
   ExePrint("#include \"%s\";",sweep_name);
   "\n[done]\n";

@@ -37,6 +37,9 @@ U0 LiveEvents()
     if (LinuxSyscall(0,4,e,8)!=8)
       LinuxSyscall(60,0);
     if (e[0]=='K') {
+      // This adapter bypasses the PS/2 IRQ's KbdPktRead(), which normally
+      // captures this timestamp before KbdHndlr latches a new key event.
+      kbd.timestamp=GetTSC;
       FifoU8Ins(kbd.fifo2,e[1]);
       if (e[1]!=0xE0) // KbdHndlr() reads both bytes of an E0 key
         KbdHndlr;

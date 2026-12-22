@@ -29,6 +29,19 @@ ExePrint("U8 *s=StrNew(\"run time\");\"%%s len=%%d\\n\",s,StrLen(s);");
 // Operations the compiler copies from Templates.HC.
 "templates=%d\n",ExePrint("AbsI64(-3)*100+SignI64(-9)*10+StrLen(\"abcd\")+ToUpper('a');");
 ExePrint("F64 r=Sqrt(16.0)+Abs(-2.5);\"%%5.2f\\n\",r;");
+// Array dimensions must update the caller's chain; [] is inferred by the initializer.
+ExePrint("class ImageItem { I32 value; U8 name[8]; };"
+      "ImageItem fixed_items[2]={{10,\"First\"},{30,\"Last\"}};"
+      "ImageItem inferred_items[]={{10,\"First\"},{42.75,\"Last\"}};"
+      "\"arrays %%d %%d %%d %%s\\n\",sizeof(fixed_items),sizeof(inferred_items),"
+      "inferred_items[1].value,inferred_items[1].name;");
+ExePrint("I64 matrix[][2]={{1,2},{3,4},{5,6}};U8 inferred_text[]=\"hello\";"
+      "\"dimensions %%d %%d %%d %%s\\n\",sizeof(matrix),matrix[2][1],"
+      "sizeof(inferred_text),inferred_text;");
+ExePrint("U0 ImageStaticArray() {"
+      "static ImageItem items[]={{40,\"Static1\"},{50,\"Static2\"}};"
+      "\"static array %%d %%d %%s\\n\",sizeof(items),items[1].value,items[1].name;"
+      "} ImageStaticArray;");
 // The rest of the boot that needs no hardware (the window manager is left out), ending in server
 // mode; another task has Adam compile and print.
 LBts(&sys_run_level,RLf_COMPILER);

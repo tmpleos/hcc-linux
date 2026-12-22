@@ -12,6 +12,9 @@ typed=42
 run time len=8
 templates=359
  6.50
+arrays 24 24 42 Last
+dimensions 48 6 6 hello
+static array 24 50 Static2
 registry_version=5.030
 once=1 1
 mouse scale=0.5

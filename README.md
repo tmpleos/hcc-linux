@@ -109,6 +109,9 @@ How the pieces fit:
   (`USE16` / `USE32`, such as the other cores' startup in `MultiProc.HC`) are left out. When a
   function exists both in TempleOS assembly and in hcc's runtime (`MemCpy`, `StrLen`, `Pow`, `Round`, …), the TempleOS
   version is used.
+- `GetTSC` reads the real x86 timestamp counter with `RDTSC`, including in Linux user space.
+  TempleOS's keyboard/mouse event timestamps and the original `GodPick` / `GodBits` timer
+  path use that clock; it is not a constant stub.
 
 ## Quick start
 
@@ -254,11 +257,20 @@ scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler jo
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)
 scripts/kernelrun.sh --test # TempleOS Kernel code run on Linux: tests/kernel/*.HC  (needs ../TempleOS)
+scripts/sweep.py /tmp/hcc-sweep # Demo and Apps startup survey; JSON results and platform groups
 ```
 
-Every line of the three scripts should end in `OK`. They expect a TempleOS source tree next to
-this repo, at `../TempleOS`. The expected outputs in `tests/kernel/` were checked against
+The regression scripts should report `OK`; the sweep also records timeouts and errors.
+They expect a TempleOS source tree next to this repo, at `../TempleOS`.
+The expected outputs in `tests/kernel/` were checked against
 TempleOS's source and independent calculations, not just recorded.
+
+The image tests cover inferred class arrays, multidimensional arrays, static initializers,
+and float-to-integer initialization at the embedded compiler. `imagerun.sh` applies the
+compiler source corrections to the generated image, leaving `../TempleOS` untouched.
+The sweep supplies Budget with an empty ledger and installs AcctExample under Home as one
+workflow. AcctExample still needs the original TempleOS boot maps and distro layout;
+its result is grouped with the demos that require hardware or multiple cores.
 
 ## Roadmap
 
