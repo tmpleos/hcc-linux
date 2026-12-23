@@ -189,6 +189,31 @@ I64 LinuxNs()
   return ts[0]*1000000000+ts[1];
 }
 
+I64 linux_tz_secs=0; //Local time minus UTC. The clock chip keeps local time.
+
+U0 LinuxRTC()
+{//Fill in the clock chip's registers, which NowDateTimeStruct() reads.
+  I64 ts[2];
+  CDate cdt;
+  CDateStruct ds;
+  LinuxSyscall(LINUX_SYS_CLOCK_GETTIME,0,ts); //CLOCK_REALTIME
+  ts[0]+=linux_tz_secs;
+  cdt.time=0;
+  cdt.date=YearStartDate(1970)+ts[0]/86400;
+  Date2Struct(&ds,cdt);
+  linux_rtc[0]=ts[0]%60;
+  linux_rtc[2]=ts[0]/60%60;
+  linux_rtc[4]=ts[0]/3600%24;
+  linux_rtc[6]=ds.day_of_week;
+  linux_rtc[7]=ds.day_of_mon;
+  linux_rtc[8]=ds.mon;
+  linux_rtc[9]=ds.year-2000;
+  linux_rtc[0xB]=6; //Binary, 24 hours.
+}
+fp_linux_rtc=&LinuxRTC;
+
+I64 linux_idle_ns=0;
+
 U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
 {//Called by LINUX_TRAP_ENTRY with the signal's ucontext.
   I64 *g=uc+LINUX_UC_GREGS,*s,msr,val,ts[2];
@@ -196,13 +221,18 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
   if (sig==LINUX_SIGALRM) {//The timer interrupt.
     val=LinuxNs-linux_boot_ns;
     cnts.jiffies=val*JIFFY_FREQ/1000000000;
+    //The interrupt also counts the jiffies the core idled, for the CPU load.
+    cpu_structs->total_jiffies=cnts.jiffies;
+    cpu_structs->idle_pt_hits=linux_idle_ns*JIFFY_FREQ/1000000000;
     //tS() reads this where there is no HPET; the PC's timer chip is not there to refine it.
     cnts.timer=val/1000*SYS_TIMER_FREQ/1000000;
   }
   else if (rip[0]==0xF4) {//HLT: the core idles until the timer interrupt, which counts a jiffy.
     ts[0]=0;
     ts[1]=1000000000/JIFFY_FREQ;
+    val=LinuxNs;
     LinuxSyscall(LINUX_SYS_NANOSLEEP,ts);
+    linux_idle_ns+=LinuxNs-val;
     cnts.jiffies=1+(LinuxNs-linux_boot_ns)*JIFFY_FREQ/1000000000;
     g[LG_RIP]++;
   } else if (rip[0]==0x48 && rip[1]==0xCF) {//IRETQ: pops RIP, CS, RFLAGS, RSP, SS.

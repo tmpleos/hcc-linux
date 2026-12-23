@@ -214,7 +214,7 @@ TempleOS's window manager, command prompt and document editor run in a Linux win
 It needs SDL2, a C compiler and the TempleOS source at `../TempleOS`.
 
 ```sh
-cargo build
+cargo build --release
 scripts/livewin.sh
 ```
 
@@ -225,18 +225,22 @@ prompt. Type HolyC and press Enter to run it; `Ed("HomeSys.HC");` opens a file i
 For a German keyboard layout, clone [GKey](https://github.com/Rion96/GKey) to `../GKey` and run
 `GKEY=1 scripts/livewin.sh`.
 
-The window starts like a TempleOS boot: status bar and two tiled terminals. `Doc/` and `Demo/`
-are on the RAM drive, so help links open and demos run, for example
-`#include "::/Demo/Graphics/Lines";`. Tried so far (headless, start only): `Print`, `Exceptions`,
-`RadixSort`, `Graphics/Lines` and `Games/Digits`. The others are untested.
+The window starts like a TempleOS boot: two terminals in `~` with your home files, the tip of the
+day and the offer to take the tour (answer `y` or `n` first), and AutoComplete's key guide. TempleOS's folders
+(`Adam`, `Apps`, `Compiler`, `Demo`, `Doc`, `Kernel`, `Misc`) are on the RAM drive, so help links open,
+`F("text");` searches them and demos run, for example `#include "::/Demo/Graphics/Lines";`. The clock shows
+local time. Changes on the RAM drive are lost when the window closes.
+
+- Ctrl-M or a window's MENU button opens the personal menu, with the games.
+- Hold the Windows key, or move the mouse to the top line, for the pull-down menu. A Linux desktop may keep
+  the Windows key for itself.
+- F7 adds a God word.
 
 Known issues:
 
-- A window's MENU button opens `~/PersonalMenu.DD`, but the document shows up blank. Esc leaves it.
-- The pull-down menu at the top of the screen is not checked.
-- Window titles are garbled ("Unnamed Task" with block characters).
-- The clock shows 11/29 00:00:00, command timings show 0.000000s and the CPU load shows 99.
-- `Once.HC` (the first-boot tour) is not run.
+- Most of the demos and games are not tested by hand; `RainDrops` and `Talons` crash.
+- There is no sound.
+- `MakeHome.HC`'s symbol maps of the original Kernel and Compiler are not loaded.
 
 ## Language
 

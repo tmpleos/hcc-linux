@@ -78,18 +78,24 @@ for n, f in enumerate(files):
         sys.exit(f'imagerun: cannot find {f} in the joined source')
     out.append(src[pos:i])
     if n == 0:
-        out.append(rd('include/LinuxBoot.HC') + CC + '\n"[boot done]\\n";\n')
+        # Local time minus UTC, in seconds: set by livewin.sh, before any file is written.
+        tz = 'I64 linux_tz_secs=%d;' % int(os.environ.get('LINUX_TZ_SECS', 0))
+        out.append(rd('include/LinuxBoot.HC').replace('I64 linux_tz_secs=0;', tz) + CC + '\n"[boot done]\\n";\n')
     if f.endswith('/ImageCompiler'):
         root = os.path.realpath('../TempleOS')
         tree = []
-        for top in ('Doc', 'Demo'):
+        for top in ('Adam', 'Apps', 'Compiler', 'Demo', 'Doc', 'Kernel', 'Misc'):
             for d, subdirs, names in os.walk(f'{root}/{top}'):
                 subdirs.sort()
                 rel = os.path.relpath(d, root)
                 tree.append(f'DirMk("B:/{rel}");')
-                tree += [f'LinuxCopyFile("{root}/{rel}/{x}","B:/{rel}/{x}");' for x in sorted(names)]
+                # AutoComplete looks for these two under their compressed names only.
+                z = {'StandBy.DD', 'ACWords.DATA'}
+                tree += [f'LinuxCopyFile("{root}/{rel}/{x}","B:/{rel}/{x}{".Z" * (x in z)}");' for x in sorted(names)]
+        tree += [f'LinuxCopyFile("{root}/{x}","B:/{x}");' for x in sorted(os.listdir(root))
+                 if x.endswith(('.HC', '.DD', '.TXT')) and os.path.isfile(f'{root}/{x}')]
         out.append(rd('include/LinuxDrv.HC').replace('@TEMPLEOS@', root)
-                   .replace('@DOCS_AND_DEMOS@', '\n  '.join(tree))
+                   .replace('@TREE@', '\n  '.join(tree))
                    + '\n"[drive mounted]\\n";\n')
     out.append(f'"[{f}]\\n";\n')
     pos = i
@@ -190,7 +196,7 @@ open(f'{W}/prog.HC', 'w', encoding='latin-1').write(text)
 PY
 
 K=$T/Kernel
-./target/debug/hcc build "$W/prog.HC" -o "${out:-$W/image}" -i $K/KernelA.HH -i $T/Compiler/CompilerA.HH -i $T/Adam/Gr/Gr.HH \
+"${HCC:-./target/debug/hcc}" build "$W/prog.HC" -o "${out:-$W/image}" -i $K/KernelA.HH -i $T/Compiler/CompilerA.HH -i $T/Adam/Gr/Gr.HH \
   -i $K/KernelB.HH -i $K/KernelC.HH -i "$W/kf_JOIN.HH" 2>&1 | grep -v ': note: '
 [ "${PIPESTATUS[0]}" = 0 ] || exit 1
 [ -n "$out" ] || timeout 10 "$W/image"

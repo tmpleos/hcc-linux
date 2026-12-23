@@ -16,8 +16,25 @@ I64 GetTSC()
   }
   return ticks;
 }
-I64 InU8(I64 port) { return 0; }
-U0 OutU8(I64 port, I64 val) { }
+// No hardware ports, but for the PC's clock chip: port 0x70 selects a register and 0x71 reads it.
+// Selecting the seconds, which KDate.HC reads first, fills them all in (LinuxBoot.HC).
+I64 linux_rtc_reg=0;
+U8 linux_rtc[128];
+U0 (*fp_linux_rtc)()=NULL;
+I64 InU8(I64 port)
+{
+  if (port==0x71)
+    return linux_rtc[linux_rtc_reg];
+  return 0;
+}
+U0 OutU8(I64 port, I64 val)
+{
+  if (port==0x70) {
+    linux_rtc_reg=val&0x7F;
+    if (!linux_rtc_reg && fp_linux_rtc)
+      (*fp_linux_rtc)();
+  }
+}
 U8 *DocSave(CDoc *doc, I64 *_size=NULL) { return NULL; }
 //An in-memory disk: FileWrite stores a copy under the exact name, FileRead returns a new copy.
 U8 *mem_file_name[8],*mem_file_data[8];

@@ -23,9 +23,12 @@ U0 SrvStartUp()
   WinToTop;
   WinZBufUpdate;
 }
+sys_compile_time=Now;
+sys_boot_src=BOOT_SRC_HARDDRV; //Once.HC: the tip of the day and the tour, not an install.
 kbd.scan_code_fifo=FifoI64New(0x1000);
 kbd.fifo2=FifoU8New(0x1000);
 MsInit;
+ms_hard.installed=TRUE; //The top line opens the pull-down menu only with a mouse.
 U0 LiveEvents()
 {
   U8 e[8];
@@ -54,6 +57,16 @@ U0 LiveEvents()
 U0 Frame(CDC *dc)
 {
   DCBlotColor8(gr.dc2,gr.dc);
+  //WinFinalUpdate(), which this replaces, but for the mouse.
+  if (ms_grid.show)
+    DrawWinGrid(dc);
+  if (ms_grid.coord)
+    GrPrint(dc,GR_WIDTH-FONT_WIDTH*10,FONT_HEIGHT*3,"(%03d,%03d)",ms.pos.x,ms.pos.y);
+  DrawProgressBars(dc);
+  if (winmgr.show_menu)
+    DrawMenu(dc);
+  else
+    sys_cur_submenu_entry=NULL;
   //DrawMs() only marks a text cell in text mode, so draw the arrow here. It is colored by button.
   if (ms.lb)
     dc->color=ROP_XOR+LTPURPLE^TRANSPARENT;
@@ -90,12 +103,24 @@ LBts(&sys_run_level,RLf_DOC); //#include reads files as DolDocs
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
 Sleep(200);
-//@KEYPLUGINS@ (scripts/livewin.sh)
-//HomeSys.HC's StartUpTasks(), without Once.HC and the Bible autocomplete.
+//StartOS.HC's end, then MakeHome.HC without the symbol maps of the original Kernel and Compiler.
+RegInit;
+LBts(&sys_run_level,RLf_REGISTRY);
 WallPaperInit;
+LBts(&sys_run_level,RLf_HOME);
+//@KEYPLUGINS@ (scripts/livewin.sh)
+ExePrint("Cd(\"B:/\");;\n#include \"~/HomeLocalize\"\n#include \"/Adam/Opt/Boot/MakeBoot\"\n"
+      "#include \"/Adam/Opt/Utils/MakeUtils\"\n#include \"~/HomeWrappers\"\n#include \"~/HomeKeyPlugIns\"\n");
 Cd("B:/Home");
+//HomeSys.HC's StartUpTasks().
 CTask *user1=User,*user2=User; //TempleOS's command prompt: type HolyC, Enter runs it
 Sleep(200);
 WinToTop(user1);
 WinTileVert;
+"Boot Time:%7.3fs\n",tS;
+XTalk(user1,"Cd;#include \"Once\";\n");
+Silent;
+ACInit("/*;!*/Bible.TXT*");
+Silent(OFF);
+"\nTempleOS V%5.3f\t%D %T\n\n",sys_os_version,sys_compile_time,sys_compile_time;
 SrvTaskCont; //Adam runs jobs, such as AdamErr()'s: a compile error waits for one

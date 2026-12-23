@@ -52,6 +52,8 @@ static int set1(SDL_Scancode s) {
     case SDL_SCANCODE_RCTRL: return 0xE01D;
     case SDL_SCANCODE_LALT: return 0x38;
     case SDL_SCANCODE_RALT: return 0xE038;
+    case SDL_SCANCODE_LGUI: return 0xE05B;  // the pull-down menu
+    case SDL_SCANCODE_RGUI: return 0xE05C;
     case SDL_SCANCODE_UP: return 0xE048;
     case SDL_SCANCODE_DOWN: return 0xE050;
     case SDL_SCANCODE_LEFT: return 0xE04B;

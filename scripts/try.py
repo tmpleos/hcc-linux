@@ -94,9 +94,9 @@ def run(f, S):
                    '\n'.join(stubs), flags=re.M | re.S).split('\n')
     def proto(l):
         # A stub for a function the unit defines becomes a prototype so earlier calls resolve.
-        for n in own | own_base:
-            if re.match(r'^[\w *]+\b' + n + r'\(.*\{.*\}\s*$', l):
-                return 'extern ' + re.sub(r'\)\s*\{.*\}\s*$', ');', l) if len(fs) > 1 or n in own_base else None
+        m = re.match(r'^[\w *]*[ *](\w+)\(.*\{.*\}\s*$', l)
+        if m and m.group(1) in own | own_base:
+            return 'extern ' + re.sub(r'\)\s*\{.*\}\s*$', ');', l) if len(fs) > 1 or m.group(1) in own_base else None
         return l
     out = [x for x in map(proto, stubs) if x is not None]
     pre = ''.join(x + '\n' for x in out if x.startswith('extern ') and '(' in x)
@@ -129,7 +129,7 @@ def run(f, S):
     src = f'{S}/t_{f.replace('/','_')}.HC'
     with open(src, 'w', encoding='latin-1') as o:
         o.write(pre + base + ''.join(unit(x, i == len(fs) - 1) for i, x in enumerate(fs)))
-    r = subprocess.run(['./target/debug/hcc', 'asm', src,
+    r = subprocess.run([os.environ.get('HCC', './target/debug/hcc'), 'asm', src,
                         '-i', f'{K}/KernelA.HH', *[a for h in HDRS for a in ('-i', h)], '-i', f'{K}/KernelB.HH',
                         '-i', f'{K}/KernelC.HH', '-i', f'{S}/kf_{f.replace('/','_')}.HH'],
                        capture_output=True, text=True)
