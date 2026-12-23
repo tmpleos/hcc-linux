@@ -1,6 +1,7 @@
 pub mod asm;
 pub mod ast;
 pub mod codegen;
+pub mod dynlib;
 pub mod error;
 pub mod ir;
 pub mod lexer;
@@ -48,6 +49,9 @@ pub fn compile_to_bytecode(src: &[u8], base: Option<&std::path::Path>) -> Result
     let mut all = prelude::needed(&tokens)?;
     all.append(&mut tokens);
     let prog = parser::parse(&all)?;
+    if let Some(f) = prog.cimports.first() {
+        return Err(error::Error::new(0, 0, format!("the VM cannot call C function '{}'", f.name)));
+    }
     ir::bytecode::generate(&prog).map_err(|m| error::Error::new(0, 0, m))
 }
 
@@ -57,6 +61,7 @@ pub fn compile_files_to_so(
     files: &[(&str, &[u8])],
     base: Option<&std::path::Path>,
     soname: &str,
+    search: &dynlib::Search,
     map: &mut error::SourceMap,
 ) -> Result<SharedLib, error::Error> {
     let mut tokens = lexer::lex_files(files, base, map)?;
@@ -97,7 +102,12 @@ pub fn compile_files_to_so(
     }
     let mut names: Vec<&str> = exports.iter().map(|f| f.name.as_str()).collect();
     names.push(&query);
-    let so = asm::assemble_so(&asm, &names, &data, soname)
+    let externs = dynlib::externs(&asm);
+    let imports = match externs.is_empty() {
+        true => None,
+        false => Some(dynlib::resolve(&externs, search).map_err(|m| error::Error::new(0, 0, m))?),
+    };
+    let so = asm::assemble_so(&asm, &names, &data, soname, imports.as_ref())
         .map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))?;
     let mut header = format!(
         "{HEADER_MARK} for {soname}. Do not edit. */\n#pragma once\n#include <stdint.h>\n\n\
@@ -228,5 +238,10 @@ pub struct SharedLib {
 /// HolyC source -> a Linux x86-64 ELF executable, with no external assembler or linker.
 pub fn compile_to_elf(src: &str) -> Result<Vec<u8>, error::Error> {
     let asm = compile_to_asm(src)?;
-    asm::assemble_elf(&asm).map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))
+    let externs = dynlib::externs(&asm);
+    let imports = match externs.is_empty() {
+        true => None,
+        false => Some(dynlib::resolve(&externs, &dynlib::Search::default()).map_err(|m| error::Error::new(0, 0, m))?),
+    };
+    asm::assemble_elf(&asm, imports.as_ref()).map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))
 }

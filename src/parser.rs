@@ -1,4 +1,4 @@
-use crate::ast::{CGlobal, CSig, BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
+use crate::ast::{CGlobal, CImport, CSig, BinOp, Conv, Dest, Expr, FOp, FnParams, Func, Loc, Piece, Program, Spec, Stmt, Ty};
 use crate::error::Error;
 use crate::lexer::{Tok, Token};
 use std::collections::HashMap;
@@ -39,6 +39,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         reg_hint: None,
         bound: HashMap::new(),
         bind: None,
+        c_bind: None,
+        cimports: Vec::new(),
         pop_mod: None,
     };
     let mut stmts = Vec::new();
@@ -69,7 +71,9 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
             p.next();
             continue;
         }
-        let ok = if Parser::is_ident(p.peek(), "_extern") {
+        let ok = if let Tok::CImport(sym) = &p.peek().tok {
+            p.c_import(sym.as_deref()).is_ok()
+        } else if Parser::is_ident(p.peek(), "_extern") {
             match p.bound_sym() {
                 Some(sym) => {
                     p.next();
@@ -186,7 +190,9 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
             }
             continue;
         }
-        if Parser::is_ident(p.peek(), "_extern") {
+        if let Tok::CImport(sym) = &p.peek().tok {
+            p.c_import(sym.as_deref())?;
+        } else if Parser::is_ident(p.peek(), "_extern") {
             match p.bound_sym() {
                 Some(sym) => {
                     p.next();
@@ -269,7 +275,8 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         .collect();
     csigs.sort_by(|a, b| a.name.cmp(&b.name));
     let cglobals = p.c_globals();
-    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks, csigs, cglobals })
+    let cimports = std::mem::take(&mut p.cimports);
+    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks, csigs, cglobals, cimports })
 }
 
 #[derive(Clone)]
@@ -447,6 +454,9 @@ struct Parser<'a> {
     bound: HashMap<String, String>,
     /// Set while parsing a bound prototype: the asm label its generated body calls.
     bind: Option<String>,
+    /// Set to the C symbol while `func` reads an `extern "C"` prototype.
+    c_bind: Option<String>,
+    cimports: Vec<CImport>,
     /// `argpop` (true) or `noargpop` (false) before the declaration being parsed.
     pop_mod: Option<bool>,
     defined: std::collections::HashSet<String>,
@@ -1240,6 +1250,8 @@ impl<'a> Parser<'a> {
     fn parse_type(&mut self) -> Result<Ty, Error> {
         let t = self.next();
         let mut ty = match &t.tok {
+            // `U0 *` is an untyped address, handled as a byte pointer.
+            Tok::Ident(id) if id == "U0" && self.peek().tok == Tok::Star => Some(Ty::U8),
             Tok::Ident(id) => Ty::from_name(id).or_else(|| self.class_id(id).map(Ty::Class)),
             _ => None,
         }
@@ -1342,7 +1354,7 @@ impl<'a> Parser<'a> {
 
     fn func(&mut self) -> Result<Func, Error> {
         let pop_mod = self.pop_mod.take();
-        let ret = if Self::is_ident(self.peek(), "U0") {
+        let ret = if Self::is_ident(self.peek(), "U0") && self.peek_at(1).tok != Tok::Star {
             self.next();
             None
         } else {
@@ -1364,10 +1376,13 @@ impl<'a> Parser<'a> {
         if KEYWORDS.contains(&name.as_str()) {
             return Self::err(nt, format!("'{name}' is a keyword, not a function name"));
         }
+        if !self.prescan && self.c_bind.is_none() && self.cimports.iter().any(|c| c.name == *name) {
+            return Self::err(nt, format!("'{name}' is already declared extern \"C\""));
+        }
         // HolyC lets a later file define a function again (Gr/SpriteMesh.HC and DolDoc/DocGr.HC each
         // have a file-local `DrawIt`): the new one replaces the name for the code after it, while
         // earlier references keep the old one. It gets its own symbol `name.N`.
-        let sym = if !self.prescan && self.defined.contains(name) {
+        let sym = if !self.prescan && self.c_bind.is_none() && self.defined.contains(name) {
             self.uid += 1;
             let s = format!("{name}.{}", self.uid);
             self.alias.insert(name.clone(), s.clone());
@@ -1486,6 +1501,9 @@ impl<'a> Parser<'a> {
         let pops = pop_mod.unwrap_or(!variadic);
         // An `I64 class` result (CDate) comes back in RAX, as TempleOS-compiled callers expect.
         let hidden = matches!(ret_ty, Some(Ty::Class(c)) if !self.classes[c].prim) as usize;
+        if let Some(symbol) = self.c_bind.take() {
+            return self.c_func(nt, name, symbol, names, defaults, ret, variadic);
+        }
         if let Some(label) = self.bind.take() {
             return self.bound_func(nt, name, label, names, defaults, ret, variadic, pops);
         }
@@ -1604,6 +1622,69 @@ impl<'a> Parser<'a> {
             empty = false;
         }
         Ok(params)
+    }
+
+    /// `extern "C" ["symbol"] T Name(params);`
+    fn c_import(&mut self, symbol: Option<&str>) -> Result<(), Error> {
+        let at = self.next();
+        if !self.is_func_def() {
+            return Self::err(at, "extern \"C\" needs a function prototype");
+        }
+        let mut n = 1;
+        while self.peek_at(n).tok == Tok::Star {
+            n += 1;
+        }
+        let Tok::Ident(name) = &self.peek_at(n).tok else { unreachable!() };
+        let symbol = symbol.unwrap_or(name).to_string();
+        if symbol.starts_with(|c: char| c.is_ascii_digit()) || !is_ident_name(&symbol) {
+            return Self::err(at, format!("'{symbol}' is not a C function name"));
+        }
+        self.c_bind = Some(symbol);
+        let done = self.func();
+        self.c_bind = None;
+        done.map(|_| ())
+    }
+
+    /// The rest of an `extern "C"` prototype. Codegen writes the function (`c_import`): it takes
+    /// HolyC's arguments and calls the C one. The result here is not used.
+    #[allow(clippy::too_many_arguments)]
+    fn c_func(
+        &mut self,
+        nt: &Token,
+        name: &str,
+        symbol: String,
+        names: Vec<(&'a Token, Ty)>,
+        defaults: Vec<Option<Expr>>,
+        ret: Option<Ty>,
+        variadic: bool,
+    ) -> Result<Func, Error> {
+        if names.iter().any(|(_, ty)| matches!(ty, Ty::Class(_))) || matches!(ret, Some(Ty::Class(_))) {
+            return Self::err(nt, format!("C function '{name}' cannot take or return a class by value; use a pointer"));
+        }
+        self.expect(Tok::Semi, "';' after the prototype")?;
+        let param_tys: Vec<Ty> = names.iter().map(|(_, ty)| ty.clone()).collect();
+        let import = CImport {
+            name: name.to_string(),
+            symbol,
+            params: param_tys.iter().map(|t| (*t == Ty::F64, t.conv())).collect(),
+            float_ret: ret == Some(Ty::F64),
+            ret_conv: ret.as_ref().map_or(Conv::I64, Ty::conv),
+            variadic,
+        };
+        let returns_value = ret.is_some();
+        self.funcs.insert(name.to_string(), Sig { params: names.len(), defaults, param_tys, ret, variadic, pops: !variadic });
+        if !self.prescan {
+            match self.cimports.iter().find(|c| c.name == name) {
+                // A header read twice.
+                Some(old) if *old == import => {}
+                Some(_) => return Self::err(nt, format!("'{name}' is declared extern \"C\" with another prototype")),
+                None if self.defined.contains(name) => {
+                    return Self::err(nt, format!("'{name}' is defined in HolyC and cannot be extern \"C\" too"));
+                }
+                None => self.cimports.push(import),
+            }
+        }
+        Ok(Func { name: name.to_string(), params: 0, returns_value, param_convs: Vec::new(), ret_conv: Conv::I64, variadic, pops: !variadic, body: Vec::new(), slots: 0 })
     }
 
     /// At `_extern SYM ...`: SYM, if this prototype is bound to asm (and not generated yet).
@@ -1730,8 +1811,9 @@ impl<'a> Parser<'a> {
             return Self::err(t, format!("call to undefined function '{name}'"));
         };
         let (params, param_tys, ret, variadic, pops) = (sig.params, sig.param_tys.clone(), sig.ret.clone(), sig.variadic, sig.pops);
+        let is_c = self.cimports.iter().any(|c| c.name == name);
         let mut args = args;
-        let extra: Vec<Expr> = if variadic && args.len() > params {
+        let mut extra: Vec<Expr> = if variadic && args.len() > params {
             let mut rest = Vec::new();
             for (k, a) in args.split_off(params).into_iter().enumerate() {
                 match a {
@@ -1747,6 +1829,18 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        if is_c && variadic {
+            // C takes `F64`s in other registers than integers, so tell the callee which are which.
+            let given = tys.get(params..).unwrap_or(&[]);
+            if given.len() > 63 {
+                return Self::err(t, format!("'{name}' is a C function: at most 63 arguments for `...`"));
+            }
+            if given.iter().flatten().any(|ty| matches!(ty, Ty::Class(c) if !self.classes[*c].prim)) {
+                return Self::err(t, format!("C function '{name}' cannot take a class by value; use a pointer"));
+            }
+            let mask = given.iter().enumerate().filter(|(_, ty)| **ty == Some(Ty::F64)).fold(0, |m, (i, _)| m | 1i64 << i);
+            extra.insert(0, Expr::Num(mask));
+        }
         if args.len() > params {
             return Self::err(t, format!("'{name}' takes {params} argument(s), got {}", args.len()));
         }
@@ -2108,6 +2202,7 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Some(st))
             }
+            Tok::Ident(id) if id == "U0" && self.peek_at(1).tok == Tok::Star => self.decl().map(Some),
             Tok::Ident(id) if id == "U0" => Self::err(t, "'U0' can only be a function return type"),
             Tok::Ident(id) if id == "if" => self.if_stmt().map(Some),
             Tok::Ident(id) if id == "while" => self.while_stmt().map(Some),
@@ -3541,6 +3636,9 @@ impl<'a> Parser<'a> {
                     && !matches!(self.peek_at(1).tok, Tok::Arrow | Tok::Dot | Tok::LBracket)
                     && let Some(sig) = self.funcs.get(n)
                 {
+                    if sig.variadic && self.cimports.iter().any(|c| c.name == *n) {
+                        return Self::err(self.peek(), format!("cannot take the address of '{n}': a C function with `...` can only be called by name"));
+                    }
                     let ret = sig.ret.clone().map(Box::new);
                     let params = FnParams {
                         va: sig.variadic.then_some(sig.params),

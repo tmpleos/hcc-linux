@@ -11,6 +11,8 @@ const USAGE: &str = "usage:
   hcc vm <file.HC> [-o out.hcb]  compile to text bytecode
 several files form one program (later files see earlier ones)
 -i <header.HH> (repeatable) includes a header first, as if the file began with #include
+-l<name> (repeatable) links the C library lib<name>.so, for extern \"C\" functions; -L<dir> adds a
+directory to look in. libc is always searched
 add --as to build/run to use binutils (`as` + `ld`) instead of the built-in assembler and ELF writer";
 
 fn main() -> ExitCode {
@@ -31,6 +33,7 @@ fn real_main() -> Result<ExitCode, String> {
     let mut use_as = false;
     let mut shared = false;
     let mut pre: Vec<&str> = Vec::new();
+    let mut search = hcc::dynlib::Search::default();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         if a == "--as" {
@@ -41,6 +44,12 @@ fn real_main() -> Result<ExitCode, String> {
             pre.push(it.next().ok_or("-i needs an argument")?);
         } else if a == "-o" {
             out = Some(it.next().ok_or("-o needs an argument")?);
+        } else if let Some(v) = a.strip_prefix("-L") {
+            let dir = if v.is_empty() { it.next().ok_or("-L needs an argument")? } else { v };
+            search.dirs.push(PathBuf::from(dir));
+        } else if let Some(v) = a.strip_prefix("-l") {
+            let name = if v.is_empty() { it.next().ok_or("-l needs an argument")? } else { v };
+            search.libs.push(name.to_string());
         } else {
             files.push(a);
         }
@@ -69,7 +78,7 @@ fn real_main() -> Result<ExitCode, String> {
         }
         let out = out.map(PathBuf::from).unwrap_or_else(|| Path::new(file).with_extension("so"));
         let soname = out.file_name().and_then(|n| n.to_str()).ok_or("bad output name")?;
-        let lib = hcc::compile_files_to_so(&srcs, base.as_deref(), soname, &mut map).map_err(|e| map.render(&e, file))?;
+        let lib = hcc::compile_files_to_so(&srcs, base.as_deref(), soname, &search, &mut map).map_err(|e| map.render(&e, file))?;
         for n in &lib.notes {
             eprintln!("{}", map.render_as(n, file, "note"));
         }
@@ -104,16 +113,24 @@ fn real_main() -> Result<ExitCode, String> {
         "build" => {
             let default = Path::new(file).with_extension("");
             let out = out.map(PathBuf::from).unwrap_or(default);
-            emit(&asm, use_as, &out)?;
+            emit(&asm, use_as, &search, &out)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
             let dir = env::temp_dir().join(format!("hcc-{}", std::process::id()));
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let exe = dir.join("a.out");
-            let built = emit(&asm, use_as, &exe);
+            let built = emit(&asm, use_as, &search, &exe);
             let status = built.and_then(|_| {
-                Command::new(&exe).status().map_err(|e| format!("running program: {e}"))
+                let mut cmd = Command::new(&exe);
+                if !search.dirs.is_empty() {
+                    // Libraries found through -L are found there again when the program starts.
+                    let old = env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty());
+                    let dirs = search.dirs.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()));
+                    let all = dirs.chain(old.iter().flat_map(env::split_paths));
+                    cmd.env("LD_LIBRARY_PATH", env::join_paths(all).map_err(|e| e.to_string())?);
+                }
+                cmd.status().map_err(|e| format!("running program: {e}"))
             });
             let _ = fs::remove_dir_all(&dir);
             Ok(ExitCode::from(status?.code().unwrap_or(1) as u8))
@@ -123,17 +140,19 @@ fn real_main() -> Result<ExitCode, String> {
 }
 
 /// Produce the executable `out`, with the built-in assembler or (`use_as`) binutils.
-fn emit(asm: &str, use_as: bool, out: &Path) -> Result<(), String> {
+fn emit(asm: &str, use_as: bool, search: &hcc::dynlib::Search, out: &Path) -> Result<(), String> {
+    let externs = hcc::dynlib::externs(asm);
+    let imports = if externs.is_empty() { None } else { Some(hcc::dynlib::resolve(&externs, search)?) };
     if use_as {
-        return assemble_and_link(asm, out);
+        return assemble_and_link(asm, imports.as_ref(), out);
     }
-    let elf = hcc::asm::assemble_elf(asm).map_err(|e| format!("internal assembler error: {e}"))?;
+    let elf = hcc::asm::assemble_elf(asm, imports.as_ref()).map_err(|e| format!("internal assembler error: {e}"))?;
     fs::write(out, elf).map_err(|e| format!("{}: {e}", out.display()))?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(out, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
 }
 
-fn assemble_and_link(asm: &str, out: &Path) -> Result<(), String> {
+fn assemble_and_link(asm: &str, imports: Option<&hcc::dynlib::Imports>, out: &Path) -> Result<(), String> {
     let dir = env::temp_dir().join(format!("hcc-obj-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let s = dir.join("out.s");
@@ -141,7 +160,12 @@ fn assemble_and_link(asm: &str, out: &Path) -> Result<(), String> {
     fs::write(&s, asm).map_err(|e| e.to_string())?;
     let result = (|| {
         run(Command::new("as").arg("-o").arg(&o).arg(&s), "as")?;
-        run(Command::new("ld").arg("-o").arg(out).arg(&o), "ld")
+        let mut ld = Command::new("ld");
+        ld.arg("-o").arg(out).arg(&o);
+        if let Some(i) = imports {
+            ld.args(["-dynamic-linker", hcc::asm::INTERP]).args(&i.paths);
+        }
+        run(&mut ld, "ld")
     })();
     let _ = fs::remove_dir_all(&dir);
     result

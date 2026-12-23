@@ -128,6 +128,7 @@ hcc asm   <file.HC>...            print the generated assembly (Intel syntax)
 
 several files form one program; later files see earlier ones
 -i <header.HH>   include a header first, as if the file began with #include (repeatable)
+-l<name>         link the C library lib<name>.so (repeatable); -L<dir> adds a directory to look in
 --as             build through binutils (as + ld) instead of the built-in assembler
 ```
 
@@ -161,8 +162,42 @@ Limits:
 - Threads: each has its own `try` handlers and `except_ch`, and the built-in heap is locked. Your globals and `static`
   variables are shared and unlocked, and other library routines are not known to be thread-safe.
 - TempleOS Kernel code (tasks, `Fs`) is not set up in a library.
-- HolyC code cannot call C functions directly. A host can pass their addresses in, and an `asm` bridge
-  can call them.
+
+## Calling C functions
+
+```c
+extern "C" F64 cos(F64 x);
+extern "C" I32 printf(U8 *fmt, ...);
+extern "C" "strlen" I64 CLen(U8 *s);   // the C name, then the HolyC one
+printf("%.3f %d\n", cos(1.0), CLen("hello"));
+```
+
+```console
+$ hcc run demo.HC -lm
+0.540 5
+```
+
+A prototype after `extern "C"` names a function of a C library. libc is always searched; name others
+with `-l` (`-l:libfoo.so.3` for an exact file) and their directories with `-L`. This works in programs and in
+`--shared` libraries. Such a program is linked dynamically, by hcc itself; all others stay static.
+`hcc run` finds `-L` libraries when it starts the program; a built program needs them installed or in
+`LD_LIBRARY_PATH`.
+
+| C | HolyC |
+|---|---|
+| `char`, `short`, `int`, `long` | `I8`, `I16`, `I32`, `I64` (`U8` ... `U64` if unsigned) |
+| `double` | `F64` |
+| `void`, `void *`, `char *` | `U0`, `U0 *`, `U8 *` |
+
+Limits:
+
+- `float`, `long double` and structs passed or returned by value are not supported; pointers to classes
+  are. HolyC packs classes, so add the padding a C struct has.
+- C cannot call back into HolyC through a function pointer (`qsort`): the calling conventions differ.
+- A `...` function can only be called by name, with at most 63 extra arguments. Write `1.0`, not `1`, for `%f`.
+- HolyC prints at once and C's `printf` buffers, so mixed output can change order when it goes to a file or
+  pipe. Call C's `fflush(NULL)` in between.
+- C library variables (`environ`, `stdout`) and code compiled by `hcc vm` are left out.
 
 ## Examples
 

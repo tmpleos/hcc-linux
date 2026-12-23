@@ -337,3 +337,108 @@ fn shared_library_is_callable_from_c() {
     assert!(String::from_utf8_lossy(&built.stderr).contains("Sum is not exported"));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded\n1 41 one\n12345678\n1234.5\n-1 7 3\nhi C 42\n9\n101 101 one zero\nthreads 0\n0 0 0 1\n5 500 9 27 537\n0 1 9 5 0 0.0 1 1 2.5 7\n1\n102 1\n");
 }
+
+/// A fresh directory for one test's files.
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("hcc-{name}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn succeed(c: &mut Command) -> std::process::Output {
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{c:?}: {}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+#[test]
+fn holyc_calls_c_functions() {
+    // A C library and libc, through both backends and both linkers.
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cimport");
+    let dir = temp_dir("cimport");
+    succeed(Command::new("cc").args(["-O1", "-fno-omit-frame-pointer", "-shared", "-fPIC"]).arg(format!("{src}/clib.c")).arg("-o").arg(dir.join("libclib.so")));
+    let want = fs::read(format!("{src}/main.expected")).unwrap();
+    for (n, (noir, tool)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+        let exe = dir.join(format!("main{n}"));
+        let mut hcc = Command::new(env!("CARGO_BIN_EXE_hcc"));
+        hcc.arg("build").arg(format!("{src}/main.HC")).arg("-L").arg(&dir).args(["-lclib", "-l", "m", "-o"]).arg(&exe);
+        if noir {
+            hcc.env("HCC_NOIR", "1");
+        }
+        if tool {
+            hcc.arg("--as");
+        }
+        succeed(&mut hcc);
+        let out = succeed(Command::new(&exe).arg("arg").env("LD_LIBRARY_PATH", &dir).env("HCC_CIMPORT", "yes"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want), "HCC_NOIR: {noir}, --as: {tool}");
+    }
+    // `run` finds the library through -L alone.
+    fs::write(dir.join("run.HC"), "extern \"C\" I32 neg32();\n\"%d\\n\",neg32;\n").unwrap();
+    let out = succeed(Command::new(env!("CARGO_BIN_EXE_hcc")).arg("run").arg(dir.join("run.HC")).arg(format!("-L{}", dir.display())).arg("-lclib"));
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "-70000\n");
+}
+
+#[test]
+fn c_buffers_are_written_however_the_program_ends() {
+    let dir = temp_dir("cexit");
+    let run = |end: &str| {
+        let f = dir.join("exit.HC");
+        fs::write(&f, format!("extern \"C\" I32 printf(U8 *fmt,...);\nprintf(\"buffered\");\n{end}\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("run").arg(&f).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let text = |s: &str| s.to_string();
+    let results = [run(""), run("SysExit(3);"), run("throw('Bad');")];
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(results[0], (Some(0), text("buffered"), text("")));
+    assert_eq!(results[1], (Some(3), text("buffered"), text("")));
+    assert_eq!(results[2], (Some(1), text("buffered"), text("unhandled exception\n")));
+}
+
+#[test]
+fn shared_library_calls_c_functions() {
+    // C -> HolyC library -> C, with `try` handlers in thread-local storage.
+    let dir = temp_dir("cimport-so");
+    fs::write(
+        dir.join("lib.HC"),
+        "extern \"C\" F64 sqrt(F64 x);\nextern \"C\" I32 snprintf(U8 *buf,I64 size,U8 *fmt,...);\n\
+         F64 Hyp(F64 a,F64 b) { return sqrt(a*a+b*b); }\n\
+         I64 Fmt(U8 *buf,I64 n) { try { snprintf(buf,32,\"%ld %.2f\",n,Hyp(3,4)); throw('X'); } catch return n+1; return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.c"),
+        "#include <stdio.h>\n#include \"libuse.h\"\nint main(void) {\n  char b[32];\n  long r = Fmt(b, 7);\n  \
+         printf(\"%s %ld %.1f\\n\", b, r, Hyp(6, 8));\n  return 0;\n}\n",
+    )
+    .unwrap();
+    succeed(Command::new(env!("CARGO_BIN_EXE_hcc")).current_dir(&dir).args(["build", "--shared", "lib.HC", "-lm", "-o", "libuse.so"]));
+    succeed(Command::new("cc").current_dir(&dir).args(["main.c", "-L.", "-luse", "-Wl,-rpath,$ORIGIN", "-o", "main"]));
+    let out = succeed(&mut Command::new(dir.join("main")));
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7 5.00 8 10.0\n");
+}
+
+#[test]
+fn c_import_errors() {
+    let dir = temp_dir("cimport-bad");
+    let f = dir.join("bad.HC");
+    for (src, args, want) in [
+        ("extern \"C\" F64 no_such_fn(F64 x);\nno_such_fn(1.0);", &[][..], "C function 'no_such_fn' is not in libc.so.6"),
+        ("extern \"C\" I64 strlen(U8 *s);\nstrlen(\"\");", &["-lno_such_lib"], "-lno_such_lib: no x86-64 shared library"),
+        ("extern \"C\" I64 abs(I64 a);\nI64 abs(I64 a) { return a; }", &[], "already declared extern \"C\""),
+        ("I64 abs(I64 a) { return a; }\nextern \"C\" I64 abs(I64 a);", &[], "is defined in HolyC"),
+        ("extern \"C\" I64 abs(I64 a);\nextern \"C\" I64 abs(F64 a);", &[], "with another prototype"),
+        ("class P { I64 a, b; };\nextern \"C\" U0 put(P p);", &[], "class by value"),
+        ("extern \"C\" I32 printf(U8 *fmt,...);\nI64 p=&printf;", &[], "cannot take the address of 'printf'"),
+        ("extern \"C\" I64 environ;", &[], "needs a function prototype"),
+        ("extern \"C\" \"no-name\" I64 F();", &[], "'no-name' is not a C function name"),
+    ] {
+        fs::write(&f, src).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("build").arg(&f).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(want), "{src}\n{err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

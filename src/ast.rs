@@ -19,6 +19,8 @@ pub struct Program {
     pub thunks: Vec<(String, Vec<bool>)>,
     /// The latest definition of every function, as a shared library could export it.
     pub csigs: Vec<CSig>,
+    /// `extern "C"` functions.
+    pub cimports: Vec<CImport>,
 }
 
 /// A function's signature as C sees it.
@@ -35,6 +37,20 @@ pub struct CSig {
     pub pops: bool,
     /// Why C cannot call it, if it cannot.
     pub unsupported: Option<&'static str>,
+}
+
+/// `extern "C" T name(params);`: a function of a C library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CImport {
+    pub name: String,
+    /// Its name in the library.
+    pub symbol: String,
+    /// Each parameter: is it an `F64`, and how an integer one is extended.
+    pub params: Vec<(bool, Conv)>,
+    pub float_ret: bool,
+    pub ret_conv: Conv,
+    /// Takes `...`: the first extra argument is a mask of which of the others are `F64`.
+    pub variadic: bool,
 }
 
 /// A global a shared library can export.

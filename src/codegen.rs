@@ -12,7 +12,7 @@
 //! rax, rbx, rcx, rdx, r8 and r9 and keeps rsi, rdi and r10-r15, which TempleOS code holds
 //! variables in. Stack alignment is not maintained, as nothing here calls into libc.
 use std::collections::{HashMap, HashSet};
-use crate::ast::{BinOp, CSig, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
+use crate::ast::{BinOp, CImport, CSig, Conv, Dest, Expr, FOp, Func, Loc, Piece, Program, Stmt};
 use std::fmt::Write;
 
 const SYS_WRITE: u32 = 1;
@@ -390,6 +390,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
     out.push_str(&g.bss);
     match exports {
         None => {
+            let uses_c = !prog.cimports.is_empty();
             out.push_str(".text\n.globl _start\n_start:\n");
             // The prelude's `ArgC` and friends read the kernel's initial stack through this global.
             // Its declaration zeroes it with the other globals, so the stack pointer is kept in
@@ -403,9 +404,19 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
                 );
                 out.push_str(".section .bss\nhc__argsp0: .zero 8\n.text\n");
             }
+            if uses_c {
+                // libc sets itself up, runs the program and exits.
+                out.push_str(C_START);
+                c_enter(&mut out);
+            }
             out.push_str(&text);
-            writeln!(out, "    mov eax, {SYS_EXIT}").unwrap();
-            out.push_str("    xor edi, edi\n    syscall\n");
+            if uses_c {
+                out.push_str("    xor eax, eax\n");
+                c_leave(&mut out);
+            } else {
+                writeln!(out, "    mov eax, {SYS_EXIT}").unwrap();
+                out.push_str("    xor edi, edi\n    syscall\n");
+            }
         }
         Some(exports) => {
             out.push_str(".text\n.globl hc__init\nhc__init:\n");
@@ -444,11 +455,38 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
     if g.uses_print {
         out.push_str(PRINT_RT);
     }
-    if g.uses_exc {
+    if g.uses_exc && prog.cimports.is_empty() {
         out.push_str(THROW);
+    } else if g.uses_exc {
+        // An unhandled exception ends the process through libc, on the stack it was thrown on.
+        let throw = THROW
+            .replacen("_throw:\n", "_throw:\n    mov rdx, rsp\n", 1)
+            .replacen(".Lthrow_none:\n", ".Lthrow_none:\n    mov rsp, rdx\n    and rsp, -16\n", 1)
+            .replacen("    mov eax, 60\n    mov edi, 1\n    syscall\n", "    mov edi, 1\n    call qword ptr [rip + hcrt_exit]\n", 1);
+        out.push_str(&throw);
     }
     if g.uses_pow {
         out.push_str(POW_I64);
+    }
+    if !prog.cimports.is_empty() {
+        for f in &prog.cimports {
+            c_import(&mut out, f);
+        }
+        let mut runtime = vec![("hcrt_exit".to_string(), "exit")];
+        if exports.is_none() {
+            runtime.push(("hcrt_start".to_string(), "__libc_start_main"));
+        }
+        // The loader writes the functions' addresses into these words.
+        let words: Vec<(String, &str)> =
+            prog.cimports.iter().map(|f| (format!("hci_{}", f.name), f.symbol.as_str())).chain(runtime).collect();
+        let mut seen = std::collections::HashSet::new();
+        for (_, symbol) in words.iter().filter(|(_, s)| seen.insert(*s)) {
+            writeln!(out, ".extern {symbol}").unwrap();
+        }
+        out.push_str(".data\n.balign 8\n");
+        for (label, symbol) in &words {
+            writeln!(out, "{label}: .quad {symbol}").unwrap();
+        }
     }
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     out
@@ -461,6 +499,123 @@ fn c_enter(out: &mut String) {
 
 fn c_leave(out: &mut String) {
     out.push_str("    lea rsp, [rbp - 40]\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    pop rbp\n    ret\n");
+}
+
+/// `_start` of a program that uses C libraries: `__libc_start_main(hc__main, argc, argv, ...)`, as crt1.o does.
+const C_START: &str = "    xor ebp, ebp
+    mov r9, rdx
+    pop rsi
+    mov rdx, rsp
+    and rsp, -16
+    push rax
+    push rsp
+    xor r8d, r8d
+    xor ecx, ecx
+    lea rdi, [rip + hc__main]
+    call qword ptr [rip + hcrt_start]
+hc__main:
+";
+
+/// Where System V puts each argument: the number of an integer or float register, or a stack slot.
+enum Place {
+    Int(usize),
+    Float(usize),
+    Stack(usize),
+}
+
+/// The function behind `extern "C" T name(...);`: it takes its arguments as HolyC functions do,
+/// passes them as System V wants (on a 16-byte aligned stack) and returns the result in RAX. It
+/// keeps the registers HolyC callers expect kept and C may change; C keeps the others.
+fn c_import(out: &mut String, f: &CImport) {
+    const INT: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+    let (mut ints, mut floats, mut stack) = (0, 0, 0);
+    let places: Vec<Place> = f
+        .params
+        .iter()
+        .map(|&(float, _)| {
+            let (used, limit) = if float { (&mut floats, 8) } else { (&mut ints, 6) };
+            if *used == limit {
+                stack += 1;
+                return Place::Stack(stack - 1);
+            }
+            *used += 1;
+            if float { Place::Float(*used - 1) } else { Place::Int(*used - 1) }
+        })
+        .collect();
+    let n = f.params.len();
+    writeln!(out, ".text\nhcf_{}:\n    push rbp\n    mov rbp, rsp", f.name).unwrap();
+    out.push_str("    push rsi\n    push rdi\n    push r10\n    push r11\n    push r12\n");
+    // The argument registers are filled from 6 + 8 words below the saved ones, the integer ones first.
+    let word = |i: usize| format!("[rbp - {}]", 40 + 8 * (14 - i));
+    writeln!(out, "    sub rsp, {}", 8 * (14 + stack)).unwrap();
+    if f.variadic {
+        // Room for every extra argument, more than can be needed.
+        writeln!(out, "    mov rax, [rbp + {}]\n    shl rax, 3\n    sub rsp, rax", 16 + 8 * n).unwrap();
+    }
+    out.push_str("    and rsp, -16\n");
+    for (i, (place, &(_, conv))) in places.iter().zip(&f.params).enumerate() {
+        writeln!(out, "    mov rax, [rbp + {}]", 16 + 8 * i).unwrap();
+        out.push_str(widen(conv));
+        match place {
+            Place::Int(r) => writeln!(out, "    mov {}, rax", word(*r)),
+            Place::Float(r) => writeln!(out, "    mov {}, rax", word(6 + r)),
+            Place::Stack(s) => writeln!(out, "    mov [rsp + {}], rax", 8 * s),
+        }
+        .unwrap();
+    }
+    if f.variadic {
+        // rdi: arguments left, rsi: the next one, r10: which are floats, r8 and r9: integer and
+        // float registers used, r11: the next stack slot.
+        writeln!(
+            out,
+            "    mov rdi, [rbp + {argc}]\n    dec rdi\n    lea rsi, [rbp + {extra}]\n    mov r10, [rbp + {mask}]\n    \
+             mov r8d, {ints}\n    mov r9d, {floats}\n    lea r11, [rsp + {stack}]\n\
+             .Lcva_{name}:\n    test rdi, rdi\n    jz .Lcvd_{name}\n    dec rdi\n    mov rax, [rsi]\n    add rsi, 8\n    \
+             mov rdx, r10\n    shr r10, 1\n    and rdx, 1\n    jnz .Lcvf_{name}\n    \
+             cmp r8, 6\n    jge .Lcvs_{name}\n    mov [rbp + r8*8 - 152], rax\n    inc r8\n    jmp .Lcva_{name}\n\
+             .Lcvf_{name}:\n    cmp r9, 8\n    jge .Lcvs_{name}\n    mov [rbp + r9*8 - 104], rax\n    inc r9\n    jmp .Lcva_{name}\n\
+             .Lcvs_{name}:\n    mov [r11], rax\n    add r11, 8\n    jmp .Lcva_{name}\n\
+             .Lcvd_{name}:\n    mov r10, r9",
+            name = f.name,
+            argc = 16 + 8 * n,
+            mask = 24 + 8 * n,
+            extra = 32 + 8 * n,
+            stack = 8 * stack,
+        )
+        .unwrap();
+    }
+    // A variadic function's extra arguments may use any of them.
+    let (ints, floats) = if f.variadic { (6, 8) } else { (ints, floats) };
+    for r in 0..floats {
+        writeln!(out, "    mov rax, {}\n    movq xmm{r}, rax", word(6 + r)).unwrap();
+    }
+    for (r, reg) in INT.iter().enumerate().take(ints) {
+        writeln!(out, "    mov {reg}, {}", word(r)).unwrap();
+    }
+    if f.variadic {
+        out.push_str("    mov rax, r10\n");
+    }
+    writeln!(out, "    call qword ptr [rip + hci_{}]", f.name).unwrap();
+    out.push_str(if f.float_ret { "    movq rax, xmm0\n" } else { widen(f.ret_conv) });
+    out.push_str("    lea rsp, [rbp - 40]\n    pop r12\n    pop r11\n    pop r10\n    pop rdi\n    pop rsi\n    pop rbp\n");
+    if f.variadic || n == 0 {
+        out.push_str("    ret\n");
+    } else {
+        writeln!(out, "    ret {}", 8 * n).unwrap();
+    }
+}
+
+/// Extend the value of a narrow type to all of RAX.
+fn widen(conv: Conv) -> &'static str {
+    match conv {
+        Conv::I8 => "    movsx rax, al\n",
+        Conv::U8 => "    movzx eax, al\n",
+        Conv::I16 => "    movsx rax, ax\n",
+        Conv::U16 => "    movzx eax, ax\n",
+        Conv::I32 => "    movsxd rax, eax\n",
+        Conv::U32 => "    mov eax, eax\n",
+        Conv::I64 => "",
+    }
 }
 
 /// `name:` takes System V arguments and calls the HolyC function with TempleOS's convention.

@@ -1,0 +1,14 @@
+heap 35000
+results -5 -300 -70000 250 4000000000
+arguments 2870.0 -1 -1
+variadic 0.00 1.50 2547.50
+kept 380
+aligned 1 1 2
+nested 13
+pointer 1.540
+upper Q
+42|str|2.50|-9
+class 1010101
+yes 2 arg
+caught
+C's buffer is written at the end, 1.5

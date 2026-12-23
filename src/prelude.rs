@@ -403,6 +403,17 @@ pub(crate) fn defines(user: &[Token], name: &str) -> bool {
     })
 }
 
+/// Whether the program declares C function `name` (`extern "C" T name(...);`).
+fn declares_c(user: &[Token], name: &str) -> bool {
+    user.iter().enumerate().filter(|(_, t)| matches!(t.tok, Tok::CImport(_))).any(|(i, _)| {
+        let paren = user[i..].iter().position(|t| t.tok == Tok::LParen);
+        paren.is_some_and(|p| matches!(&user[i + p - 1].tok, Tok::Ident(n) if n == name))
+    })
+}
+
+/// `SysExit` of a program that uses C libraries: libc's `exit` writes out its buffers first.
+const C_EXIT: &str = "extern \"C\" \"exit\" U0 _hc_exit(I32 code); U0 SysExit(I64 code = 0) { _hc_exit(code); }";
+
 /// Tokens of the prelude chunks `user` needs (without the trailing `Eof`), in dependency order.
 /// Does a print-statement format use something only the runtime formatter handles?
 pub fn needs_runtime_fmt(fmt: &[u8]) -> bool {
@@ -440,11 +451,13 @@ pub fn needed(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
     }
     // TempleOS asm the program carries (`_extern _POW F64 Pow(...)` + `_POW::`) beats the prelude.
     let asm = crate::parser::asm_backed(user);
+    let uses_c = user.iter().any(|t| matches!(t.tok, Tok::CImport(_)));
     let mut lexed: Vec<Option<Vec<Token>>> = vec![None; CHUNKS.len()];
     loop {
         let mut grew = false;
         for (i, (name, src)) in CHUNKS.iter().enumerate() {
-            if lexed[i].is_none() && !defines(user, name) && !asm.contains(*name) && used.iter().any(|u| u == name) {
+            if lexed[i].is_none() && !defines(user, name) && !declares_c(user, name) && !asm.contains(*name) && used.iter().any(|u| u == name) {
+                let src = if uses_c && *name == "SysExit" { C_EXIT } else { *src };
                 let mut toks = crate::lexer::lex(src)?;
                 toks.pop(); // Eof
                 for t in &mut toks {

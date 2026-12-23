@@ -7,6 +7,8 @@ pub enum Tok {
     /// Raw text of an `asm { ... }` block (without the braces).
     Asm(String),
     Ident(String),
+    /// `extern "C"`, or `extern "C" "symbol"` for a C function known here by another name.
+    CImport(Option<String>),
     Int(i64),
     /// A floating-point literal, as the bits of an `f64`.
     Float(u64),
@@ -271,6 +273,24 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
         k += 1;
     }
     let mut out = kept;
+    // `extern "C" ["symbol"]` before a prototype becomes one token.
+    for k in 0..out.len() {
+        if matches!(&out[k].tok, Tok::Ident(n) if n == "extern")
+            && matches!(out.get(k + 1).map(|t| &t.tok), Some(Tok::Str(s)) if c_text(s) == "C")
+        {
+            let symbol = match out.get(k + 2).map(|t| &t.tok) {
+                Some(Tok::Str(s)) => Some(c_text(s)),
+                _ => None,
+            };
+            // The strings go when literals are concatenated below.
+            out[k + 1].tok = Tok::Cont;
+            if symbol.is_some() {
+                out[k + 2].tok = Tok::Cont;
+            }
+            out[k].tok = Tok::CImport(symbol);
+        }
+    }
+    out.retain(|t| t.tok != Tok::Cont);
     // `_intern` (compiler intrinsic) and `extern` function prototypes are declarations only:
     // treat them like `_extern`, which the parser skips. `extern T name;` is a plain global.
     for k in 0..out.len() {
@@ -303,6 +323,10 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
         merged.push(t);
     }
     Ok(merged)
+}
+
+fn c_text(s: &[u8]) -> String {
+    String::from_utf8_lossy(s.strip_suffix(&[0]).unwrap_or(s)).into_owned()
 }
 
 /// Replace whole-word uses of integer `#define`s (like `SF_ARG1`) inside asm text.
