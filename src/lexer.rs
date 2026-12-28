@@ -73,22 +73,236 @@ pub struct Token {
 }
 
 
+type Defs = std::collections::HashMap<String, Vec<Token>>;
+
+/// Constants of TempleOS's KernelA.HH that programs use without including it.
+const CONSTS: &[(&str, i64)] = &[
+    ("TRUE", 1), ("FALSE", 0), ("NULL", 0), ("ON", 1), ("OFF", 0), ("CH_SPACE", 0x20), ("CH_SHIFT_SPACE", 0x1F),
+    ("I8_MIN", -0x80), ("I8_MAX", 0x7F), ("U8_MIN", 0), ("U8_MAX", 0xFF),
+    ("I16_MIN", -0x8000), ("I16_MAX", 0x7FFF), ("U16_MIN", 0), ("U16_MAX", 0xFFFF),
+    ("I32_MIN", -0x8000_0000), ("I32_MAX", 0x7FFF_FFFF), ("U32_MIN", 0), ("U32_MAX", 0xFFFF_FFFF),
+    ("I64_MIN", i64::MIN), ("I64_MAX", i64::MAX), ("U64_MIN", 0), ("U64_MAX", -1),
+    ("INVALID_PTR", i64::MAX), ("STR_LEN", 144), ("JIFFY_FREQ", 1000), ("CDATE_FREQ", 49710),
+    ("CH_BACKSPACE", 8), ("CH_ESC", 0x1B), ("CH_SHIFT_ESC", 0x1C),
+    ("SUF_REM_CTRL_CHARS", 1), ("SUF_REM_LEADING", 2), ("SUF_REM_TRAILING", 4), ("SUF_REM_SPACES", 8),
+    ("SUF_SINGLE_SPACE", 0x10), ("SUF_TO_UPPER", 0x20), ("SUF_TO_LOWER", 0x40),
+    ("SFF_IGNORE_CASE", 1), ("SFF_WHOLE_LABELS_BEFORE", 2), ("SFF_WHOLE_LABELS_AFTER", 4), ("SFG_WHOLE_LABELS", 6),
+    ("LMF_IGNORE_CASE", 1), ("LMF_EXACT", 2), ("HTT_DEFINE_STR", 4), ("HTT_GLBL_VAR", 8), ("HTT_CLASS", 0x10), ("HTT_FUN", 0x40),
+    ("HTT_WORD", 0x80), ("HTT_DICT_WORD", 0x100), ("HTT_KEYWORD", 0x200), ("HTT_FILE", 0x2000), ("HTT_FRAME_PTR", 0x10000),
+];
+const FCONSTS: &[(&str, f64)] = &[
+    ("pi", std::f64::consts::PI), ("inf", f64::INFINITY), ("exp_1", std::f64::consts::E),
+    ("log2_10", std::f64::consts::LOG2_10), ("log2_e", std::f64::consts::LOG2_E),
+    ("log10_2", std::f64::consts::LOG10_2), ("loge_2", std::f64::consts::LN_2),
+    ("loge_10", std::f64::consts::LN_10), ("sqrt2", std::f64::consts::SQRT_2),
+    ("F64_MAX", f64::MAX), ("F64_MIN", f64::MIN),
+];
+
+/// Does the program use `n` for something of its own: a variable, function or member?
+fn declared(toks: &[Token], n: &str) -> bool {
+    toks.iter().enumerate().any(|(i, t)| {
+        matches!(&t.tok, Tok::Ident(x) if x == n)
+            && (matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::Assign | Tok::LBracket | Tok::Dot | Tok::Arrow))
+                || i > 0
+                    && match &toks[i - 1].tok {
+                        Tok::Dot | Tok::Arrow => true,
+                        Tok::Ident(p) => matches!(p.as_str(), "F64" | "I64" | "U64" | "I32" | "U32" | "I16" | "U16" | "I8" | "U8" | "U0" | "Bool"),
+                        _ => false,
+                    })
+    })
+}
+
+/// The value of an `#if` expression, with HolyC's precedence. Names that are not defined are 0.
+fn const_expr(toks: &[Token], defs: &Defs) -> Option<i64> {
+    fn flat(toks: &[Token], defs: &Defs, depth: usize, out: &mut Vec<Tok>) -> Option<()> {
+        let mut i = 0;
+        while i < toks.len() {
+            match &toks[i].tok {
+                Tok::Ident(d) if d == "defined" => {
+                    let paren = toks.get(i + 1)?.tok == Tok::LParen;
+                    let Tok::Ident(n) = &toks.get(i + 1 + paren as usize)?.tok else { return None };
+                    if paren && toks.get(i + 3)?.tok != Tok::RParen {
+                        return None;
+                    }
+                    out.push(Tok::Int(defs.contains_key(n) as i64));
+                    i += 1 + 2 * paren as usize;
+                }
+                Tok::Ident(n) => match defs.get(n) {
+                    Some(b) if depth < 32 => {
+                        flat(b, defs, depth + 1, out)?;
+                    }
+                    Some(_) => return None,
+                    None => out.push(Tok::Int(0)),
+                },
+                t => out.push(t.clone()),
+            }
+            i += 1;
+        }
+        Some(())
+    }
+    fn unary(t: &[Tok], i: &mut usize) -> Option<i64> {
+        *i += 1;
+        Some(match t.get(*i - 1)? {
+            Tok::Int(n) => *n,
+            Tok::Minus => unary(t, i)?.wrapping_neg(),
+            Tok::Plus => unary(t, i)?,
+            Tok::Bang => (unary(t, i)? == 0) as i64,
+            Tok::Tilde => !unary(t, i)?,
+            Tok::LParen => {
+                let v = binary(t, i, 0)?;
+                *i += 1;
+                (t.get(*i - 1) == Some(&Tok::RParen)).then_some(v)?
+            }
+            _ => return None,
+        })
+    }
+    fn level(t: &Tok) -> Option<u8> {
+        Some(match t {
+            Tok::OrOr => 1,
+            Tok::CaretCaret => 2,
+            Tok::AndAnd => 3,
+            Tok::EqEq | Tok::Ne => 4,
+            Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge => 5,
+            Tok::Plus | Tok::Minus => 6,
+            Tok::Pipe => 7,
+            Tok::Caret => 8,
+            Tok::Amp => 9,
+            Tok::Star | Tok::Slash | Tok::Percent => 10,
+            Tok::Shl | Tok::Shr => 11,
+            _ => return None,
+        })
+    }
+    fn binary(t: &[Tok], i: &mut usize, min: u8) -> Option<i64> {
+        let mut a = unary(t, i)?;
+        while let Some(l) = t.get(*i).and_then(level).filter(|l| *l >= min) {
+            let op = &t[*i];
+            *i += 1;
+            let b = binary(t, i, l + 1)?;
+            a = match op {
+                Tok::OrOr => (a != 0 || b != 0) as i64,
+                Tok::CaretCaret => ((a != 0) != (b != 0)) as i64,
+                Tok::AndAnd => (a != 0 && b != 0) as i64,
+                Tok::EqEq => (a == b) as i64,
+                Tok::Ne => (a != b) as i64,
+                Tok::Lt => (a < b) as i64,
+                Tok::Le => (a <= b) as i64,
+                Tok::Gt => (a > b) as i64,
+                Tok::Ge => (a >= b) as i64,
+                Tok::Plus => a.wrapping_add(b),
+                Tok::Minus => a.wrapping_sub(b),
+                Tok::Pipe => a | b,
+                Tok::Caret => a ^ b,
+                Tok::Amp => a & b,
+                Tok::Star => a.wrapping_mul(b),
+                Tok::Slash => a.checked_div(b)?,
+                Tok::Percent => a.checked_rem(b)?,
+                Tok::Shl => a.wrapping_shl(b as u32),
+                _ => a.wrapping_shr(b as u32),
+            };
+        }
+        Some(a)
+    }
+    let mut t = Vec::new();
+    flat(toks, defs, 0, &mut t)?;
+    let mut i = 0;
+    binary(&t, &mut i, 0).filter(|_| i == t.len())
+}
+
+/// Days since 1970-01-01 as (year, month, day).
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// `__FILE__`, `__LINE__`, `__DIR__`, `__DATE__` and `__TIME__` (UTC, or `SOURCE_DATE_EPOCH`).
+fn builtin_macro(n: &str, line: usize, map: &SourceMap) -> Option<Tok> {
+    let (file, l) = map.locate(line).unwrap_or(("", line));
+    let now = || {
+        std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+        })
+    };
+    let s = match n {
+        "__LINE__" => return Some(Tok::Int(l as i64)),
+        "__CMD_LINE__" => return Some(Tok::Int(0)),
+        "__FILE__" => file.to_string(),
+        "__DIR__" => {
+            let full = std::path::Path::new(file).canonicalize().unwrap_or_else(|_| file.into());
+            full.parent().map(|p| p.display().to_string()).unwrap_or_default()
+        }
+        "__DATE__" => {
+            let (y, m, d) = civil(now().div_euclid(86_400));
+            format!("{m:02}/{d:02}/{:02}", y % 100)
+        }
+        "__TIME__" => {
+            let s = now().rem_euclid(86_400);
+            format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+        }
+        _ => return None,
+    };
+    Some(Tok::Str(s.into_bytes()))
+}
+
+/// Runs an `#exe { ... }` block, which sees the `#define`s so far but not the program's functions,
+/// and returns what it gave to `StreamPrint`: source text to compile in the block's place. What it
+/// prints goes to the terminal.
+fn run_exe(block: Vec<Token>, defs: &Defs, map: &mut SourceMap) -> Result<Vec<u8>, String> {
+    let at = |e: Error| e.msg;
+    let mut toks = preprocess_with(block, defs.clone(), map).map_err(at)?;
+    let mut all = crate::prelude::needed(&toks).map_err(at)?;
+    all.append(&mut toks);
+    let prog = crate::parser::parse(&all).map_err(at)?;
+    if !prog.cimports.is_empty() {
+        return Err("it cannot call C functions".into());
+    }
+    let elf = crate::asm::assemble_elf(&crate::codegen::generate(&prog), None)?;
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("hcc-exe-{}-{n}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let out = (|| {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("exe");
+        std::fs::write(&exe, elf)?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        // `StreamPrint` writes to fd 2. stdout may be where `hcc asm` prints.
+        std::process::Command::new(&exe).stdout(std::io::stderr()).stderr(std::process::Stdio::piped()).output()
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("it ended with {}", out.status));
+    }
+    Ok(out.stderr)
+}
+
 /// Handle `#define NAME body` (body runs to the end of the line) and substitute uses of NAME.
-fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
-    use std::collections::HashMap;
-    let mut defs: HashMap<String, Vec<Token>> = HashMap::new();
-    // Constants from TempleOS's KernelA.HH that its library code expects.
-    for (n, v) in [("CH_SHIFT_SPACE", 0x1F), ("CH_SPACE", 0x20), ("TRUE", 1), ("FALSE", 0), ("NULL", 0)] {
-        if toks.iter().any(|t| matches!(&t.tok, Tok::Ident(x) if x == n)) {
-            defs.insert(n.into(), vec![Token { tok: Tok::Int(v), line: 0, col: 0 }]);
+fn preprocess(toks: Vec<Token>, map: &mut SourceMap) -> Result<Vec<Token>, Error> {
+    let mut defs = Defs::new();
+    let used: std::collections::HashSet<&str> =
+        toks.iter().filter_map(|t| if let Tok::Ident(n) = &t.tok { Some(n.as_str()) } else { None }).collect();
+    let consts = CONSTS.iter().map(|(n, v)| (*n, Tok::Int(*v)));
+    for (n, tok) in consts.chain(FCONSTS.iter().map(|(n, v)| (*n, Tok::Float(v.to_bits())))) {
+        if used.contains(n) && !declared(&toks, n) {
+            defs.insert(n.into(), vec![Token { tok, line: 0, col: 0 }]);
         }
     }
+    preprocess_with(toks, defs, map)
+}
+
+fn preprocess_with(mut toks: Vec<Token>, mut defs: Defs, map: &mut SourceMap) -> Result<Vec<Token>, Error> {
     let mut out = Vec::new();
     let mut i = 0;
     // Conditional-compilation stack: (parent active, a branch was taken, this branch active).
     let mut conds: Vec<(bool, bool, bool)> = Vec::new();
     while i < toks.len() {
-        let t = &toks[i];
+        let t = &toks[i].clone();
         if t.tok == Tok::Cont {
             i += 1;
             continue;
@@ -97,7 +311,7 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
         if t.tok == Tok::Hash
             && let Some(Token { tok: Tok::Ident(d), line, .. }) = toks.get(i + 1)
             && *line == t.line
-            && matches!(d.as_str(), "ifdef" | "ifndef" | "if" | "ifaexe" | "ifjit" | "else" | "endif")
+            && matches!(d.as_str(), "ifdef" | "ifndef" | "if" | "ifaot" | "ifaexe" | "ifjit" | "else" | "endif")
         {
             let (l, c, d) = (t.line, t.col, d.clone());
             i += 2;
@@ -127,7 +341,8 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
                     let v = match (d.as_str(), rest.as_slice()) {
                         ("ifdef", [Token { tok: Tok::Ident(n), .. }]) => defs.contains_key(n),
                         ("ifndef", [Token { tok: Tok::Ident(n), .. }]) => !defs.contains_key(n),
-                        // The compiler never runs in AOT/JIT mode here: both are false.
+                        // hcc compiles ahead of time.
+                        ("ifaot", _) => true,
                         ("ifaexe" | "ifjit", _) => false,
                         ("if", [Token { tok: Tok::Int(n), .. }]) => *n != 0,
                         ("if", [Token { tok: Tok::Ident(n), .. }]) => {
@@ -139,11 +354,15 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
                             }
                             match body.map(Vec::as_slice) {
                                 Some([Token { tok: Tok::Int(n), .. }]) => *n != 0,
-                                Some(_) => true,
+                                Some(_) => const_expr(&rest, &defs).is_none_or(|v| v != 0),
                                 None => false,
                             }
                         }
-                        _ => return Err(Error::new(l, c, format!("unsupported #{d} expression"))),
+                        ("if", _) => match const_expr(&rest, &defs) {
+                            Some(v) => v != 0,
+                            None => return Err(Error::new(l, c, "#if needs an integer constant expression")),
+                        },
+                        _ => return Err(Error::new(l, c, format!("expected a name after #{d}"))),
                     };
                     conds.push((active, v, active && v));
                 }
@@ -163,9 +382,10 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
                 Some(Token { tok: Tok::Ident(d), line, .. })
                     if matches!(d.as_str(), "assert" | "exe" | "help_index" | "help_file") && *line == l =>
                 {
+                    let exe = d == "exe";
                     i += 2;
-                    if d == "exe" && toks.get(i).is_some_and(|t| t.tok == Tok::LBrace) {
-                        // `#exe { ... }` runs at compile time: skip the whole balanced block.
+                    if exe && toks.get(i).is_some_and(|t| t.tok == Tok::LBrace) {
+                        let from = i;
                         let mut depth = 0;
                         while i < toks.len() && toks[i].tok != Tok::Eof {
                             match toks[i].tok {
@@ -178,6 +398,23 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
                                 break;
                             }
                         }
+                        // It runs at compile time. One that neither prints nor makes source only sets
+                        // TempleOS's compiler options.
+                        let block = &toks[from..i];
+                        if !block.iter().any(|t| matches!(&t.tok, Tok::Str(_)) || matches!(&t.tok, Tok::Ident(n) if n == "StreamPrint" || n == "Print")) {
+                            continue;
+                        }
+                        let mut block = block.to_vec();
+                        block.push(Token { tok: Tok::Eof, line: l, col: c });
+                        match run_exe(block, &defs, map) {
+                            Ok(text) => {
+                                let mut new = lex_file("<#exe output>", &text, map)?;
+                                new.pop(); // Eof
+                                toks.splice(i..i, new);
+                            }
+                            // TempleOS's own blocks look into its kernel and compiler.
+                            Err(why) => map.notes.push(Error::new(l, c, format!("#exe block left out: {why}"))),
+                        }
                         continue;
                     }
                     let mut cl = l;
@@ -187,7 +424,7 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
                     }
                     continue;
                 }
-                _ => return Err(Error::new(l, c, "unsupported preprocessor directive (only #define)")),
+                _ => return Err(Error::new(l, c, "unknown preprocessor directive")),
             }
             // `#define "Help/Index"` in KernelA.HH is a (mistyped) help index: ignore the line.
             if let Some(Token { tok: Tok::Str(_), line, .. }) = toks.get(i + 2)
@@ -216,6 +453,14 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
             defs.insert(name, body);
             continue;
         }
+        if let Tok::Ident(n) = &t.tok
+            && n.starts_with("__")
+            && let Some(tok) = builtin_macro(n, t.line, map)
+        {
+            out.push(Token { tok, line: t.line, col: t.col });
+            i += 1;
+            continue;
+        }
         if let Tok::Asm(text) = &t.tok {
             out.push(Token { tok: Tok::Asm(subst_asm(text, &defs)), line: t.line, col: t.col });
             i += 1;
@@ -227,7 +472,7 @@ fn preprocess(toks: Vec<Token>) -> Result<Vec<Token>, Error> {
             && defs.contains_key(n)
             && !matches!(out.last(), Some(Token { tok: Tok::Ident(k), .. }) if k == "_intern")
         {
-            expand(n, t, &defs, &mut out, 0)?;
+            expand(n, t, &defs, &mut out, 0, map)?;
             i += 1;
             continue;
         }
@@ -405,13 +650,17 @@ fn expand(
     defs: &std::collections::HashMap<String, Vec<Token>>,
     out: &mut Vec<Token>,
     depth: usize,
+    map: &SourceMap,
 ) -> Result<(), Error> {
     if depth > 32 {
         return Err(Error::new(at.line, at.col, format!("macro '{name}' expands recursively")));
     }
     for b in &defs[name] {
         match &b.tok {
-            Tok::Ident(n) if defs.contains_key(n) => expand(n, at, defs, out, depth + 1)?,
+            Tok::Ident(n) if n.starts_with("__") && builtin_macro(n, at.line, map).is_some() => {
+                out.extend(builtin_macro(n, at.line, map).map(|tok| Token { tok, line: at.line, col: at.col }))
+            }
+            Tok::Ident(n) if defs.contains_key(n) => expand(n, at, defs, out, depth + 1, map)?,
             _ => out.push(Token { tok: b.tok.clone(), line: at.line, col: at.col }),
         }
     }
@@ -429,9 +678,19 @@ fn escape(c: u8) -> Option<u8> {
         b'"' => b'"',
         b'\'' => b'\'',
         b'`' => b'`',
-        b'$' => b'$',
+        b'$' | b'd' => b'$',
         _ => return None,
     })
+}
+
+/// The escape at `b[i]`, the byte after the backslash: its value and its length. `\x41` takes up to
+/// two hex digits.
+fn escape_at(b: &[u8], i: usize) -> Option<(u8, usize)> {
+    if !matches!(b.get(i), Some(b'x' | b'X')) {
+        return b.get(i).copied().and_then(escape).map(|v| (v, 1));
+    }
+    let digits: Vec<u8> = b[i + 1..].iter().take(2).map_while(|c| (*c as char).to_digit(16)).map(|d| d as u8).collect();
+    (!digits.is_empty()).then(|| (digits.iter().fold(0, |v, d| v << 4 | d), 1 + digits.len()))
 }
 
 /// ASCII slice of the source (numeric literals only).
@@ -458,7 +717,7 @@ pub fn lex_files(files: &[(&str, &[u8])], base: Option<&std::path::Path>, map: &
         raw.extend(lex_file(name, src, map)?);
     }
     let raw = include(raw, base, 0, map)?;
-    preprocess(raw)
+    preprocess(raw, map)
 }
 
 /// `lex_raw`, with the file's line numbers moved into a range of their own in `map`.
@@ -805,12 +1064,13 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
                         Some(b'\'') => break,
                         Some(b'\\') => {
                             bump!();
-                            match b.get(i).copied().and_then(escape) {
-                                Some(v) => v,
-                                None => {
-                                    return Err(Error::new(sl, sc, "unknown escape in character literal"))
-                                }
+                            let Some((v, len)) = escape_at(b, i) else {
+                                return Err(Error::new(sl, sc, "unknown escape in character literal"));
+                            };
+                            for _ in 1..len {
+                                bump!();
                             }
+                            v
                         }
                         Some(b'$') if b.get(i + 1) == Some(&b'$') => {
                             // `'$$'` is the single character `$`.
@@ -854,22 +1114,12 @@ fn lex_raw<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<Vec<Token>, Error> {
                             if i >= b.len() {
                                 return Err(Error::new(el, ec, "unterminated escape"));
                             }
-                            let e = match b[i] {
-                                b'n' => b'\n',
-                                b't' => b'\t',
-                                b'r' => b'\r',
-                                b'0' => 0,
-                                b'\\' => b'\\',
-                                b'"' => b'"',
-                                b'\'' => b'\'',
-                                other => {
-                                    return Err(Error::new(
-                                        el,
-                                        ec,
-                                        format!("unknown escape '\\{}'", other as char),
-                                    ))
-                                }
+                            let Some((e, len)) = escape_at(b, i) else {
+                                return Err(Error::new(el, ec, format!("unknown escape '\\{}'", b[i] as char)));
                             };
+                            for _ in 1..len {
+                                bump!();
+                            }
                             s.push(e);
                             bump!();
                         }

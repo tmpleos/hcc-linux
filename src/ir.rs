@@ -2036,7 +2036,7 @@ impl Em<'_> {
             Op::LocalLoad(c, d, n) => {
                 let addr = Self::slot(*n);
                 let rd = self.def_reg(*d);
-                let ins = match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"), Conv::U8=>format!("movzx {}, byte ptr {addr}", sub(&rd,1)), Conv::I16=>format!("movsx {rd}, word ptr {addr}"), Conv::U16=>format!("movzx {}, word ptr {addr}", sub(&rd,2)), Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"), Conv::U32=>format!("mov {}, dword ptr {addr}", sub(&rd,4)), Conv::I64=>format!("mov {rd}, qword ptr {addr}") };
+                let ins = match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"), Conv::U8=>format!("movzx {}, byte ptr {addr}", sub(&rd,4)), Conv::I16=>format!("movsx {rd}, word ptr {addr}"), Conv::U16=>format!("movzx {}, word ptr {addr}", sub(&rd,4)), Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"), Conv::U32=>format!("mov {}, dword ptr {addr}", sub(&rd,4)), Conv::I64=>format!("mov {rd}, qword ptr {addr}") };
                 self.line(&ins); self.fin(*d, &rd);
             }
             Op::LocalStore(c, n, v) => {
@@ -2054,7 +2054,7 @@ impl Em<'_> {
             }
             Op::ParamLoad(c,d,n) => {
                 let addr=format!("[rbp + {}]",16+8*n); let rd=self.def_reg(*d);
-                let s=match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"),Conv::U8=>format!("movzx {}, byte ptr {addr}",sub(&rd,1)),Conv::I16=>format!("movsx {rd}, word ptr {addr}"),Conv::U16=>format!("movzx {}, word ptr {addr}",sub(&rd,2)),Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"),Conv::U32=>format!("mov {}, dword ptr {addr}",sub(&rd,4)),Conv::I64=>format!("mov {rd}, qword ptr {addr}")};
+                let s=match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"),Conv::U8=>format!("movzx {}, byte ptr {addr}",sub(&rd,4)),Conv::I16=>format!("movsx {rd}, word ptr {addr}"),Conv::U16=>format!("movzx {}, word ptr {addr}",sub(&rd,4)),Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"),Conv::U32=>format!("mov {}, dword ptr {addr}",sub(&rd,4)),Conv::I64=>format!("mov {rd}, qword ptr {addr}")};
                 self.line(&s); self.fin(*d,&rd);
             }
             Op::ParamStore(c,n,v) => {
@@ -2176,11 +2176,22 @@ impl Em<'_> {
                     .collect();
                 regs.sort();
                 regs.dedup();
-                for p in pieces {
+                // One write for the whole statement (see `_out`), unless it is only a literal.
+                let direct = pieces.iter().all(|p| matches!(p, PieceOp::Lit(_)));
+                for (k, p) in pieces.iter().enumerate() {
                     for &r in &regs {
                         self.line(&format!("push {}", REGS[r][0]));
                     }
+                    if !direct && k == 0 {
+                        self.line("call _out_begin");
+                    }
                     match p {
+                        PieceOp::Lit(b) if !direct => {
+                            let label = strs(b);
+                            self.line(&format!("lea rsi, [rip + {label}]"));
+                            self.line(&format!("mov edx, {}", b.len()));
+                            self.line("call _out");
+                        }
                         PieceOp::Lit(b) => {
                             if !b.is_empty() {
                                 let label = strs(b);
@@ -2209,13 +2220,9 @@ impl Em<'_> {
                         PieceOp::Char(v, sp) => {
                             let o = self.o(*v);
                             self.line(&format!("mov rax, {o}"));
-                            self.line("push rax");
-                            self.line("mov rsi, rsp");
-                            self.line("mov edx, 1");
                             self.line(&format!("mov r9d, {}", sp.flags() & 4));
                             self.line(&format!("mov r10d, {}", sp.width));
-                            self.line("call _pad_write");
-                            self.line("pop rax");
+                            self.line("call _print_chr");
                         }
                         PieceOp::Float(v, sp, prec) => {
                             self.line(&format!("mov rax, {}", self.o(*v)));
@@ -2224,6 +2231,9 @@ impl Em<'_> {
                             self.line(&format!("mov r10d, {}", sp.width));
                             self.line("call _print_flt");
                         }
+                    }
+                    if !direct && k + 1 == pieces.len() {
+                        self.line("call _out_flush");
                     }
                     for &r in regs.iter().rev() {
                         self.line(&format!("pop {}", REGS[r][0]));

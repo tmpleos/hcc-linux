@@ -2958,6 +2958,17 @@ impl<'a> Parser<'a> {
             let has_init = self.peek().tok == Tok::Assign;
             if has_init {
                 self.next();
+            }
+            if has_init && matches!(ty, Ty::U8 | Ty::I8) && matches!(self.peek().tok, Tok::Str(_)) {
+                // `U8 a[N] = "text";`: the characters, and the zero after them if there is room.
+                while let Tok::Str(s) = &self.peek().tok {
+                    elems.extend(s.iter().map(|&b| Expr::Num(if ty == Ty::I8 { b as i8 as i64 } else { b as i64 })));
+                    self.next();
+                }
+                if count.is_none_or(|n| elems.len() < n) {
+                    elems.push(Expr::Num(0));
+                }
+            } else if has_init {
                 // TempleOS accepts a missing `{` here (DocHighlight.HC); the closing `}` is still required.
                 if self.peek().tok == Tok::LBrace {
                     self.next();
@@ -3208,6 +3219,11 @@ impl<'a> Parser<'a> {
             args.push(self.prim_value(v));
         }
         self.expect(Tok::Semi, "';' after string")?;
+        if !self.os_print
+            && let Some(c) = crate::prelude::unknown_conversion(fmt)
+        {
+            return Self::err(t, format!("unknown conversion '%{c}' in format string (a percent sign is '%%')"));
+        }
         if (self.os_print || crate::prelude::needs_runtime_fmt(fmt)) && self.funcs.contains_key("Print") {
             let mut a = vec![Some(Expr::Str(fmt.clone()))];
             let mut tys = vec![Some(Ty::Ptr(Box::new(Ty::U8)))];

@@ -29,6 +29,8 @@ impl std::error::Error for Error {}
 pub struct SourceMap {
     /// (offset added to the file's own line numbers, number of lines, file name)
     files: Vec<(usize, usize, String)>,
+    /// What the lexer has to say that is not an error.
+    pub notes: Vec<Error>,
 }
 
 /// Prelude tokens (runtime library code compiled in on demand) live at this line and above.

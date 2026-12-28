@@ -22,7 +22,9 @@ const SAVED: [&str; 5] = ["rsi", "rdi", "r10", "r11", "r12"];
 
 /// Printing runtime. `_print_num`: rax = value, ecx = base, r9d = flags (1 signed, 2 uppercase,
 /// 4 left-justify, 8 zero-pad), r10d = minimum width. `_print_str`: rax = string, r9d/r10d as above.
-/// `_pad_write`: write rdx bytes at rsi, space-padded to width r10 (left-justified if r9 & 4).
+/// `_print_chr`: rax = up to 8 characters, as in `'AB'`, ended by a zero. `_pad_write`: write rdx
+/// bytes at rsi, space-padded to width r10 (left-justified if r9 & 4). What a statement prints is
+/// collected by `_out` (rdx bytes at rsi) and written by `_out_flush` at its end.
 const PRINT_RT: &str = "\
 _print_num:
     push rbp
@@ -181,9 +183,25 @@ _print_flt:
     call _pad_write
     leave
     ret
+_print_chr:
+    push rax
+    mov rsi, rsp
+    xor edx, edx
+.Lpc_len:
+    cmp byte ptr [rsi + rdx], 0
+    je .Lpc_out
+    inc rdx
+    cmp rdx, 8
+    jb .Lpc_len
+.Lpc_out:
+    call _pad_write
+    pop rax
+    ret
 _print_str:
     mov rsi, rax
     xor edx, edx
+    test rax, rax
+    jz _pad_write
 .Lps_len:
     cmp byte ptr [rsi + rdx], 0
     je _pad_write
@@ -207,9 +225,7 @@ _pad_write:
 .Lpd_body:
     mov rsi, r8
     mov rdx, r12
-    mov eax, 1
-    mov edi, 1
-    syscall
+    call _out
     test r9b, 4
     jz .Lpd_done
     call .Lpd_sp
@@ -225,10 +241,91 @@ _pad_write:
     rep stosb
     lea rsi, [rbp - 208]
     mov rdx, r10
+    call _out
+.Lpd_ret:
+    ret
+_out_all:
+    test rdx, rdx
+    jz .Lout_done
     mov eax, 1
     mov edi, 1
     syscall
-.Lpd_ret:
+    cmp rax, -4
+    je _out_all
+    test rax, rax
+    jle .Lout_done
+    add rsi, rax
+    sub rdx, rax
+    jmp _out_all
+.Lout_done:
+    ret
+";
+
+/// A statement claims the buffer (`_out_begin`, which keeps every register) under the address of its
+/// stack. Another thread that prints meanwhile, or a signal handler, whose frame is over 1000 bytes
+/// further down, sees that it is not the owner and writes directly.
+const OUT_BUFFERED: &str = "\
+.section .bss
+.balign 8
+hc__out_owner: .zero 8
+hc__out_len: .zero 8
+hc__out_buf: .zero 4096
+.text
+_out_begin:
+    push rax
+    push rcx
+    lea rcx, [rsp + 24]
+    xor eax, eax
+    lock cmpxchg [rip + hc__out_owner], rcx
+    pop rcx
+    pop rax
+    ret
+_out:
+    mov rax, [rip + hc__out_owner]
+    sub rax, rsp
+    cmp rax, 800
+    jae _out_all
+    mov rax, [rip + hc__out_len]
+    lea rcx, [rax + rdx]
+    cmp rcx, 4096
+    ja .Lout_full
+    lea rdi, [rip + hc__out_buf]
+    add rdi, rax
+    mov [rip + hc__out_len], rcx
+    mov rcx, rdx
+    rep movsb
+    ret
+.Lout_full:
+    push rsi
+    push rdx
+    call .Lout_write
+    pop rdx
+    pop rsi
+    cmp rdx, 4096
+    jbe _out
+    jmp _out_all
+.Lout_write:
+    lea rsi, [rip + hc__out_buf]
+    mov rdx, [rip + hc__out_len]
+    mov qword ptr [rip + hc__out_len], 0
+    jmp _out_all
+_out_flush:
+    mov rax, [rip + hc__out_owner]
+    sub rax, 8
+    cmp rax, rsp
+    jne .Lout_done
+    call .Lout_write
+    mov qword ptr [rip + hc__out_owner], 0
+    ret
+";
+
+/// A library's functions may print from several threads at once: no shared buffer.
+const OUT_DIRECT: &str = "\
+_out_begin:
+    ret
+_out:
+    jmp _out_all
+_out_flush:
     ret
 ";
 
@@ -454,6 +551,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
     }
     if g.uses_print {
         out.push_str(PRINT_RT);
+        out.push_str(if exports.is_none() { OUT_BUFFERED } else { OUT_DIRECT });
     }
     if g.uses_exc && prog.cimports.is_empty() {
         out.push_str(THROW);
@@ -934,11 +1032,23 @@ impl Gen {
                     } else {
                         g.expr(e);
                     }
+                    if k == 0 && !matches!(pieces.first(), Some(Piece::Lit(_))) {
+                        g.emit("call _out_begin");
+                    }
                     k += 1;
                 };
-                for piece in pieces {
+                for (n, piece) in pieces.iter().enumerate() {
+                    if n == 0 && !args.is_empty() && matches!(piece, Piece::Lit(_)) {
+                        self.emit("call _out_begin");
+                    }
                     match piece {
-                        Piece::Lit(bytes) => self.print_bytes(bytes),
+                        Piece::Lit(bytes) if args.is_empty() => self.print_bytes(bytes),
+                        Piece::Lit(bytes) => {
+                            let label = self.string(bytes);
+                            self.emit(&format!("lea rsi, [rip + {label}]"));
+                            self.emit(&format!("mov edx, {}", bytes.len()));
+                            self.emit("call _out");
+                        }
                         Piece::Int(e, sp) => {
                             expr(self, e);
                             self.uses_print = true;
@@ -965,15 +1075,14 @@ impl Gen {
                         Piece::Char(e, sp) => {
                             expr(self, e);
                             self.uses_print = true;
-                            self.emit("push rax");
-                            self.emit("mov rsi, rsp");
-                            self.emit("mov edx, 1");
                             self.emit(&format!("mov r9d, {}", sp.flags() & 4));
                             self.emit(&format!("mov r10d, {}", sp.width));
-                            self.emit("call _pad_write");
-                            self.emit("pop rax");
+                            self.emit("call _print_chr");
                         }
                     }
+                }
+                if !args.is_empty() {
+                    self.emit("call _out_flush");
                 }
                 if early {
                     self.emit(&format!("add rsp, {}", 8 * args.len()));
@@ -1231,17 +1340,23 @@ impl Gen {
         writeln!(self.text, "{skip}:").unwrap();
     }
 
+    /// The label of a new string with these bytes.
+    fn string(&mut self, bytes: &[u8]) -> String {
+        let label = format!(".Lstr{}", self.strings);
+        self.strings += 1;
+        let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+        writeln!(self.data, "{label}: .byte {}", list.join(",")).unwrap();
+        label
+    }
+
     fn print_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let n = self.strings;
-        self.strings += 1;
-        let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
-        writeln!(self.data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
+        let label = self.string(bytes);
         self.emit(&format!("mov eax, {SYS_WRITE}"));
         self.emit("mov edi, 1");
-        self.emit(&format!("lea rsi, [rip + .Lstr{n}]"));
+        self.emit(&format!("lea rsi, [rip + {label}]"));
         self.emit(&format!("mov edx, {}", bytes.len()));
         self.emit("syscall");
     }

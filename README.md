@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="141 test programs" src="https://img.shields.io/badge/test%20programs-141-AA5500?style=flat-square">
+  <img alt="145 test programs" src="https://img.shields.io/badge/test%20programs-145-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -261,10 +261,10 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 | **HolyC syntax** | bare-string print statements (`"x = %d\n", x;`), `Foo;` calls, default and skipped arguments (`F(, 2)`), variadic `...` with `argc` / `argv`, chained comparisons (`1 < i < 9`), the `` ` `` power operator, multi-character constants (`'AB'`) |
 | **Control flow** | `if`, `while`, `do`, `for`, `goto`, `switch` with ranges (`case 3...9:`), auto-numbered `case:` and `start:` / `end:` sub-switches, `try` / `catch` / `throw` across calls |
 | **Systems features** | `asm { }` blocks in TempleOS syntax, `reg` / `noreg` locals bound to registers, `lock` statements, `static` locals, `extern` / `_extern` / `import`, function redefinition with TempleOS shadowing rules |
-| **Preprocessor** | `#include`, `#define`, `#if` / `#ifdef` / `#ifndef` / `#else` / `#endif`, `\` line continuation |
+| **Preprocessor** | `#include`, `#define`, `#if` with full integer expressions and `defined()`, `#ifdef` / `#ifndef` / `#ifaot` / `#ifjit` / `#else` / `#endif`, `#exe { }` with `StreamPrint`, `__FILE__ __LINE__ __DIR__ __DATE__ __TIME__`, `\` line continuation |
 | **Source format** | CP437 source, DolDoc commands in strings, binary sprite data after the NUL (`$IB$`, `$IS$`) |
 | **Linux** | no asm needed: `SysRead` / `SysWrite` / `SysOpen` / `SysClose` / `SysLSeek` / `SysUnlink` / `SysGetPid` / `SysExit`, any call through `Syscall(n, a1, …, a6)` (negative result is `-errno`), `FileRead` / `FileWrite` / `FileFind` on real files, `ReadLine` from stdin, `Sleep` (ms), `UnixMS`, `ArgC` / `ArgV` / `GetEnv`, directories (`SysMkdir`, `SysRmdir`, `SysRename`, `SysChdir`, `SysGetCwd`, `DirRead`, `FileSize`, `IsDir`), processes (`SysFork`, `SysExecve`, `SysWait`, `SysPipe`, `SysDup2`, `SysKill`, `Shell`) and TCP (`TcpConnect`, `TcpListen`, `TcpAccept`, `TcpPort`). Programs only, not libraries |
-| **Runtime** | `Print` / `StrPrint` / `CatPrint` (`%d %u %x %X %o %b %s %c %f %e %g` with flags, width and precision), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
+| **Runtime** | `Print` / `StrPrint` / `CatPrint` / `MStrPrint` with TempleOS's conversions (`%d %u %x %X %b %s %c %f %e %g %n %D %T %Q %q %z %Z %S`, plus `%o`; flags, `*`, commas, `%h` units; `%F` and symbol names in `%p` / `%P` are not there), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Rand` / `Seed` (the same numbers as TempleOS after `Seed(n)`), `Str2I64` / `Str2F64`, `StrUtil` / `StrFind`, `Lst*` / `Define*` lists, `QSort` / `QSortI64`, `CQue`, `CFifoU8` / `CFifoI64`, `CHashTable`, `CDate` with `Now` (UTC) and `Date2Struct`, `GetStr` / `GetI64` / `YorN`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
 
 <details>
 <summary>Semantics in detail</summary>
@@ -275,7 +275,10 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 - **`F64`** is the only float type, as in HolyC. It is kept as its bit pattern in an ordinary 8-byte slot, so it works in arrays, classes and through pointers. Arithmetic uses SSE2. Mixing an integer with an `F64` converts the integer, and storing an `F64` into an integer truncates it. A postfix cast converts, except between 64-bit integers and an `F64` in memory (`p->x(I64)`, `p->n(F64)`), which reads the bits.
 - **`U64` is unsigned:** an operator with a `U64` operand uses unsigned `/`, `%`, `>>`, `<`, `<=`, `>` and `>=`, and gives a `U64`. Narrower unsigned types are zero-extended when read. Converting a `U64` to `F64` still treats it as signed.
 - **Classes** are packed with no padding. A derived class puts its base members first, so a `B *` works as an `A *`. Classes are assigned, passed and returned by value. Declared class variables start zeroed, and brace initializers nest.
-- **Exceptions**: `throw(code)` unwinds through calls, loops and `return`, and the catch block reads the code from `except_ch`. An uncaught throw prints `unhandled exception` and exits with status 1.
+- **`#exe`** runs its block while compiling, as in TempleOS, with your user's rights: compiling a program can run its code. The block sees the `#define`s above it but not the program's functions.
+- **Memory**: `MAlloc` grows as needed, clears what it returns, and reuses freed memory.
+- **Your names win**: a program can define a function, class or global with the name of a runtime one. The runtime keeps using its own.
+- **Exceptions**: `throw(code)` unwinds through calls, loops and `return`, and the catch block reads the code from `except_ch` or `Fs->except_ch`. An uncaught throw prints `unhandled exception` and exits with status 1.
 - **Redefining a function** creates a new symbol. Code after the new definition calls it, and code before keeps the old one, matching TempleOS's hash-table shadowing.
 
 </details>
@@ -291,7 +294,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 
 - **`asm.rs`** assembles the instruction forms `codegen` emits and those TempleOS's own assembly uses (string instructions, bit tests, `cmov`, `lock`, `xchg`, x87, scaled indexes, `fs:`/`gs:`). Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
 - **`tasm.rs`** translates TempleOS `asm { }` blocks (`NAME::` labels, `@@NN` local labels, `disp[reg]`, `DU8`…`DU64`, `RET1`, `SHL1`, `REP_MOVSB`, constant expressions) into the same assembler input.
-- **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program.
+- **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program. Copying, square roots and the x87 functions have short native versions.
 
 <p align="center">
   <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 4,300 lines; the whole compiler is about 9,900 lines.">
@@ -300,7 +303,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 141 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all 145 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)

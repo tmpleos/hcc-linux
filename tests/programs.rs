@@ -12,9 +12,16 @@ fn programs_produce_expected_output() {
             continue;
         }
         let expected = fs::read(path.with_extension("expected")).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("run").arg(&path).output().unwrap();
-        assert!(out.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
-        assert_eq!(out.stdout, expected, "{}", path.display());
+        for stack_backend in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
+            cmd.arg("run").arg(&path);
+            if stack_backend {
+                cmd.env("HCC_NOIR", "1");
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{} ({stack_backend}): {}", path.display(), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, expected, "{} ({stack_backend})", path.display());
+        }
         n += 1;
     }
     assert!(n >= 2, "no test programs found");
@@ -276,6 +283,101 @@ fn compile_errors_are_reported() {
     let _ = fs::remove_file(&f);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unterminated string"));
+}
+
+/// Compiles and runs `src`, with `input` on its standard input.
+fn run_source(name: &str, src: &str, input: &str) -> std::process::Output {
+    use std::io::Write;
+    let f = std::env::temp_dir().join(format!("hcc-{name}-{}.HC", std::process::id()));
+    fs::write(&f, src).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hcc"))
+        .arg("run")
+        .arg(&f)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A program that does not compile never reads it.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    let _ = fs::remove_file(&f);
+    out
+}
+
+#[test]
+fn input_functions_read_lines() {
+    let src = "U8 *s=GetStr(\"name %s? \",\"dft\"); \"[%s]\\n\",s; \"%d\\n\",GetI64(\"n? \",5,1,9); \"%d\\n\",YorN;";
+    let all = run_source("in1", src, "bob\n12\n0x7\ny\n");
+    assert_eq!(String::from_utf8_lossy(&all.stdout), "name dft? [bob]\nn? n? 7\n(y or n)? 1\n");
+    let none = run_source("in2", src, "");
+    assert_eq!(String::from_utf8_lossy(&none.stdout), "name dft? [dft]\nn? 5\n(y or n)? 0\n");
+}
+
+#[test]
+fn two_threads_can_print_at_once() {
+    // Their pieces may mix, but none is lost, repeated or damaged.
+    let src = r#"// Two threads (CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM) printing at once.
+#define N 4000
+I64 done=0;
+U8 stk[262144];
+U0 Work(I64 id) { I64 i; for(i=0;i<N;i++) "%d:%d:%s:%05.1f\n",id,i,"abcdefghij",i(F64)*0+1.5; }
+U0 Child() { Work(2); done=1; Syscall(60,0); }
+U0 Start() {
+  U8 *top=stk+262000;
+  asm {
+	PUSH RSI
+	PUSH RDI
+	PUSH R10
+	MOV RAX,56
+	MOV RDI,0x50F00
+	MOV RSI,&top[RBP]
+	XOR RDX,RDX
+	XOR R10,R10
+	XOR R8,R8
+	SYSCALL
+	TEST RAX,RAX
+	JNZ @@1
+	CALL &Child
+@@1:	POP R10
+	POP RDI
+	POP RSI
+  }
+}
+Start; Work(1); while(!done) Syscall(24); Syscall(35,"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+"#;
+    let line = |id: u8| (0..4000).map(move |i| format!("{id}:{i}:abcdefghij:001.5\n")).collect::<String>();
+    let sorted = |mut v: Vec<u8>| {
+        v.sort();
+        v
+    };
+    let out = run_source("threads", src, "");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(sorted(out.stdout) == sorted((line(1) + &line(2)).into_bytes()));
+}
+
+#[test]
+fn formats_and_directives_that_mean_nothing_are_errors() {
+    for (i, (src, msg)) in [
+        ("\"%k\\n\",1;", "unknown conversion '%k'"),
+        ("#if 1 ==\n#endif\n", "#if needs an integer constant expression"),
+        ("#frob\n", "unknown preprocessor directive"),
+        ("\"\\q\";", "unknown escape"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = run_source(&format!("bad{i}"), src, "");
+        assert!(!out.status.success(), "{src}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(msg), "{src}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn an_exe_block_makes_source() {
+    let out = run_source("exe", "#exe { StreamPrint(\"I64 x=%d;\",6*7); \"to stderr\\n\"; }\n\"%d %s\\n\",x,\"y\";", "");
+    assert_eq!(out.stdout, b"42 y\n");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("to stderr"));
 }
 
 #[test]

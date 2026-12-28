@@ -979,15 +979,17 @@ impl Asm {
                     _ => unreachable!(),
                 }
             }
-            ("addsd" | "subsd" | "mulsd" | "divsd", [Reg(d), Reg(s)]) => {
+            ("addsd" | "subsd" | "mulsd" | "divsd" | "sqrtsd", [Reg(d), Reg(s)]) => {
                 let op = match mn {
                     "addsd" => 0x58,
                     "mulsd" => 0x59,
+                    "sqrtsd" => 0x51,
                     "subsd" => 0x5C,
                     _ => 0x5E,
                 };
                 self.modrm(Some(0xF2), false, &[0x0F, op], d.n, Rm::Reg(*s), 0, line, &[]);
             }
+            ("cmpxchg", [Mem(m), Reg(r)]) if r.size == 8 => self.modrm(None, true, &[0x0F, 0xB1], r.n, Rm::Mem(m), 0, line, &[]),
             ("ucomisd", [Reg(d), Reg(s)]) => self.modrm(Some(0x66), false, &[0x0F, 0x2E], d.n, Rm::Reg(*s), 0, line, &[]),
             ("cvtsi2sd", [Reg(d), Reg(s)]) => self.modrm(Some(0xF2), s.size == 8, &[0x0F, 0x2A], d.n, Rm::Reg(*s), 0, line, &[]),
             ("cvttsd2si" | "cvtsd2si", [Reg(d), Reg(s)]) => {
@@ -1619,6 +1621,7 @@ mod tests {
             ("mov rdi, qword ptr fs:[rax + 976]", &[0x64, 0x48, 0x8B, 0xB8, 0xD0, 0x03, 0x00, 0x00]),
             ("mov qword ptr gs:[8], rax", &[0x65, 0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00]),
             ("lock", &[0xF0]),
+            ("cmpxchg qword ptr [rdi], rcx", &[0x48, 0x0F, 0xB1, 0x0F]),
             ("lock bts qword ptr [rdi], 3", &[0xF0, 0x48, 0x0F, 0xBA, 0x2F, 0x03]),
             ("lodsb", &[0xAC]),
             ("xlatb", &[0xD7]),
