@@ -7,6 +7,7 @@
 #
 # usage: scripts/imagerun.sh [PROG.HC [-o OUT]]   build (with PROG last) and run, or only build OUT
 #        scripts/imagerun.sh --test               check tests/image/{start,window}.HC against .expected
+# In PROG, @HCC@ stands for this repo's path.
 # Run after `cargo build`; needs ../TempleOS next to the hcc repo.
 set -u
 if [ "${1:-}" = --test ]; then
@@ -120,7 +121,7 @@ U0 LinuxDeclGlbls()
 }''')
 # MakeDoc.HC's top-level code: the DolDoc command line, which a User task prompts with.
 out.append('\nKeyDevAdd(&KDDocPutKey,&KDDocPutS,0x80000000,TRUE);\nfp_getstr2=&DocGetStr2;\nfp_doc_put=&DocPut;')
-out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog) if prog else ''))
+out.append('\nQueInit(&Fs->next_cc);\n"[image started]\\n";\n' + (rd(prog).replace('@HCC@', os.getcwd()) if prog else ''))
 # The headers' and Adam's #defines are compile-time only in hcc; on TempleOS they stay in a hash table. Give the
 # one-line ones to the run-time compiler.
 def lit(s):

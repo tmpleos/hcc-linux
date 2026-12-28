@@ -1,5 +1,6 @@
 // Run by scripts/livewin.sh under tools/hccwin.c, which shows the frames and sends input: frames go
-// to fd 3, events come from fd 4. The globals SysGrInit() and KbdMsInit() would set are set here.
+// to fd 3, events come from fd 4, the speaker's periods go to fd 5 and fd 6 is the folder that
+// keeps B:/Home (LinuxHome.HC). The globals SysGrInit() and KbdMsInit() would set are set here.
 text.font=sys_font_std;text.aux_font=sys_font_cyrillic;
 text.vga_text_alias=CAlloc(TEXT_ROWS*TEXT_COLS*sizeof(U16));
 GrSetUpTables;
@@ -28,17 +29,83 @@ sys_boot_src=BOOT_SRC_HARDDRV; //Once.HC: the tip of the day and the tour, not a
 kbd.scan_code_fifo=FifoI64New(0x1000);
 kbd.fifo2=FifoU8New(0x1000);
 MsInit;
+#include "@HCC@/include/LinuxHome.HC"
+U0 LiveSpkr(I64 period)
+{
+  U32 p=period;
+  LinuxSyscall(1,5,&p,4);
+}
+fp_linux_spkr=&LiveSpkr;
+U0 LiveQuit()
+{
+  LinuxHomeSave;
+  LinuxSyscall(231,0);
+}
+ms_hard.has_wheel=ms.has_wheel=TRUE;
+MsSet(GR_WIDTH/2,GR_HEIGHT/2); //At the top it would open the pull-down menu.
 ms_hard.installed=TRUE; //The top line opens the pull-down menu only with a mouse.
+//Events that LiveTick() read while the window manager was held up, for LiveEvents() to handle.
+U8 live_que[256][8];
+I64 live_que_in=0,live_que_out=0,live_beat=0;
+Bool live_ctrl=FALSE,live_alt=FALSE,live_break=FALSE;
+Bool LiveRead(U8 *e)
+{//FALSE: no event is waiting.
+  U32 p[2];
+  p[0]=4; p[1]=1; //struct pollfd {fd=4, events=POLLIN}
+  if (LinuxSyscall(7,p,1,0)<=0)
+    return FALSE;
+  if (LinuxSyscall(0,4,e,8)!=8)
+    e[0]='Q';
+  return TRUE;
+}
+Bool LiveTick(U8 *rip)
+{//The timer interrupt. Tasks switch only when they yield, so a program in an endless loop stops
+ //the window manager and with it the keyboard: after half a second look for <CTRL-ALT-c> here.
+  U8 *e;
+  if (!live_beat || cnts.jiffies-live_beat<JIFFY_FREQ/2)
+    return FALSE;
+  while (live_que_in-live_que_out<256 && LiveRead(e=live_que[live_que_in&255])) {
+    if (e[0]=='Q')
+      LinuxSyscall(231,0);
+    if (e[0]=='K') {
+      if (e[1]&0x7F==0x1D)
+	live_ctrl=!(e[1]&0x80);
+      else if (e[1]&0x7F==0x38)
+	live_alt=!(e[1]&0x80);
+      else if (e[1]==0x2E && live_ctrl && live_alt) {
+	live_break=TRUE;
+	goto lt_next; //Handled: not for LiveEvents() too.
+      }
+    }
+    live_que_in++;
+lt_next:
+  }
+  //Not inside the system's own code, which may hold a lock: wait until the program is back in its.
+  if (live_break && rip>=SYS_16MEG_AREA_LIMIT) {
+    live_break=FALSE;
+    return TRUE;
+  }
+  return FALSE;
+}
 U0 LiveEvents()
 {
   U8 e[8];
-  U32 p[2];
+  I64 lb,rb;
+  live_beat=cnts.jiffies;
+  live_break=FALSE;
   while (TRUE) {
-    p[0]=4; p[1]=1; //struct pollfd {fd=4, events=POLLIN}
-    if (LinuxSyscall(7,p,1,0)<=0)
+    if (live_que_out<live_que_in)
+      MemCpy(e,live_que[live_que_out++&255],8);
+    else if (!LiveRead(e))
       return;
-    if (LinuxSyscall(0,4,e,8)!=8)
-      LinuxSyscall(60,0);
+    if (e[0]=='Q')
+      LiveQuit;
+    if (e[0]=='K') {//For LiveTick(): what is held down when a program gets stuck.
+      if (e[1]&0x7F==0x1D)
+	live_ctrl=!(e[1]&0x80);
+      else if (e[1]&0x7F==0x38)
+	live_alt=!(e[1]&0x80);
+    }
     if (e[0]=='K') {
       // This adapter bypasses the PS/2 IRQ's KbdPktRead(), which normally
       // captures this timestamp before KbdHndlr latches a new key event.
@@ -47,7 +114,12 @@ U0 LiveEvents()
       if (e[1]!=0xE0) // KbdHndlr() reads both bytes of an E0 key
         KbdHndlr;
     } else {
-      MsSet(e[2]+e[3]<<8,e[4]+e[5]<<8,,e[1]&1,e[1]>>1&1);
+      lb=ms.lb;
+      rb=ms.rb;
+      MsSet(e[2]+e[3]<<8,e[4]+e[5]<<8,ms.pos.z+(e[6]^0x80)-0x80,e[1]&1,e[1]>>1&1);
+      //The window manager compares states: show it a press before the release behind it.
+      if (lb!=ms.lb || rb!=ms.rb)
+	return;
     }
   }
 }
@@ -103,12 +175,16 @@ LBts(&sys_run_level,RLf_DOC); //#include reads files as DolDocs
 LBts(&sys_run_level,RLf_ADAM_SERVER);
 sys_winmgr_task=Spawn(&WinMgrTask,NULL,"Window Mgr",,adam_task);
 Sleep(200);
+LinuxHomeLoad;
+linux_recover=TRUE;
+fp_linux_tick=&LiveTick;
 //StartOS.HC's end, then MakeHome.HC without the symbol maps of the original Kernel and Compiler.
 RegInit;
 LBts(&sys_run_level,RLf_REGISTRY);
 WallPaperInit;
 LBts(&sys_run_level,RLf_HOME);
 //@KEYPLUGINS@ (scripts/livewin.sh)
+LinuxHomeStart;
 ExePrint("Cd(\"B:/\");;\n#include \"~/HomeLocalize\"\n#include \"/Adam/Opt/Boot/MakeBoot\"\n"
       "#include \"/Adam/Opt/Utils/MakeUtils\"\n#include \"~/HomeWrappers\"\n#include \"~/HomeKeyPlugIns\"\n");
 Cd("B:/Home");

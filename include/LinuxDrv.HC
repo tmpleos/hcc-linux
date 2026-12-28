@@ -63,3 +63,7 @@ U0 LinuxBootDrv()
   }
 }
 LinuxBootDrv;
+//SysGrInit() does this at boot: Gr/GrGlbls.HC, which comes later, defines TEXT_COLS and TEXT_ROWS
+//from them for programs compiled at run time.
+text.cols=GR_WIDTH/FONT_WIDTH;
+text.rows=GR_HEIGHT/FONT_HEIGHT;

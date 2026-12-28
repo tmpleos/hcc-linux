@@ -168,6 +168,9 @@ U0 Reboot()
 #define LINUX_SYS_EXIT_GROUP	231
 #define LINUX_SIGSEGV	11
 #define LINUX_SIGALRM	14
+#define LINUX_SIGILL	4
+#define LINUX_SIGBUS	7
+#define LINUX_SIGFPE	8
 //ucontext_t: uc_mcontext.gregs[] starts at byte 40; register numbers from <sys/ucontext.h>.
 #define LINUX_UC_GREGS	40
 #define LG_RDX		12
@@ -214,6 +217,45 @@ fp_linux_rtc=&LinuxRTC;
 
 I64 linux_idle_ns=0;
 
+//For the live window, where one program's fault must not end the others.
+Bool linux_recover=FALSE;
+//Called every jiffy with the interrupted address. TRUE: break the current task.
+Bool (*fp_linux_tick)(U8 *rip)=NULL;
+I64 linux_throw_ch,linux_throw_adr;
+
+U0 LinuxThrow()
+{//LinuxTrap() makes a task call this from wherever it was. It does not return there.
+  if (linux_throw_ch=='Break') {//As Break() does.
+    TaskRstAwaitingMsg;
+    FlushMsgs;
+  } else
+    "\nFault at %X, address %X\n",Caller,linux_throw_adr;
+  if (Fs->next_except==&Fs->next_except)
+    Exit; //Nobody catches it: only this task ends.
+  throw(linux_throw_ch);
+}
+
+Bool LinuxTaskCall(I64 *g,I64 ch,I64 adr)
+{//Have the interrupted task call LinuxThrow(). FALSE: the system needs this task.
+  I64 *s;
+  if (Fs->next_except==&Fs->next_except && (Fs==adam_task || Fs==sys_winmgr_task))
+    return FALSE;
+  linux_throw_ch=ch;
+  linux_throw_adr=adr;
+  s=g[LG_RSP]-=8;
+  *s=g[LG_RIP];
+  g[LG_RIP]=&LinuxThrow;
+  return TRUE;
+}
+
+U0 LinuxFault(I64 *g,U8 *info)
+{
+  if (!linux_recover || !LinuxTaskCall(g,'Fault',*(info+16)(I64 *))) {
+    "LinuxBoot: fault at %X, address %X\n",g[LG_RIP],*(info+16)(I64 *);
+    LinuxSyscall(LINUX_SYS_EXIT_GROUP,139);
+  }
+}
+
 U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
 {//Called by LINUX_TRAP_ENTRY with the signal's ucontext.
   I64 *g=uc+LINUX_UC_GREGS,*s,msr,val,ts[2];
@@ -226,7 +268,10 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
     cpu_structs->idle_pt_hits=linux_idle_ns*JIFFY_FREQ/1000000000;
     //tS() reads this where there is no HPET; the PC's timer chip is not there to refine it.
     cnts.timer=val/1000*SYS_TIMER_FREQ/1000000;
-  }
+    if (fp_linux_tick && (*fp_linux_tick)(rip))
+      LinuxTaskCall(g,'Break',0);
+  } else if (sig!=LINUX_SIGSEGV)
+    LinuxFault(g,info);
   else if (rip[0]==0xF4) {//HLT: the core idles until the timer interrupt, which counts a jiffy.
     ts[0]=0;
     ts[1]=1000000000/JIFFY_FREQ;
@@ -234,6 +279,8 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
     LinuxSyscall(LINUX_SYS_NANOSLEEP,ts);
     linux_idle_ns+=LinuxNs-val;
     cnts.jiffies=1+(LinuxNs-linux_boot_ns)*JIFFY_FREQ/1000000000;
+    g[LG_RIP]++;
+  } else if (rip[0]==0xFA || rip[0]==0xFB) {//CLI, STI in code compiled at run time.
     g[LG_RIP]++;
   } else if (rip[0]==0x48 && rip[1]==0xCF) {//IRETQ: pops RIP, CS, RFLAGS, RSP, SS.
     s=g[LG_RSP];
@@ -252,10 +299,8 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
     if (dbg.msg)
       "%s\n",dbg.msg;
     LinuxSyscall(LINUX_SYS_EXIT_GROUP,1);
-  } else {
-    "LinuxBoot: fault at %X, address %X\n",rip,*(info+16)(I64 *);
-    LinuxSyscall(LINUX_SYS_EXIT_GROUP,139);
-  }
+  } else
+    LinuxFault(g,info);
 }
 
 asm {
@@ -322,7 +367,8 @@ U0 LinuxBootTasks()
   st[1]=0;
   st[2]=LINUX_TRAP_STK;
   LinuxSyscall(LINUX_SYS_SIGALTSTACK,st,0);
-  if (LinuxTrapInit(LINUX_SIGSEGV) || LinuxTrapInit(LINUX_SIGALRM)) {
+  if (LinuxTrapInit(LINUX_SIGSEGV) || LinuxTrapInit(LINUX_SIGALRM) ||
+	LinuxTrapInit(LINUX_SIGILL) || LinuxTrapInit(LINUX_SIGBUS) || LinuxTrapInit(LINUX_SIGFPE)) {
     "LinuxBoot: no signal handlers\n";
     LinuxSyscall(60,1);
   }

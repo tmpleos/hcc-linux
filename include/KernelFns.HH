@@ -16,15 +16,21 @@ I64 GetTSC()
   }
   return ticks;
 }
-// No hardware ports, but for the PC's clock chip: port 0x70 selects a register and 0x71 reads it.
+// No hardware ports, but for the PC's speaker and clock chip. Snd() loads the timer chip's channel 2
+// with the wave's period through port 0x42, low byte first, and gates it with port 0x61's low two
+// bits. fp_linux_spkr gets the period in ticks of SYS_TIMER_FREQ, 0 for silence. Clock chip: port 0x70 selects a register and 0x71 reads it.
 // Selecting the seconds, which KDate.HC reads first, fills them all in (LinuxBoot.HC).
 I64 linux_rtc_reg=0;
 U8 linux_rtc[128];
 U0 (*fp_linux_rtc)()=NULL;
+I64 linux_spkr_gate=0,linux_spkr_period=0,linux_spkr_lo=-1;
+U0 (*fp_linux_spkr)(I64 period)=NULL;
 I64 InU8(I64 port)
 {
   if (port==0x71)
     return linux_rtc[linux_rtc_reg];
+  if (port==0x61)
+    return linux_spkr_gate;
   return 0;
 }
 U0 OutU8(I64 port, I64 val)
@@ -33,6 +39,23 @@ U0 OutU8(I64 port, I64 val)
     linux_rtc_reg=val&0x7F;
     if (!linux_rtc_reg && fp_linux_rtc)
       (*fp_linux_rtc)();
+  } else if (port==0x43)
+    linux_spkr_lo=-1;
+  else if (port==0x42 && linux_spkr_lo<0)
+    linux_spkr_lo=val&0xFF;
+  else if (port==0x42 || port==0x61) {
+    if (port==0x61)
+      linux_spkr_gate=val&0xFF;
+    else {
+      linux_spkr_period=linux_spkr_lo|(val&0xFF)<<8;
+      linux_spkr_lo=-1;
+    }
+    if (fp_linux_spkr) {
+      if (linux_spkr_gate&3==3)
+	(*fp_linux_spkr)(linux_spkr_period);
+      else
+	(*fp_linux_spkr)(0);
+    }
   }
 }
 U8 *DocSave(CDoc *doc, I64 *_size=NULL) { return NULL; }

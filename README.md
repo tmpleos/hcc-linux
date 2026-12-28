@@ -210,7 +210,7 @@ The examples are not part of `cargo test`.
 
 ## Live window
 
-TempleOS's window manager, command prompt and document editor run in a Linux window, with keyboard and mouse.
+TempleOS's window manager, command prompt and document editor run in a Linux window, with keyboard, mouse and sound.
 It needs SDL2, a C compiler and the TempleOS source at `../TempleOS`.
 
 ```sh
@@ -229,17 +229,26 @@ The window starts like a TempleOS boot: two terminals in `~` with your home file
 day and the offer to take the tour (answer `y` or `n` first), and AutoComplete's key guide. TempleOS's folders
 (`Adam`, `Apps`, `Compiler`, `Demo`, `Doc`, `Kernel`, `Misc`) are on the RAM drive, so help links open,
 `F("text");` searches them and demos run, for example `#include "::/Demo/Graphics/Lines";`. The clock shows
-local time. Changes on the RAM drive are lost when the window closes.
+local time.
+
+Your home folder `~` is kept in `~/.local/share/hcc/home` (or `HCC_HOME=DIR`; `HCC_HOME=` keeps nothing) as plain
+files, saved every two seconds and on closing. Files you put there from Linux appear in `~` at the next start. Only
+files that you or a program changed are in it. Changes elsewhere on the RAM drive are lost when the window closes.
 
 - Ctrl-M or a window's MENU button opens the personal menu, with the games.
 - Hold the Windows key, or move the mouse to the top line, for the pull-down menu. A Linux desktop may keep
   the Windows key for itself.
 - F7 adds a God word.
+- F11 switches full screen. The mouse wheel scrolls.
+- A program that faults ends in an exception, with its call trace, and the prompt comes back. Ctrl-Alt-C stops the
+  program in front, also one in an endless loop.
+
+`Snd()` plays through the PC speaker's ports, which `tools/hccwin.c` turns into sound. `scripts/livewin.sh --test`
+checks all this without a window, typing and clicking through [`scripts/live.py`](scripts/live.py).
 
 Known issues:
 
-- Most of the demos and games are not tested by hand; `RainDrops` and `Talons` crash.
-- There is no sound.
+- Most of the demos and games have only been started and sent a few keys. `Balloon` and `LightTable` need VGA hardware.
 - `MakeHome.HC`'s symbol maps of the original Kernel and Compiler are not loaded.
 
 ## Language
