@@ -94,9 +94,18 @@ class Live:
         return ended
 
 def checks(image):
-    def check(name, ok):
-        print(f'live {name}', 'OK' if ok else 'FAILED', flush=True)
-        failed.append(name) if not ok else None
+    def check(name, ok, saw=None):
+        print(f'live {name}', 'OK' if ok else f'FAILED: saw {saw!r}', flush=True)
+        if not ok:
+            failed.append(name)
+            path = f'{os.path.dirname(image)}/failed-{len(failed)}.ppm'
+            l.shot(path)
+            print(f'  the screen then: {path}', flush=True)
+    def until(l, ok, limit=20):
+        """Let time pass until ok() holds, however slow the machine is."""
+        end = time.time() + limit
+        while not ok() and time.time() < end and l.run(0.1): pass
+        return ok()
     def boot():
         l = Live(image, home)
         l.run(1)
@@ -105,12 +114,13 @@ def checks(image):
         while l.frames < 150 and time.time() < end: l.run(0.5)
         l.type('n'); l.run(1)
         return l
-    def result(l, name, wait=5):
-        """What the program left in ~/NAME: the home folder is saved every two seconds."""
-        l.run(wait)
-        try:
-            with open(f'{home}/{name}') as f: return f.read()
-        except FileNotFoundError: return None
+    def result(l, name, want, limit=20):
+        """Does the program leave `want` in ~/NAME? The home folder is saved every two seconds."""
+        def read():
+            try:
+                with open(f'{home}/{name}') as f: return f.read()
+            except FileNotFoundError: return None
+        return until(l, lambda: read() == want, limit), read()
     failed = []
     with tempfile.TemporaryDirectory() as home:
         with open(f'{home}/Say.HC', 'w') as f:
@@ -118,31 +128,40 @@ def checks(image):
                     '  FileWrite(name,st,StrLen(st));\n  Free(st);\n}\n')
         l = boot()
         l.type('#include "~/Say";\nSay("~/A",TEXT_COLS*1000+TEXT_ROWS);\n')
-        check('home folder, TEXT_COLS', result(l, 'A') == '80060')
+        check('home folder, TEXT_COLS', *result(l, 'A', '80060'))
         l.spkr.clear()
-        l.type('Snd(60);\n'); l.run(0.5); l.type('Snd;\n'); l.run(0.5)
         # Typing makes no sound; 2730 is SYS_TIMER_FREQ/440 Hz.
-        check('sound', [p for _, p in l.spkr if p] == [2730] and l.spkr[-1][1] == 0)
+        l.type('Snd(60);\n'); until(l, lambda: any(p for _, p in l.spkr))
+        l.type('Snd;\n'); until(l, lambda: l.spkr and l.spkr[-1][1] == 0)
+        tones = [p for _, p in l.spkr]
+        check('sound', [p for p in tones if p] == [2730] and tones[-1] == 0, tones)
         l.type('*(16)(I64 *)=1;\nI64 zero=0;\n1/zero;\nSay("~/B",1);\n')
-        check('fault recovery', result(l, 'B') == '1')
-        l.type('while (TRUE);\n'); l.run(1.5)
-        n = l.frames; l.run(0.5)
-        stuck = l.frames == n
+        check('fault recovery', *result(l, 'B', '1'))
+        l.type('while (TRUE);\n')
+        def still():
+            n = l.frames
+            l.run(0.5)
+            return l.frames == n
+        stuck = until(l, still)
         l.key(0x2E, CTRL, ALT); l.run(1)
         l.type('Say("~/C",2);\n')
-        check('Ctrl-Alt-C in an endless loop', stuck and result(l, 'C') == '2')
-        l.type('I64 z0=ms.pos.z;\n'); l.mouse(300, 200, 0, -3); l.run(0.3)
+        ok, saw = result(l, 'C', '2')
+        check('Ctrl-Alt-C in an endless loop', stuck and ok, (stuck, saw))
+        # The wheel must turn after that line has run, not while it is still being compiled.
+        l.type('I64 z0=ms.pos.z;Say("~/Z",1);\n'); result(l, 'Z', '1')
+        l.mouse(300, 200, 0, -3); l.run(0.3)
         l.type('Say("~/D",ms.pos.z-z0);\n')
-        check('mouse wheel', result(l, 'D') == '-3')
+        check('mouse wheel', *result(l, 'D', '-3'))
         l.type('DirMk("~/Sub");Say("~/Sub/E",3);Del("~/D");\n'); l.run(0.3)
         ended = l.quit()
-        check('save on exit', ended and os.path.exists(f'{home}/Sub/E') and not os.path.exists(f'{home}/D'))
+        check('save on exit', ended and os.path.exists(f'{home}/Sub/E') and not os.path.exists(f'{home}/D'),
+              (ended, sorted(os.listdir(home))))
         l = boot()
         l.type('#include "~/Say";\nSay("~/F",FileFind("~/Sub/E")+2*FileFind("~/D"));\n')
-        check('home folder after a restart', result(l, 'F') == '1')
-        l.type('#include "::/Demo/Games/RainDrops";\n'); l.run(4)
-        blue = l.frame.count(1)
-        check('RainDrops', blue > 300 and l.run(0.5))
+        check('home folder after a restart', *result(l, 'F', '1'))
+        l.type('#include "::/Demo/Games/RainDrops";\n')
+        rains = until(l, lambda: l.frame.count(1) > 300)
+        check('RainDrops', rains and l.run(0.5), l.frame.count(1))
         l.quit()
     return failed
 

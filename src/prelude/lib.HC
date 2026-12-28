@@ -509,3 +509,92 @@ Bool YorN()
     if (c == 'N' || !c) return FALSE;
   }
 }
+//@Str2Date
+CDate Str2Date(U8 *src)
+{// "mm/dd", "mm/dd/yy", "mm/dd/yyyy", or "*", "*+n", "*-n" for days from now. SM(), EM(), SY() and
+// EY() around it give the start or end of that month or year, and "+n" or "-n" may follow.
+  CDate res = 0;
+  CDateStruct ds, now;
+  U8 *st = StrNew(src), *p = st;
+  I64 round = 0;
+  StrUtil(st, SUF_REM_SPACES | SUF_TO_UPPER);
+  if ((*p == 'S' || *p == 'E') && (p[1] == 'M' || p[1] == 'Y') && p[2] == '(') { round = p[0] << 8 | p[1]; p += 3; }
+  if (*p == '*') {
+    p++;
+    if (*p == '+' || *p == '-') res.date = Str2I64(p, 10, &p);
+    res += Now + local_time_offset;
+  } else {
+    MemSet(&ds, 0, sizeof(CDateStruct));
+    ds.mon = Str2I64(p, 10, &p);
+    if (*p == '/') p++;
+    ds.day_of_mon = Str2I64(p, 10, &p);
+    if (*p == '/') {
+      p++;
+      ds.year = Str2I64(p, 10, &p);
+      if (ds.year < 100) ds.year += 2000;
+    } else {
+      Date2Struct(&now, Now + local_time_offset);
+      ds.year = now.year;
+    }
+    // Only a month of the year has a first day to count from.
+    if (ds.mon < 1 || ds.mon > 12) { Free(st); return 0; }
+    res = Struct2Date(&ds);
+  }
+  if (*p == ')') p++;
+  if (round == 'S' << 8 + 'M') res.date = FirstDayOfMon(res.date);
+  else if (round == 'E' << 8 + 'M') res.date = LastDayOfMon(res.date);
+  else if (round == 'S' << 8 + 'Y') res.date = FirstDayOfYear(res.date);
+  else if (round == 'E' << 8 + 'Y') res.date = LastDayOfYear(res.date);
+  if (*p == '+' || *p == '-') res.date += Str2I64(p);
+  Free(st);
+  return res - local_time_offset;
+}
+//@StrScan
+U8 *StrScan(U8 *src, U8 *fmt, ...)
+{// The opposite of StrPrint(): the arguments point to where the values go, for "%s" to a U8 *. A
+// field ends at the character after it in fmt, or has the width given. Returns where it stopped.
+  I64 k = 0, c, len, i, *dst;
+  U8 *buf, *p, **st;
+  if (!fmt) throw('Scan');
+  while (c = *fmt++) {
+    if (c != '%' || *fmt == '%') {
+      if (c == '%') fmt++;
+      if (*src) src++;
+      goto next;
+    }
+    if (*fmt == '-') fmt++;
+    len = 0;
+    while (*fmt >= '0' && *fmt <= '9') { len = len * 10 + *fmt - '0'; fmt++; }
+    if (*fmt == '*') { fmt++; if (k >= argc) throw('Scan'); len = argv[k++]; }
+    c = *fmt++;
+    if (c && !len) {
+      for (p = src; *p && *p != *fmt; p++);
+      len = p - src;
+    } else if (c == '.') {
+      while (*fmt >= '0' && *fmt <= '9') fmt++;
+      if (*fmt == '*') { fmt++; if (k >= argc) throw('Scan'); k++; }
+      c = *fmt++;
+    }
+    if (!c) return src;
+    buf = MAlloc(len + 1);
+    for (i = 0; i < len && *src; i++) buf[i] = *src++;
+    buf[i] = 0;
+    if (k >= argc || (c == 'z' || c == 'Z') && k + 1 >= argc) { Free(buf); throw('Scan'); }
+    dst = argv[k++];
+    if (c == 's') { st = dst; StrCpy(*st, buf); }
+    else if (c == 'c') *(dst(U8 *)) = *buf;
+    else if (c == 'C') *(dst(U8 *)) = ToUpper(*buf);
+    else if (c == 'z') *dst = LstMatch(buf, argv[k++]);
+    else if (c == 'Z') *dst = DefineMatch(buf, argv[k++]);
+    else if (c == 'd') *dst = Str2I64(buf);
+    else if (c == 'X' || c == 'x') *dst = Str2I64(buf, 16);
+    else if (c == 'b') *dst = Str2I64(buf, 2);
+    else if (c == 'e' || c == 'f' || c == 'g' || c == 'n') *(dst(F64 *)) = Str2F64(buf);
+    else if (c == 'D') *dst = Str2Date(buf);
+    Free(buf);
+next:
+  }
+  return src;
+}
+//@_FmtFile
+_fmt_file = &FileRead;

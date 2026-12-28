@@ -206,6 +206,8 @@ I64 _FmtQuote(U8 *dst, U8 *s, I64 undo, I64 dollar, I64 slash)
   if (dst) dst[n] = 0;
   return n;
 }
+// Reads a file for `%F`; only set in a program that uses it (see `_FmtFile`).
+U8 *(*_fmt_file)(U8 *name, I64 *_size, I64 *_attr) = NULL;
 // Formats to `dst` and returns the end. Without `w` nothing is written: from NULL, the result is
 // the length.
 U8 *_Fmt(U8 *dst, U8 *fmt, I64 argc, I64 *argv, I64 w = 1)
@@ -277,6 +279,10 @@ U8 *_Fmt(U8 *dst, U8 *fmt, I64 argc, I64 *argv, I64 w = 1)
         _FmtQuote(s, argv[k], c == 'q', dollar, slash);
       }
       else if (c == 's') { s = argv[k]; n = StrLen(s); }
+      else if (c == 'F') {
+        if (!_fmt_file) throw('StrPrint');
+        own = (*_fmt_file)(argv[k], NULL, NULL); s = own; n = StrLen(s);
+      }
       else if (c == 'S') { s = Define(argv[k]); n = StrLen(s); }
       else if (c == 'z' || c == 'Z') {
         if (c == 'z') s = LstSub(argv[k], argv[k + 1]); else s = DefineSub(argv[k], argv[k + 1]);
@@ -297,7 +303,7 @@ U8 *_Fmt(U8 *dst, U8 *fmt, I64 argc, I64 *argv, I64 w = 1)
       if ((c == 'e' || c == 'g' || c == 'n' || unit && c == 'd') && !width) width = 12;
       if (trunc && width && n > width) {
         // Numbers keep their last characters, text its first.
-        if (c != 's' && c != 'S' && c != 'z' && c != 'Z' && c != 'Q' && c != 'q' && c != 'c' && c != 'C' && c != 'D' && c != 'T') {
+        if (c != 's' && c != 'S' && c != 'F' && c != 'z' && c != 'Z' && c != 'Q' && c != 'q' && c != 'c' && c != 'C' && c != 'D' && c != 'T') {
           neg = *s == '-';
           s += n - width;
           if (neg) *s = '-';

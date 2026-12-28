@@ -329,7 +329,7 @@ impl Asm {
                         s => {
                             if let Some(v) = self.sec_mut(s) {
                                 let to = v.len().next_multiple_of(n);
-                                v.resize(to, 0);
+                                v.resize(to, if s == Sec::Text { 0x90 } else { 0 });
                             }
                         }
                     }
@@ -784,7 +784,7 @@ impl Asm {
                 }
                 self.text.push(if mn == "push" { 0x50 } else { 0x58 } + (r.n & 7));
             }
-            ("neg" | "not" | "div" | "idiv" | "inc" | "dec", [dst @ (Reg(_) | Mem(_))]) => {
+            ("neg" | "not" | "mul" | "imul" | "div" | "idiv" | "inc" | "dec", [dst @ (Reg(_) | Mem(_))]) => {
                 let (rm, size, regs) = match dst {
                     Reg(r) => (Rm::Reg(*r), r.size, vec![*r]),
                     Mem(m) => (Rm::Mem(m), m.size.ok_or("memory operand needs a size")?, vec![]),
@@ -793,6 +793,8 @@ impl Asm {
                 let (op, n) = match mn {
                     "not" => (0xF7, 2),
                     "neg" => (0xF7, 3),
+                    "mul" => (0xF7, 4),
+                    "imul" => (0xF7, 5),
                     "div" => (0xF7, 6),
                     "idiv" => (0xF7, 7),
                     "inc" => (0xFF, 0),
@@ -979,7 +981,7 @@ impl Asm {
                     _ => unreachable!(),
                 }
             }
-            ("addsd" | "subsd" | "mulsd" | "divsd" | "sqrtsd", [Reg(d), Reg(s)]) => {
+            ("addsd" | "subsd" | "mulsd" | "divsd" | "sqrtsd", [Reg(d), src @ (Reg(_) | Mem(_))]) if d.size == 16 => {
                 let op = match mn {
                     "addsd" => 0x58,
                     "mulsd" => 0x59,
@@ -987,9 +989,20 @@ impl Asm {
                     "subsd" => 0x5C,
                     _ => 0x5E,
                 };
-                self.modrm(Some(0xF2), false, &[0x0F, op], d.n, Rm::Reg(*s), 0, line, &[]);
+                let rm = match src {
+                    Reg(r) if r.size == 16 => Rm::Reg(*r),
+                    Mem(m) => Rm::Mem(m),
+                    _ => return bad(),
+                };
+                self.modrm(Some(0xF2), false, &[0x0F, op], d.n, rm, 0, line, &[]);
             }
             ("cmpxchg", [Mem(m), Reg(r)]) if r.size == 8 => self.modrm(None, true, &[0x0F, 0xB1], r.n, Rm::Mem(m), 0, line, &[]),
+            ("movsd", [Reg(d), Mem(m)]) if d.size == 16 => self.modrm(Some(0xF2), false, &[0x0F, 0x10], d.n, Rm::Mem(m), 0, line, &[]),
+            ("movsd", [Mem(m), Reg(s)]) if s.size == 16 => self.modrm(Some(0xF2), false, &[0x0F, 0x11], s.n, Rm::Mem(m), 0, line, &[]),
+            ("movaps" | "xorps", [Reg(d), Reg(s)]) if d.size == 16 && s.size == 16 => {
+                self.modrm(None, false, &[0x0F, if mn == "movaps" { 0x28 } else { 0x57 }], d.n, Rm::Reg(*s), 0, line, &[]);
+            }
+            ("ucomisd", [Reg(d), Mem(m)]) if d.size == 16 => self.modrm(Some(0x66), false, &[0x0F, 0x2E], d.n, Rm::Mem(m), 0, line, &[]),
             ("ucomisd", [Reg(d), Reg(s)]) => self.modrm(Some(0x66), false, &[0x0F, 0x2E], d.n, Rm::Reg(*s), 0, line, &[]),
             ("cvtsi2sd", [Reg(d), Reg(s)]) => self.modrm(Some(0xF2), s.size == 8, &[0x0F, 0x2A], d.n, Rm::Reg(*s), 0, line, &[]),
             ("cvttsd2si" | "cvtsd2si", [Reg(d), Reg(s)]) => {
@@ -1669,6 +1682,14 @@ mod tests {
             ("rep stosq", &[0xF3, 0x48, 0xAB]),
             ("addsd xmm0, xmm1", &[0xF2, 0x0F, 0x58, 0xC1]),
             ("ucomisd xmm1, xmm0", &[0x66, 0x0F, 0x2E, 0xC8]),
+            ("addsd xmm9, qword ptr [rbx + r8*8]", &[0xF2, 0x46, 0x0F, 0x58, 0x0C, 0xC3]),
+            ("ucomisd xmm9, qword ptr [rbx]", &[0x66, 0x44, 0x0F, 0x2E, 0x0B]),
+            ("movsd xmm2, qword ptr [rbp - 8]", &[0xF2, 0x0F, 0x10, 0x55, 0xF8]),
+            ("movsd qword ptr [r12 + 8], xmm15", &[0xF2, 0x45, 0x0F, 0x11, 0x7C, 0x24, 0x08]),
+            ("movaps xmm2, xmm15", &[0x41, 0x0F, 0x28, 0xD7]),
+            ("xorps xmm8, xmm8", &[0x45, 0x0F, 0x57, 0xC0]),
+            ("imul rbx", &[0x48, 0xF7, 0xEB]),
+            ("mul r9", &[0x49, 0xF7, 0xE1]),
             ("cvtsi2sd xmm0, rax", &[0xF2, 0x48, 0x0F, 0x2A, 0xC0]),
             ("cvttsd2si rax, xmm0", &[0xF2, 0x48, 0x0F, 0x2C, 0xC0]),
             ("movq xmm0, rax", &[0x66, 0x48, 0x0F, 0x6E, 0xC0]),

@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="145 test programs" src="https://img.shields.io/badge/test%20programs-145-AA5500?style=flat-square">
+  <img alt="147 test programs" src="https://img.shields.io/badge/test%20programs-147-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -264,7 +264,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 | **Preprocessor** | `#include`, `#define`, `#if` with full integer expressions and `defined()`, `#ifdef` / `#ifndef` / `#ifaot` / `#ifjit` / `#else` / `#endif`, `#exe { }` with `StreamPrint`, `__FILE__ __LINE__ __DIR__ __DATE__ __TIME__`, `\` line continuation |
 | **Source format** | CP437 source, DolDoc commands in strings, binary sprite data after the NUL (`$IB$`, `$IS$`) |
 | **Linux** | no asm needed: `SysRead` / `SysWrite` / `SysOpen` / `SysClose` / `SysLSeek` / `SysUnlink` / `SysGetPid` / `SysExit`, any call through `Syscall(n, a1, …, a6)` (negative result is `-errno`), `FileRead` / `FileWrite` / `FileFind` on real files, `ReadLine` from stdin, `Sleep` (ms), `UnixMS`, `ArgC` / `ArgV` / `GetEnv`, directories (`SysMkdir`, `SysRmdir`, `SysRename`, `SysChdir`, `SysGetCwd`, `DirRead`, `FileSize`, `IsDir`), processes (`SysFork`, `SysExecve`, `SysWait`, `SysPipe`, `SysDup2`, `SysKill`, `Shell`) and TCP (`TcpConnect`, `TcpListen`, `TcpAccept`, `TcpPort`). Programs only, not libraries |
-| **Runtime** | `Print` / `StrPrint` / `CatPrint` / `MStrPrint` with TempleOS's conversions (`%d %u %x %X %b %s %c %f %e %g %n %D %T %Q %q %z %Z %S`, plus `%o`; flags, `*`, commas, `%h` units; `%F` and symbol names in `%p` / `%P` are not there), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Rand` / `Seed` (the same numbers as TempleOS after `Seed(n)`), `Str2I64` / `Str2F64`, `StrUtil` / `StrFind`, `Lst*` / `Define*` lists, `QSort` / `QSortI64`, `CQue`, `CFifoU8` / `CFifoI64`, `CHashTable`, `CDate` with `Now` (UTC) and `Date2Struct`, `GetStr` / `GetI64` / `YorN`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
+| **Runtime** | `Print` / `StrPrint` / `CatPrint` / `MStrPrint` with TempleOS's conversions (`%d %u %x %X %b %s %c %f %e %g %n %D %T %Q %q %z %Z %S %F`, plus `%o`; flags, `*`, commas, `%h` units; symbol names in `%p` / `%P` are not there), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Rand` / `Seed` (the same numbers as TempleOS after `Seed(n)`), `Str2I64` / `Str2F64` / `Str2Date`, `StrScan`, `StrUtil` / `StrFind`, `Lst*` / `Define*` lists, `QSort` / `QSortI64`, `CQue`, `CFifoU8` / `CFifoI64`, `CHashTable`, `CDate` with `Now` (UTC) and `Date2Struct`, `GetStr` / `GetI64` / `YorN`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
 
 <details>
 <summary>Semantics in detail</summary>
@@ -303,7 +303,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 145 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all 147 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)
@@ -332,7 +332,7 @@ its result is grouped with the demos that require hardware or multiple cores.
 - [x] Link the runnable Kernel, Compiler and Adam into one image and run its start-up
 - [x] Run the window manager with a live screen, keyboard and mouse on Linux
 - [x] A command prompt in the window: run HolyC and open files
-- [x] An IR with register allocation (`src/ir.rs`): supports switches including unsigned 64-bit ranges and `start:` regions, integer power, floating-point arithmetic/remainder/conversions and `%f`, variadic functions/calls, address-taken locals and parameters, initialized local arrays and aggregates, multi-slot aggregate arguments, pointer calls with scalar or single-slot aggregate arguments, `goto`, register-bound inline `asm` with local `@@` branches, and `try` / `throw` / rethrow across calls. Other constructs still use the stack-machine path. `HCC_IR=1` dumps the IR and allocation, `HCC_NOIR=1` turns it off
+- [x] An IR with register allocation (`src/ir.rs`): supports switches including unsigned 64-bit ranges and `start:` regions, integer power, floating-point arithmetic/remainder/conversions and `%f`, variadic functions/calls, address-taken locals and parameters, initialized local arrays and aggregates, multi-slot aggregate arguments, pointer calls with scalar or single-slot aggregate arguments, `goto`, register-bound inline `asm` with local `@@` branches, and `try` / `throw` / rethrow across calls. F64 values live in XMM registers, division by constants is a multiplication, addresses use x86's scaled modes, constants and addresses of globals move out of loops (`src/ir/opt.rs`), and loops outside functions are compiled this way too. Other constructs still use the stack-machine path. `HCC_IR=1` dumps the IR and allocation, `HCC_NOIR=1` turns it off
 - [x] Extend IR coverage to multi-slot aggregate arguments, try/throw across calls and rethrow, and register-bound or control-flow inline `asm`
 - [x] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS

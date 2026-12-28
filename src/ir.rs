@@ -14,12 +14,16 @@
 //! `try`/`throw` skip over frames: whoever catches restores them. Using r13-r15 would break that.
 //!
 //! A value that is live across a call gets one of the kept registers, or a stack slot.
+//! F64 values that are not live across a call get one of `xmm2`-`xmm15`; xmm0 and xmm1 are scratch.
+//! `opt.rs` improves the ops first.
 //! Set `HCC_IR=1` to print each compiled function's IR and its allocation to stderr.
 use crate::ast::{BinOp, Conv, Dest, Expr, FOp, Func, Loc, Piece, Spec, Stmt};
 use std::collections::HashMap;
 use std::fmt::Write;
 
 pub mod bytecode;
+mod opt;
+use opt::{Base, Mem};
 
 type V = u32;
 
@@ -159,6 +163,11 @@ enum Op {
     IToF(V, V),
     FToI(V, V),
     FBin(FOp, V, Val, Val),
+    // Only made by `opt.rs`:
+    LoadX(Conv, V, Mem),
+    StoreX(Conv, Mem, Val),
+    /// Jump if the comparison's truth equals the flag.
+    FCmpJmp(FOp, V, V, bool, usize),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1379,6 +1388,12 @@ fn uses(op: &Op) -> Vec<V> {
         Op::MemCopy(_,d,s,_)=>{u.push(*d);u.push(*s);}
         Op::FNeg(_,a)|Op::IToF(_,a)|Op::FToI(_,a) => u.push(*a),
         Op::FBin(_,_,a,b) => { val_uses(a,&mut u); val_uses(b,&mut u); }
+        Op::LoadX(_, _, m) => opt::mem_uses(m, &mut |v| u.push(v)),
+        Op::StoreX(_, m, v) => {
+            opt::mem_uses(m, &mut |v| u.push(v));
+            val_uses(v, &mut u);
+        }
+        Op::FCmpJmp(_, a, b, ..) => u.extend([*a, *b]),
     }
     u
 }
@@ -1392,6 +1407,7 @@ fn def_mut(op: &mut Op) -> Option<&mut V> {
         | Op::SetCc(_, d, _, _)
         | Op::Ext(_, d, _)
         | Op::Load(_, d, _)
+        | Op::LoadX(_, d, _)
         | Op::GLoad(d, _)
         | Op::GAddr(d, _)
         | Op::SymAddr(d, _)
@@ -1478,6 +1494,8 @@ const REGS: [[&str; 4]; 8] = [
     ["r12", "r12d", "r12w", "r12b"],
 ];
 const NCLOBBER: usize = 3;
+/// `xmm2`-`xmm15`.
+const XMMS: usize = 14;
 const SCRATCH: [[&str; 4]; 3] = [["rax", "eax", "ax", "al"], ["rcx", "ecx", "cx", "cl"], ["rdx", "edx", "dx", "dl"]];
 
 fn asm_reg_index(token: &str) -> Option<usize> {
@@ -1487,6 +1505,8 @@ fn asm_reg_index(token: &str) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
     Reg(usize),
+    /// `xmm2` and up, counted from 0.
+    Xmm(usize),
     Stack(usize),
 }
 
@@ -1500,6 +1520,15 @@ struct Alloc {
     crosses: Vec<bool>,
 }
 
+/// Does the code for `o` read its operands before it writes its result?
+fn result_after_operands(o: &Op) -> bool {
+    matches!(
+        o,
+        Op::Mov(..) | Op::Arith(..) | Op::Neg(..) | Op::SetCc(..) | Op::Ext(..) | Op::Load(..) | Op::LoadX(..)
+            | Op::FNeg(..) | Op::IToF(..) | Op::FToI(..) | Op::FBin(..)
+    )
+}
+
 fn bit(s: &[u64], i: usize) -> bool {
     s[i / 64] >> (i % 64) & 1 == 1
 }
@@ -1507,7 +1536,20 @@ fn set(s: &mut [u64], i: usize) {
     s[i / 64] |= 1 << (i % 64);
 }
 
-fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
+/// Basic blocks, by the index of their first op, and the registers live at both ends of each.
+struct Flow {
+    starts: Vec<usize>,
+    live_in: Vec<Vec<u64>>,
+    live_out: Vec<Vec<u64>>,
+}
+
+impl Flow {
+    fn end_of(&self, b: usize, n: usize) -> usize {
+        self.starts.get(b + 1).copied().unwrap_or(n)
+    }
+}
+
+fn liveness(ops: &[Op], nv: usize) -> Flow {
     let n = ops.len();
     let nw = nv.div_ceil(64).max(1);
     // Basic blocks.
@@ -1516,7 +1558,7 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
     for (i, o) in ops.iter().enumerate() {
         match o {
             Op::Label(_) | Op::SubEntry(_) => leader[i] = true,
-            Op::Jmp(_) | Op::CmpJmp(..) | Op::TestJmp(..) | Op::Ret(_) => leader[i + 1] = true,
+            Op::Jmp(_) | Op::CmpJmp(..) | Op::TestJmp(..) | Op::FCmpJmp(..) | Op::Ret(_) => leader[i + 1] = true,
             _ => {}
         }
     }
@@ -1547,7 +1589,7 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
             let next = (b + 1 < nb).then_some(b + 1);
             let mut out: Vec<usize> = match &ops[end_of(b) - 1] {
                 Op::Jmp(l) => vec![by_label[l]],
-                Op::CmpJmp(.., l) | Op::TestJmp(_, _, l) => [Some(by_label[l]), next].into_iter().flatten().collect(),
+                Op::CmpJmp(.., l) | Op::TestJmp(_, _, l) | Op::FCmpJmp(.., l) => [Some(by_label[l]), next].into_iter().flatten().collect(),
                 Op::Ret(_) => vec![],
                 _ => next.into_iter().collect(),
             };
@@ -1597,6 +1639,19 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
             break;
         }
     }
+    Flow { starts, live_in, live_out }
+}
+
+fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
+    let n = ops.len();
+    let flow = liveness(ops, nv);
+    let plain = opt::plain(ops);
+    // What keeping each register on the stack would cost: its uses, those in loops counting more.
+    let mut cost = vec![0u64; nv];
+    for (o, depth) in ops.iter().zip(opt::depths(ops)) {
+        let c = 1 << (3 * depth.min(8));
+        uses(o).into_iter().chain(def(o)).for_each(|v| cost[v as usize] += c);
+    }
     // One interval per register: from its first mention or block it is live into, to its last.
     let mut span: Vec<Option<(usize, usize)>> = vec![None; nv];
     let mut touch = |v: usize, p: usize| {
@@ -1605,13 +1660,14 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
             Some((a, z)) => (a.min(p), z.max(p)),
         });
     };
-    for b in 0..nb {
-        for v in 0..nv {
-            if bit(&live_in[b], v) {
-                touch(v, starts[b]);
-            }
-            if bit(&live_out[b], v) {
-                touch(v, end_of(b) - 1);
+    for b in 0..flow.starts.len() {
+        for (live, at) in [(&flow.live_in[b], flow.starts[b]), (&flow.live_out[b], flow.end_of(b, n) - 1)] {
+            for (w, &word) in live.iter().enumerate() {
+                let mut left = word;
+                while left != 0 {
+                    touch(w * 64 + left.trailing_zeros() as usize, at);
+                    left &= left - 1;
+                }
             }
         }
     }
@@ -1633,11 +1689,21 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
         .iter()
         .map(|s| s.is_some_and(|(a, z)| z > a + 1 && calls[z] - calls[a + 1] > 0))
         .collect();
+    // The same for the XMM registers, all of which a call loses. (Exceptions and `asm` too.)
+    let float = if plain && !force_stack { opt::float_class(ops, nv) } else { vec![false; nv] };
+    let mut lost = vec![0usize; n + 1];
+    for (i, o) in ops.iter().enumerate() {
+        lost[i + 1] = lost[i] + opt::clobbers_xmm(o) as usize;
+    }
+    let in_xmm = |v: usize, (a, z): (usize, usize)| {
+        float[v] && lost[z].saturating_sub(lost[a + (def(&ops[a]) == Some(v as V)) as usize]) == 0
+    };
     // Linear scan.
     let mut order: Vec<usize> = (0..nv).filter(|&v| span[v].is_some()).collect();
     order.sort_by_key(|&v| span[v].unwrap().0);
     let mut place = vec![Place::Stack(usize::MAX); nv];
     let mut free = [true; REGS.len()];
+    let mut free_xmm = [true; XMMS];
     let mut asm_regs = [false; REGS.len()];
     for op in ops {
         if let Op::Asm(text) = op {
@@ -1654,42 +1720,73 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
             }
         }
     }
+    // By cost for each op the register would be taken.
+    let dearer = |a: usize, b: usize| {
+        let len = |v: usize| span[v].map_or(1, |(s, e)| (e - s + 1) as u128);
+        (cost[a] as u128 * len(b)).cmp(&(cost[b] as u128 * len(a)))
+    };
     let mut active: Vec<usize> = Vec::new();
     for &v in &order {
         if force_stack { continue; }
         let (start, end) = span[v].unwrap();
+        // An operand that is read for the last time can hand its register to the result.
+        let shares = def(&ops[start]) == Some(v as V) && result_after_operands(&ops[start]);
+        let mut handed = Vec::new();
         active.retain(|&w| {
-            if span[w].unwrap().1 < start {
-                if let Place::Reg(r) = place[w] {
-                    free[r] = true;
-                }
-                false
-            } else {
-                true
+            let last = span[w].unwrap().1;
+            if last > start || last == start && !shares {
+                return true;
             }
+            match place[w] {
+                Place::Reg(r) => free[r] = true,
+                Place::Xmm(x) => free_xmm[x] = true,
+                Place::Stack(_) => {}
+            }
+            if last == start {
+                handed.push((w as V, place[w]));
+            }
+            false
         });
+        // The first operand's is best: then nothing needs to be moved.
+        let first = uses(&ops[start]).first().and_then(|u| handed.iter().find(|h| h.0 == *u)).map(|h| h.1);
+        if in_xmm(v, (start, end)) {
+            let hint = first.and_then(|p| if let Place::Xmm(x) = p { Some(x) } else { None });
+            if let Some(x) = hint.or_else(|| (0..XMMS).find(|&x| free_xmm[x])) {
+                free_xmm[x] = false;
+                place[v] = Place::Xmm(x);
+                active.push(v);
+                continue;
+            }
+            let victim = active.iter().copied().filter(|&w| matches!(place[w], Place::Xmm(_))).min_by(|&a, &b| dearer(a, b));
+            if let Some(w) = victim
+                && dearer(w, v).is_lt()
+            {
+                place[v] = std::mem::replace(&mut place[w], Place::Stack(usize::MAX));
+                active.retain(|&x| x != w);
+                active.push(v);
+            }
+            continue;
+        }
         let lo = if crosses[v] { NCLOBBER } else { 0 };
-        if let Some(r) = (lo..REGS.len()).find(|&r| free[r]) {
+        let hint = first.and_then(|p| if let Place::Reg(r) = p { Some(r) } else { None }).filter(|&r| r >= lo && free[r]);
+        if let Some(r) = hint.or_else(|| (lo..REGS.len()).find(|&r| free[r])) {
             free[r] = false;
             place[v] = Place::Reg(r);
             active.push(v);
             continue;
         }
-        // No register is free: whichever of these ends last goes to the stack.
+        // No register is free: the one that is cheapest to keep in memory goes to the stack.
         let victim = active
             .iter()
             .copied()
             .filter(|&w| matches!(place[w], Place::Reg(r) if r >= lo))
-            .max_by_key(|&w| span[w].unwrap().1);
-        match victim {
-            Some(w) if span[w].unwrap().1 > end => {
-                let Place::Reg(r) = place[w] else { unreachable!() };
-                place[w] = Place::Stack(usize::MAX);
-                place[v] = Place::Reg(r);
-                active.retain(|&x| x != w);
-                active.push(v);
-            }
-            _ => {}
+            .min_by(|&a, &b| dearer(a, b));
+        if let Some(w) = victim
+            && dearer(w, v).is_lt()
+        {
+            place[v] = std::mem::replace(&mut place[w], Place::Stack(usize::MAX));
+            active.retain(|&x| x != w);
+            active.push(v);
         }
     }
     let mut nspill = 0;
@@ -1739,6 +1836,27 @@ fn ptr(size: usize) -> &'static str {
     }
 }
 
+/// The multiplier and shift for signed division by `d` >= 3 (Hacker's Delight, 10-1).
+fn magic(d: i64) -> (i64, u32) {
+    let d = d as u128;
+    let half = 1u128 << 63;
+    let nc = half - 1 - half % d;
+    let mut p = 64;
+    while (1u128 << p) <= nc * (d - (1u128 << p) % d) {
+        p += 1;
+    }
+    let m = ((1u128 << p) + d - (1u128 << p) % d) / d;
+    (m as u64 as i64, p - 64)
+}
+
+/// The low 64 bits of the 65-bit multiplier for unsigned division by `d`, and its shift:
+/// `h = high(m * x); x / d = (((x - h) >> 1) + h) >> (shift - 1)`.
+fn unsigned_magic(d: u64) -> (u64, u32) {
+    let s = 64 - (d - 1).leading_zeros();
+    let m = (((1u128 << s) - d as u128) << 64) / d as u128 + 1;
+    (m as u64, s)
+}
+
 struct Em<'a> {
     place: &'a [Place],
     span: &'a [Option<(usize, usize)>],
@@ -1766,6 +1884,7 @@ impl Em<'_> {
     fn o(&self, v: V) -> String {
         match self.place[v as usize] {
             Place::Reg(r) => REGS[r][0].to_string(),
+            Place::Xmm(x) => format!("xmm{}", x + 2),
             Place::Stack(k) => format!("qword ptr {}", Self::slot(self.spill_base + k)),
         }
     }
@@ -1776,6 +1895,7 @@ impl Em<'_> {
     fn sized(&self, v: V, size: usize) -> String {
         match self.place[v as usize] {
             Place::Reg(r) => sub(REGS[r][0], size).to_string(),
+            Place::Xmm(_) => unreachable!("only 64-bit values are in XMM registers"),
             Place::Stack(k) => format!("{} {}", ptr(size), Self::slot(self.spill_base + k)),
         }
     }
@@ -1789,13 +1909,18 @@ impl Em<'_> {
     fn def_reg(&self, d: V) -> String {
         match self.place[d as usize] {
             Place::Reg(r) => REGS[r][0].to_string(),
-            Place::Stack(_) => "rax".into(),
+            Place::Xmm(_) | Place::Stack(_) => "rax".into(),
         }
     }
     /// Store a result computed in `rd` (a no-op unless it lives on the stack).
     fn fin(&mut self, d: V, rd: &str) {
-        if let Place::Stack(k) = self.place[d as usize] {
-            self.line(&format!("mov qword ptr {}, {rd}", Self::slot(self.spill_base + k)));
+        match self.place[d as usize] {
+            Place::Stack(k) => self.line(&format!("mov qword ptr {}, {rd}", Self::slot(self.spill_base + k))),
+            Place::Xmm(_) => {
+                let o = self.o(d);
+                self.line(&format!("movq {o}, {rd}"));
+            }
+            Place::Reg(_) => {}
         }
     }
     /// A register holding `v`: its own, or rax/rcx loaded from the stack.
@@ -1804,15 +1929,124 @@ impl Em<'_> {
             self.o(v)
         } else {
             let o = self.o(v);
-            self.line(&format!("mov {scratch}, {o}"));
+            let mv = if self.is_xmm(v) { "movq" } else { "mov" };
+            self.line(&format!("{mv} {scratch}, {o}"));
             scratch.to_string()
         }
     }
     fn mov_to(&mut self, d: V, src: &str) {
         let o = self.o(d);
         if o != src {
-            self.line(&format!("mov {o}, {src}"));
+            let mv = if self.is_xmm(d) { "movq" } else { "mov" };
+            self.line(&format!("{mv} {o}, {src}"));
         }
+    }
+    fn is_xmm(&self, v: V) -> bool {
+        matches!(self.place[v as usize], Place::Xmm(_))
+    }
+    /// The float `v` as the source of an SSE instruction: an XMM register or a stack slot.
+    fn fsrc(&mut self, v: V, scratch: &str) -> String {
+        let o = self.o(v);
+        if !self.is_reg(v) {
+            return o;
+        }
+        self.line(&format!("movq {scratch}, {o}"));
+        scratch.to_string()
+    }
+    /// The float `v` in an XMM register: its own, or `scratch`.
+    fn freg(&mut self, v: V, scratch: &str) -> String {
+        let o = self.fsrc(v, scratch);
+        if o.starts_with("xmm") {
+            return o;
+        }
+        self.line(&format!("movsd {scratch}, {o}"));
+        scratch.to_string()
+    }
+    fn fmov(&mut self, dst: &str, src: &str) {
+        if dst != src {
+            let mv = if src.starts_with("xmm") { "movaps" } else { "movsd" };
+            self.line(&format!("{mv} {dst}, {src}"));
+        }
+    }
+    /// Where to compute a float: its XMM register, or xmm0.
+    fn fdef(&self, d: V) -> String {
+        if self.is_xmm(d) { self.o(d) } else { "xmm0".into() }
+    }
+    /// Store a float computed in `fdef(d)`.
+    fn ffin(&mut self, d: V) {
+        let o = self.o(d);
+        match self.place[d as usize] {
+            Place::Reg(_) => self.line(&format!("movq {o}, xmm0")),
+            Place::Stack(_) => self.line(&format!("movsd {o}, xmm0")),
+            Place::Xmm(_) => {}
+        }
+    }
+    fn push_val(&mut self, v: Val) {
+        let s = match v {
+            Val::R(r) if self.is_xmm(r) => self.in_reg(r, "rax"),
+            v => self.vo(v),
+        };
+        self.line(&format!("push {s}"));
+    }
+    /// The address `m`, with registers on the stack loaded into rax and rdx.
+    fn mem(&mut self, m: &Mem) -> String {
+        let mut parts = Vec::new();
+        match &m.base {
+            Base::None => {}
+            Base::R(r) => parts.push(self.in_reg(*r, "rax")),
+            Base::Sym(s) => parts.push(format!("rip + hc_{s}")),
+        }
+        if let Some((r, k)) = m.index {
+            let r = self.in_reg(r, "rdx");
+            parts.push(if k == 1 { r } else { format!("{r}*{k}") });
+        }
+        let at = parts.join(" + ");
+        match m.disp {
+            0 => format!("[{at}]"),
+            n if n < 0 => format!("[{at} - {}]", -(n as i64)),
+            n => format!("[{at} + {n}]"),
+        }
+    }
+    /// `d = *(conv *)at`
+    fn load(&mut self, conv: Conv, d: V, at: &str) {
+        if self.is_xmm(d) {
+            let o = self.o(d);
+            self.line(&format!("movsd {o}, qword ptr {at}"));
+            return;
+        }
+        let rd = self.def_reg(d);
+        self.line(&match conv {
+            Conv::I8 => format!("movsx {rd}, byte ptr {at}"),
+            Conv::U8 => format!("movzx {}, byte ptr {at}", sub(&rd, 4)),
+            Conv::I16 => format!("movsx {rd}, word ptr {at}"),
+            Conv::U16 => format!("movzx {}, word ptr {at}", sub(&rd, 4)),
+            Conv::I32 => format!("movsxd {rd}, dword ptr {at}"),
+            Conv::U32 => format!("mov {}, dword ptr {at}", sub(&rd, 4)),
+            Conv::I64 => format!("mov {rd}, qword ptr {at}"),
+        });
+        self.fin(d, &rd);
+    }
+    /// `*(conv *)at = v`
+    fn store(&mut self, conv: Conv, at: &str, v: Val) {
+        let size = conv.size();
+        let src = match v {
+            Val::R(r) if self.is_xmm(r) => {
+                let o = self.o(r);
+                self.line(&format!("movsd qword ptr {at}, {o}"));
+                return;
+            }
+            Val::R(r) => sub(&self.in_reg(r, "rcx"), size).to_string(),
+            // The built-in assembler has no 16-bit immediate store: go through cx.
+            Val::I(n) if size == 2 => {
+                self.line(&format!("mov ecx, {}", n as u16));
+                "cx".to_string()
+            }
+            Val::I(n) => match size {
+                1 => (n as i8).to_string(),
+                _ => n.to_string(),
+            },
+        };
+        self.line(&format!("mov {} {at}, {src}", ptr(size)));
     }
     fn label(&self, l: usize) -> String {
         format!(".Li{}_{l}", self.uid)
@@ -1830,8 +2064,81 @@ impl Em<'_> {
         }
     }
 
+    /// Sets the flags so that `a op b` is "above" (`<`, `>`), "above or equal" or "equal".
+    fn fcmp(&mut self, op: FOp, a: V, b: V) {
+        let (a, b) = if matches!(op, FOp::Lt | FOp::Le) { (b, a) } else { (a, b) };
+        let ao = self.freg(a, "xmm0");
+        let bo = self.fsrc(b, "xmm1");
+        self.line(&format!("ucomisd {ao}, {bo}"));
+    }
+
+    /// Division by a constant that is at least 2, without `div`. The result is left for `mov_to`.
+    fn div_const(&mut self, op: AOp, a: V, n: i64) -> &'static str {
+        let ao = self.o(a);
+        let shift = n.trailing_zeros();
+        let power = n.count_ones() == 1;
+        match op {
+            AOp::UDiv | AOp::URem if power => {
+                self.line(&format!("mov rax, {ao}"));
+                self.line(&if op == AOp::UDiv { format!("shr rax, {shift}") } else { format!("and rax, {}", n - 1) });
+                return "rax";
+            }
+            AOp::Div | AOp::Rem if power => {
+                // A negative number is first moved up by n - 1, as the quotient rounds to 0.
+                self.line(&format!("mov rax, {ao}"));
+                self.line("cqo");
+                self.line(&format!("shr rdx, {}", 64 - shift));
+                self.line("add rax, rdx");
+                if op == AOp::Div {
+                    self.line(&format!("sar rax, {shift}"));
+                } else {
+                    self.line(&format!("and rax, {}", n - 1));
+                    self.line("sub rax, rdx");
+                }
+                return "rax";
+            }
+            // Multiply by 2^k / n and keep the high half (Hacker's Delight, chapter 10).
+            AOp::Div | AOp::Rem => {
+                let (m, s) = magic(n);
+                self.line(&format!("mov rax, {m}"));
+                self.line(&format!("imul {ao}"));
+                if m < 0 {
+                    self.line(&format!("add rdx, {ao}"));
+                }
+                self.line(&format!("mov rax, {ao}"));
+                self.line("shr rax, 63");
+                if s > 0 {
+                    self.line(&format!("sar rdx, {s}"));
+                }
+                self.line("add rax, rdx");
+            }
+            _ => {
+                let (m, s) = unsigned_magic(n as u64);
+                self.line(&format!("mov rax, {}", m as i64));
+                self.line(&format!("mul {ao}"));
+                self.line(&format!("mov rax, {ao}"));
+                self.line("sub rax, rdx");
+                self.line("shr rax, 1");
+                self.line("add rax, rdx");
+                self.line(&format!("shr rax, {}", s - 1));
+            }
+        }
+        if matches!(op, AOp::Div | AOp::UDiv) {
+            return "rax";
+        }
+        self.line(&format!("imul rdx, rax, {n}"));
+        self.line(&format!("mov rax, {ao}"));
+        self.line("sub rax, rdx");
+        "rax"
+    }
+
     fn arith(&mut self, op: AOp, d: V, a: V, b: Val) {
         match op {
+            AOp::Div | AOp::Rem | AOp::UDiv | AOp::URem if matches!(b, Val::I(n) if n >= 2) => {
+                let Val::I(n) = b else { unreachable!() };
+                let res = self.div_const(op, a, n as i64);
+                self.mov_to(d, res);
+            }
             AOp::Div | AOp::Rem | AOp::UDiv | AOp::URem => {
                 let ao = self.o(a);
                 self.line(&format!("mov rax, {ao}"));
@@ -1883,6 +2190,25 @@ impl Em<'_> {
                 let rd = self.def_reg(d);
                 let mut ao = self.o(a);
                 let mut bo = self.vo(b);
+                if let (AOp::Mul, Val::I(n)) = (op, b)
+                    && (n > 1 && n.count_ones() == 1 || matches!(n, 3 | 5 | 9) && self.is_reg(a))
+                {
+                    if n.count_ones() == 1 {
+                        if rd != ao {
+                            self.line(&format!("mov {rd}, {ao}"));
+                        }
+                        self.line(&format!("shl {rd}, {}", n.trailing_zeros()));
+                    } else {
+                        self.line(&format!("lea {rd}, [{ao} + {ao}*{}]", n - 1));
+                    }
+                    self.fin(d, &rd);
+                    return;
+                }
+                if op == AOp::Add && rd != ao && rd != bo && self.is_reg(a) && !matches!(b, Val::R(r) if !self.is_reg(r)) {
+                    self.line(&format!("lea {rd}, [{ao} + {bo}]"));
+                    self.fin(d, &rd);
+                    return;
+                }
                 if op == AOp::Mul && matches!(b, Val::I(_)) {
                     if !self.is_reg(a) {
                         self.line(&format!("mov {rd}, {ao}"));
@@ -1894,8 +2220,10 @@ impl Em<'_> {
                 }
                 if rd == bo && rd != ao {
                     if matches!(op, AOp::Sub) {
-                        self.line(&format!("mov rdx, {bo}"));
-                        bo = "rdx".into();
+                        self.line(&format!("neg {rd}"));
+                        self.line(&format!("add {rd}, {ao}"));
+                        self.fin(d, &rd);
+                        return;
                     } else {
                         std::mem::swap(&mut ao, &mut bo);
                     }
@@ -1914,11 +2242,21 @@ impl Em<'_> {
             Op::Imm(d, n) => self.imm(*d, *n),
             Op::Mov(d, Val::I(n)) => self.imm(*d, *n as i64),
             Op::Mov(d, Val::R(s)) => {
-                if self.is_reg(*d) || self.is_reg(*s) {
-                    let so = self.o(*s);
+                let so = self.o(*s);
+                if self.is_xmm(*d) {
+                    let o = self.o(*d);
+                    if self.is_reg(*s) {
+                        self.line(&format!("movq {o}, {so}"));
+                    } else {
+                        self.fmov(&o, &so);
+                    }
+                } else if self.is_xmm(*s) {
+                    let mv = if self.is_reg(*d) { "movq" } else { "movsd" };
+                    let o = self.o(*d);
+                    self.line(&format!("{mv} {o}, {so}"));
+                } else if self.is_reg(*d) || self.is_reg(*s) {
                     self.mov_to(*d, &so);
-                } else if self.o(*d) != self.o(*s) {
-                    let so = self.o(*s);
+                } else if self.o(*d) != so {
                     self.line(&format!("mov rax, {so}"));
                     self.fin(*d, "rax");
                 }
@@ -1956,56 +2294,26 @@ impl Em<'_> {
             }
             Op::Load(conv, d, a) => {
                 let ar = self.in_reg(*a, "rax");
-                let rd = self.def_reg(*d);
-                let ins = match conv {
-                    Conv::I8 => format!("movsx {rd}, byte ptr [{ar}]"),
-                    Conv::U8 => format!("movzx {}, byte ptr [{ar}]", sub(&rd, 4)),
-                    Conv::I16 => format!("movsx {rd}, word ptr [{ar}]"),
-                    Conv::U16 => format!("movzx {}, word ptr [{ar}]", sub(&rd, 4)),
-                    Conv::I32 => format!("movsxd {rd}, dword ptr [{ar}]"),
-                    Conv::U32 => format!("mov {}, dword ptr [{ar}]", sub(&rd, 4)),
-                    Conv::I64 => format!("mov {rd}, qword ptr [{ar}]"),
-                };
-                self.line(&ins);
-                self.fin(*d, &rd);
+                self.load(*conv, *d, &format!("[{ar}]"));
             }
             Op::Store(conv, a, v) => {
                 let ar = self.in_reg(*a, "rax");
-                let size = conv.size();
-                let src = match v {
-                    Val::R(r) => {
-                        let reg = self.in_reg(*r, "rcx");
-                        sub(&reg, size).to_string()
-                    }
-                    // The built-in assembler has no 16-bit immediate store: go through cx.
-                    Val::I(n) if size == 2 => {
-                        self.line(&format!("mov ecx, {}", *n as u16));
-                        "cx".to_string()
-                    }
-                    Val::I(n) => fold_conv(
-                        match size {
-                            1 => Conv::I8,
-                            2 => Conv::I16,
-                            4 => Conv::I32,
-                            _ => Conv::I64,
-                        },
-                        *n as i64,
-                    )
-                    .to_string(),
-                };
-                self.line(&format!("mov {} [{ar}], {src}", ptr(size)));
+                self.store(*conv, &format!("[{ar}]"), *v);
+            }
+            Op::LoadX(conv, d, m) => {
+                let at = self.mem(m);
+                self.load(*conv, *d, &at);
+            }
+            Op::StoreX(conv, m, v) => {
+                let at = self.mem(m);
+                self.store(*conv, &at, *v);
             }
             Op::GLoad(d, sym) => {
-                let rd = self.def_reg(*d);
-                self.line(&format!("mov {rd}, [rip + hc_{sym}]"));
-                self.fin(*d, &rd);
+                self.load(Conv::I64, *d, &format!("[rip + hc_{sym}]"));
             }
             Op::GStore(sym, v) => match v {
                 Val::I(n) => self.line(&format!("mov qword ptr [rip + hc_{sym}], {n}")),
-                Val::R(r) => {
-                    let reg = self.in_reg(*r, "rax");
-                    self.line(&format!("mov [rip + hc_{sym}], {reg}"));
-                }
+                Val::R(_) => self.store(Conv::I64, &format!("[rip + hc_{sym}]"), *v),
             },
             Op::GAddr(d, sym) => {
                 let rd = self.def_reg(*d);
@@ -2029,16 +2337,9 @@ impl Em<'_> {
                 self.fin(*d, &rd);
             }
             Op::LoadParam(d, k) => {
-                let rd = self.def_reg(*d);
-                self.line(&format!("mov {rd}, [rbp + {}]", 16 + 8 * k));
-                self.fin(*d, &rd);
+                self.load(Conv::I64, *d, &format!("[rbp + {}]", 16 + 8 * k));
             }
-            Op::LocalLoad(c, d, n) => {
-                let addr = Self::slot(*n);
-                let rd = self.def_reg(*d);
-                let ins = match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"), Conv::U8=>format!("movzx {}, byte ptr {addr}", sub(&rd,4)), Conv::I16=>format!("movsx {rd}, word ptr {addr}"), Conv::U16=>format!("movzx {}, word ptr {addr}", sub(&rd,4)), Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"), Conv::U32=>format!("mov {}, dword ptr {addr}", sub(&rd,4)), Conv::I64=>format!("mov {rd}, qword ptr {addr}") };
-                self.line(&ins); self.fin(*d, &rd);
-            }
+            Op::LocalLoad(c, d, n) => self.load(*c, *d, &Self::slot(*n)),
             Op::LocalStore(c, n, v) => {
                 let addr = Self::slot(*n);
                 match v {
@@ -2052,11 +2353,7 @@ impl Em<'_> {
                 let rd=self.def_reg(*d); let addr=Self::slot(*n);
                 self.line(&format!("lea {rd}, {addr}")); self.fin(*d,&rd);
             }
-            Op::ParamLoad(c,d,n) => {
-                let addr=format!("[rbp + {}]",16+8*n); let rd=self.def_reg(*d);
-                let s=match c { Conv::I8=>format!("movsx {rd}, byte ptr {addr}"),Conv::U8=>format!("movzx {}, byte ptr {addr}",sub(&rd,4)),Conv::I16=>format!("movsx {rd}, word ptr {addr}"),Conv::U16=>format!("movzx {}, word ptr {addr}",sub(&rd,4)),Conv::I32=>format!("movsxd {rd}, dword ptr {addr}"),Conv::U32=>format!("mov {}, dword ptr {addr}",sub(&rd,4)),Conv::I64=>format!("mov {rd}, qword ptr {addr}")};
-                self.line(&s); self.fin(*d,&rd);
-            }
+            Op::ParamLoad(c, d, n) => self.load(*c, *d, &format!("[rbp + {}]", 16 + 8 * n)),
             Op::ParamStore(c,n,v) => {
                 let addr=format!("[rbp + {}]",16+8*n);
                 match v { Val::I(k) if c.size()!=8=>self.line(&format!("mov {} {addr}, {k}",ptr(c.size()))),Val::I(k) if fits(*k as i64)=>self.line(&format!("mov qword ptr {addr}, {k}")),Val::I(k)=>{self.line(&format!("mov rax, {k}"));self.line(&format!("mov qword ptr {addr}, rax"));},Val::R(r)=>{let ro=self.in_reg(*r,"rax");self.line(&format!("mov {} {addr}, {}",ptr(c.size()),sub(&ro,c.size())));}}
@@ -2066,8 +2363,7 @@ impl Em<'_> {
             Op::Call { d, name, args, pops } => {
                 self.snapshot_try_regs();
                 for a in args {
-                    let s = self.vo(*a);
-                    self.line(&format!("push {s}"));
+                    self.push_val(*a);
                 }
                 self.line(&format!("call hcf_{name}"));
                 if !pops && !args.is_empty() {
@@ -2079,9 +2375,9 @@ impl Em<'_> {
             }
             Op::CallVar { d,name,args,extra,pops } => {
                 self.snapshot_try_regs();
-                for a in extra { self.line(&format!("push {}",self.vo(*a))); }
+                for a in extra { self.push_val(*a); }
                 self.line(&format!("push {}",extra.len()));
-                for a in args { self.line(&format!("push {}",self.vo(*a))); }
+                for a in args { self.push_val(*a); }
                 self.line(&format!("call hcf_{name}"));
                 if !pops { self.line(&format!("add rsp, {}",8*(args.len()+extra.len()+1))); }
                 if let Some(d)=d { self.mov_to(*d,"rax"); }
@@ -2094,8 +2390,8 @@ impl Em<'_> {
                 // value while using it as a temporary frame pointer.
                 self.line("push r12");
                 self.line(&format!("push {}", self.vo(*target)));
-                if let Some(extra)=extra { for a in extra {self.line(&format!("push {}",self.vo(*a)));} self.line(&format!("push {}",extra.len())); }
-                for a in args { self.line(&format!("push {}", self.vo(*a))); }
+                if let Some(extra)=extra { for a in extra {self.push_val(*a);} self.line(&format!("push {}",extra.len())); }
+                for a in args { self.push_val(*a); }
                 let n=args.len()+extra.as_ref().map_or(0,|x|x.len()+1);
                 self.line(&format!("lea r12, [rsp + {}]", 8 * n));
                 self.line("call qword ptr [r12]");
@@ -2246,12 +2542,8 @@ impl Em<'_> {
             }
             Op::Jmp(l) => {
                 // A jump to the next instruction is dropped.
-                let mut j = i + 1;
-                while let Some(Op::Label(x)) = ops.get(j) {
-                    if x == l {
-                        return;
-                    }
-                    j += 1;
+                if opt::falls_to(ops, i + 1, *l) {
+                    return;
                 }
                 let s = self.label(*l);
                 self.line(&format!("jmp {s}"));
@@ -2272,28 +2564,108 @@ impl Em<'_> {
                 let s = self.label(*l);
                 self.line(&format!("j{} {s}", if *nz { "nz" } else { "z" }));
             }
-            Op::FNeg(d,a) => { let rd=self.def_reg(*d); let ao=self.o(*a); self.line(&format!("mov {rd}, {ao}")); self.line(&format!("btc {rd}, 63")); self.fin(*d,&rd); }
-            Op::IToF(d,a) => { let ao=self.in_reg(*a,"rax"); self.line(&format!("cvtsi2sd xmm0, {ao}")); self.line("movq rax, xmm0"); self.mov_to(*d,"rax"); }
-            Op::FToI(d,a) => { let ao=self.in_reg(*a,"rax"); self.line(&format!("movq xmm0, {ao}")); self.line("cvttsd2si rax, xmm0"); self.mov_to(*d,"rax"); }
-            Op::FBin(op,d,a,b) => {
-                let (Val::R(ar),Val::R(br))=(*a,*b) else { unreachable!() };
-                let ao=self.in_reg(ar,"rax"); let bo=self.in_reg(br,"rcx");
-                self.line(&format!("movq xmm0, {ao}")); self.line(&format!("movq xmm1, {bo}"));
-                let ar=match op { FOp::Add=>Some("addsd"),FOp::Sub=>Some("subsd"),FOp::Mul=>Some("mulsd"),FOp::Div=>Some("divsd"),_=>None };
+            Op::FNeg(d, a) => {
+                let ao = self.in_reg(*a, "rax");
+                let rd = self.def_reg(*d);
+                if rd != ao {
+                    self.line(&format!("mov {rd}, {ao}"));
+                }
+                self.line(&format!("btc {rd}, 63"));
+                self.fin(*d, &rd);
+            }
+            Op::IToF(d, a) => {
+                let ao = self.in_reg(*a, "rax");
+                let fd = self.fdef(*d);
+                // It leaves the upper half alone: clear it, or it waits for the register's old value.
+                self.line(&format!("xorps {fd}, {fd}"));
+                self.line(&format!("cvtsi2sd {fd}, {ao}"));
+                self.ffin(*d);
+            }
+            Op::FToI(d, a) => {
+                let ao = self.freg(*a, "xmm0");
+                let rd = self.def_reg(*d);
+                self.line(&format!("cvttsd2si {rd}, {ao}"));
+                self.fin(*d, &rd);
+            }
+            Op::FBin(op, d, a, b) => {
+                let (Val::R(a), Val::R(b)) = (*a, *b) else { unreachable!() };
+                let ins = match op {
+                    FOp::Add => Some("addsd"),
+                    FOp::Sub => Some("subsd"),
+                    FOp::Mul => Some("mulsd"),
+                    FOp::Div => Some("divsd"),
+                    _ => None,
+                };
                 if *op == FOp::Rem {
                     // x87 FPREM computes the same remainder as the legacy backend.
-                    self.line("movq rax, xmm0"); self.line("movq rcx, xmm1");
-                    self.line("push rcx"); self.line("push rax");
-                    self.line("fld qword ptr [rsp + 8]"); self.line("fld qword ptr [rsp]");
-                    let again=format!(".Lfprem{}_{}",self.uid,i);
-                    writeln!(self.out,"{again}:").unwrap();
-                    self.line("fprem"); self.line("fnstsw ax"); self.line("test eax, 0x400"); self.line(&format!("jnz {again}"));
-                    self.line("fstp qword ptr [rsp]"); self.line("fstp st(0)"); self.line("pop rax"); self.line("add rsp, 8"); self.mov_to(*d,"rax");
-                } else if let Some(ins)=ar { self.line(&format!("{ins} xmm0, xmm1")); self.line("movq rax, xmm0"); self.mov_to(*d,"rax"); }
-                else {
-                    match op { FOp::Lt|FOp::Le=>self.line("ucomisd xmm1, xmm0"), _=>self.line("ucomisd xmm0, xmm1") }
-                    match op { FOp::Lt|FOp::Gt=>self.line("seta al"),FOp::Le|FOp::Ge=>self.line("setae al"),FOp::Eq=>{self.line("sete al");self.line("setnp cl");self.line("and al, cl");},_=>{self.line("setne al");self.line("setp cl");self.line("or al, cl");} }
-                    self.line("movzx eax, al"); self.mov_to(*d,"rax");
+                    self.push_val(Val::R(b));
+                    self.push_val(Val::R(a));
+                    self.line("fld qword ptr [rsp + 8]");
+                    self.line("fld qword ptr [rsp]");
+                    let again = format!(".Lfprem{}_{}", self.uid, i);
+                    writeln!(self.out, "{again}:").unwrap();
+                    for s in ["fprem", "fnstsw ax", "test eax, 0x400"] {
+                        self.line(s);
+                    }
+                    self.line(&format!("jnz {again}"));
+                    for s in ["fstp qword ptr [rsp]", "fstp st(0)", "pop rax", "add rsp, 8"] {
+                        self.line(s);
+                    }
+                    self.mov_to(*d, "rax");
+                } else if let Some(ins) = ins {
+                    let fd = self.fdef(*d);
+                    let (mut a, mut b) = (a, b);
+                    if self.o(b) == fd && self.o(a) != fd && matches!(op, FOp::Add | FOp::Mul) {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    let mut bo = self.fsrc(b, "xmm1");
+                    if bo == fd && self.o(a) != fd {
+                        self.fmov("xmm1", &bo);
+                        bo = "xmm1".into();
+                    }
+                    let ao = self.fsrc(a, &fd);
+                    self.fmov(&fd, &ao);
+                    self.line(&format!("{ins} {fd}, {bo}"));
+                    self.ffin(*d);
+                } else {
+                    self.fcmp(*op, a, b);
+                    match op {
+                        FOp::Lt | FOp::Gt => self.line("seta al"),
+                        FOp::Le | FOp::Ge => self.line("setae al"),
+                        FOp::Eq => {
+                            self.line("sete al");
+                            self.line("setnp cl");
+                            self.line("and al, cl");
+                        }
+                        _ => {
+                            self.line("setne al");
+                            self.line("setp cl");
+                            self.line("or al, cl");
+                        }
+                    }
+                    self.line("movzx eax, al");
+                    self.mov_to(*d, "rax");
+                }
+            }
+            Op::FCmpJmp(op, a, b, when, l) => {
+                self.fcmp(*op, *a, *b);
+                let to = self.label(*l);
+                // An unordered comparison (NaN) sets ZF, PF and CF: only `!=` holds.
+                match (op, when) {
+                    (FOp::Lt | FOp::Gt, true) => self.line(&format!("ja {to}")),
+                    (FOp::Lt | FOp::Gt, false) => self.line(&format!("jbe {to}")),
+                    (FOp::Le | FOp::Ge, true) => self.line(&format!("jae {to}")),
+                    (FOp::Le | FOp::Ge, false) => self.line(&format!("jb {to}")),
+                    (FOp::Eq, false) | (_, true) if *op != FOp::Eq || !when => {
+                        self.line(&format!("jne {to}"));
+                        self.line(&format!("jp {to}"));
+                    }
+                    _ => {
+                        let skip = format!(".Lunord{}_{i}", self.uid);
+                        self.line(&format!("jp {skip}"));
+                        self.line(&format!("je {to}"));
+                        writeln!(self.out, "{skip}:").unwrap();
+                    }
                 }
             }
             Op::Ret(v) => {
@@ -2301,8 +2673,10 @@ impl Em<'_> {
                     Some(Val::I(0)) => self.line("xor eax, eax"),
                     Some(Val::I(n)) => self.line(&format!("mov rax, {n}")),
                     Some(Val::R(r)) => {
-                        let o = self.o(*r);
-                        self.line(&format!("mov rax, {o}"));
+                        let o = self.in_reg(*r, "rax");
+                        if o != "rax" {
+                            self.line(&format!("mov rax, {o}"));
+                        }
                     }
                     None => {}
                 }
@@ -2316,6 +2690,11 @@ impl Em<'_> {
 
     fn imm(&mut self, d: V, n: i64) {
         match self.place[d as usize] {
+            Place::Xmm(x) if n == 0 => self.line(&format!("xorps xmm{0}, xmm{0}", x + 2)),
+            Place::Xmm(x) => {
+                self.line(&format!("mov rax, {n}"));
+                self.line(&format!("movq xmm{}, rax", x + 2));
+            }
             Place::Reg(r) if n == 0 => self.line(&format!("xor {0}, {0}", REGS[r][1])),
             Place::Reg(r) if n > 0 && n <= u32::MAX as i64 => self.line(&format!("mov {}, {n}", REGS[r][1])),
             Place::Reg(r) => self.line(&format!("mov {}, {n}", REGS[r][0])),
@@ -2368,7 +2747,10 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
     if !eligible(f) {
         return None;
     }
-    let (ops, nv, local_space) = lower(f, registrations, kexc)?;
+    let (mut ops, mut nv, local_space) = lower(f, registrations, kexc)?;
+    if opt::plain(&ops) {
+        opt::optimize(&mut ops, &mut nv, f.slots + f.params);
+    }
     // TempleOS restores the registers saved at SysTry entry before running a catch block.
     // Keep virtual values in the frame so writes made inside the try remain visible there.
     // SysTry calls SaveExceptRegs to capture its caller's registers. Its own values must not
@@ -2388,7 +2770,11 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
     for (k, &r) in a.saved.iter().enumerate() {
         em.line(&format!("mov [rbp - {}], {}", 8 * (local_space + a.nspill + k + 1), REGS[r][0]));
     }
+    let tops = opt::aligned_tops(&ops);
     for i in 0..ops.len() {
+        if tops[i] {
+            em.line(".balign 32");
+        }
         em.op(i, &ops, strs);
     }
     writeln!(em.out, ".Lret_i{uid}:").unwrap();
@@ -2541,6 +2927,7 @@ fn dump(f: &Func, ops: &[Op], a: &Alloc) {
         if let Some((x, y)) = sp {
             let p = match a.place[v] {
                 Place::Reg(r) => REGS[r][0].to_string(),
+                Place::Xmm(x) => format!("xmm{}", x + 2),
                 Place::Stack(k) => format!("stack{k}"),
             };
             let call = if a.crosses[v] { "  (live across a call)" } else { "" };

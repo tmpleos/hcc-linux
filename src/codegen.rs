@@ -472,7 +472,9 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
             .collect(),
     };
     for stmt in &prog.stmts {
-        g.stmt(stmt);
+        if !g.top_loop(stmt) {
+            g.stmt(stmt);
+        }
     }
     for f in &prog.funcs {
         g.func(f);
@@ -830,6 +832,74 @@ impl Gen {
         true
     }
 
+    /// Compiles `f` through the register-allocating IR; false when it uses something that cannot.
+    fn ir_func(&mut self, f: &Func, registrations: &[crate::ir::RegistrationCall]) -> bool {
+        let mut globals = Vec::new();
+        crate::ir::global_decls(&f.body, &mut globals);
+        // A declaration that names the asm's own data has no zeroing store to lower.
+        if globals.iter().any(|(sym, init, _)| self.global_is_asm_data(sym, !init).is_some()) {
+            return false;
+        }
+        let uid = self.label();
+        let (data, strings) = (&mut self.data, &mut self.strings);
+        let mut strs = |bytes: &[u8]| {
+            let n = *strings;
+            *strings += 1;
+            let list: Vec<String> = bytes.iter().chain(&[0u8]).map(|b| b.to_string()).collect();
+            writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
+            format!(".Lstr{n}")
+        };
+        let Some(c) = crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, registrations) else {
+            return false;
+        };
+        for (sym, init, slots) in &globals {
+            self.global_storage(sym, !init, *slots);
+        }
+        self.funcs.push_str(&c.text);
+        self.uses_print |= c.uses_print;
+        self.uses_exc |= c.uses_exc;
+        true
+    }
+
+    /// A loop outside any function runs as one of its own, for the IR's better code. False when
+    /// there is none in `s`, or when it is tied to the code around it (labels, `asm`, `try`).
+    fn top_loop(&mut self, s: &Stmt) -> bool {
+        /// Whether `ss` has a loop; `None` when it has to stay where it is.
+        fn scan(ss: &[Stmt]) -> Option<bool> {
+            ss.iter().try_fold(false, |found, s| {
+                Some(found | match s {
+                    Stmt::While { body, step, .. } => scan(body).and(scan(step)).map(|_| true)?,
+                    Stmt::DoWhile { body, .. } => scan(body).map(|_| true)?,
+                    Stmt::If { then, els, .. } => scan(then)? | scan(els.as_deref().unwrap_or_default())?,
+                    Stmt::Block(b) | Stmt::Switch { body: b, .. } => scan(b)?,
+                    Stmt::Asm(_) | Stmt::Try { .. } | Stmt::Throw(_) | Stmt::Goto(_) | Stmt::Label(_) | Stmt::Return(_) => return None,
+                    Stmt::Decl { loc: Loc::Local(_) | Loc::Param(_), .. } => return None,
+                    _ => false,
+                })
+            })
+        }
+        if std::env::var_os("HCC_NOIR").is_some() || scan(std::slice::from_ref(s)) != Some(true) {
+            return false;
+        }
+        let name = format!("_top{}", self.label());
+        let f = Func {
+            name: name.clone(),
+            params: 0,
+            returns_value: false,
+            param_convs: Vec::new(),
+            ret_conv: Conv::I64,
+            variadic: false,
+            pops: true,
+            body: vec![s.clone()],
+            slots: 0,
+        };
+        let done = self.ir_func(&f, &[]);
+        if done {
+            self.emit(&format!("call hcf_{name}"));
+        }
+        done
+    }
+
     fn func(&mut self, f: &Func) {
         // Functions the register-allocating IR handles skip the stack machine (HCC_NOIR=1 turns it off).
         if std::env::var_os("HCC_NOIR").is_none() {
@@ -857,28 +927,7 @@ impl Gen {
                     ] });
                 }
             }
-            let mut globals = Vec::new();
-            crate::ir::global_decls(&f.body, &mut globals);
-            // A declaration that names the asm's own data has no zeroing store to lower.
-            let asm_data = globals.iter().any(|(sym, init, _)| self.global_is_asm_data(sym, !init).is_some());
-            let uid = self.label();
-            let (data, strings) = (&mut self.data, &mut self.strings);
-            let mut strs = |bytes: &[u8]| {
-                let n = *strings;
-                *strings += 1;
-                let list: Vec<String> = bytes.iter().chain(&[0u8]).map(|b| b.to_string()).collect();
-                writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
-                format!(".Lstr{n}")
-            };
-            let compiled = if asm_data { None }
-                else { crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, &registrations) };
-            if let Some(c) = compiled {
-                for (sym, init, slots) in &globals {
-                    self.global_storage(sym, !init, *slots);
-                }
-                self.funcs.push_str(&c.text);
-                self.uses_print |= c.uses_print;
-                self.uses_exc |= c.uses_exc;
+            if self.ir_func(f, &registrations) {
                 if f.name == "LinuxExportFuns" {
                     self.exports.clear();
                     self.glbl_exports.clear();

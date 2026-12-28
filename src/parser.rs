@@ -2507,12 +2507,10 @@ impl<'a> Parser<'a> {
         // A compound assignment reads and writes its target: evaluate a side-effecting address (`*p++ |= x`) once.
         let mut pre = None;
         if op.is_some()
-            && self.cur.is_some()
             && let Expr::Load { addr, conv } = &te
             && Self::has_call(addr)
         {
-            self.uid += 1;
-            let loc = self.declare(optok, &format!("$addr{}", self.uid), Ty::I64, false, 1)?;
+            let loc = self.hidden_slot("$addr");
             let conv = *conv;
             pre = Some(Expr::Set { dest: Dest::Var { loc: loc.clone(), conv: Conv::I64 }, value: addr.clone(), old: None });
             te = Expr::Load { addr: Box::new(Expr::Var(loc)), conv };
@@ -2551,10 +2549,6 @@ impl<'a> Parser<'a> {
         let value = match op {
             None => self.coerce(rhs, &ty, optok)?,
             Some(o) => {
-                if let Dest::Mem { addr, .. } = &dest
-                    && Self::has_call(addr) {
-                        return Self::err(optok, "a compound assignment target cannot contain a call");
-                    }
                 let cur = (read.clone(), ty.clone());
                 let res = match o {
                     BinOp::Add | BinOp::Sub => self.add_sub(o, cur, rhs, optok)?,
@@ -4255,8 +4249,8 @@ mod tests {
         assert!(matches!(&prog.stmts[2], Stmt::Expr(Expr::Set { dest: Dest::Var { .. }, old: None, .. })));
         assert!(matches!(&prog.stmts[5], Stmt::Expr(Expr::Set { dest: Dest::Mem { .. }, .. })));
         assert!(p("I64 x; for (I64 i = 0; i < 3; i++) x += i;").is_ok());
-        assert!(p("I64 F() { return 0; } I64 a[2]; a[F()] += 1;").is_err()); // no temp slot outside a function
-        assert!(p("I64 F() { return 0; } U0 G() { I64 a[2]; a[F()] += 1; }").is_ok()); // inside one the address is evaluated once
+        assert!(p("I64 F() { return 0; } I64 a[2]; a[F()] += 1;").is_ok()); // the address is evaluated once
+        assert!(p("I64 F() { return 0; } U0 G() { I64 a[2]; a[F()] += 1; }").is_ok());
         assert!(p("I64 a[2]; a++;").is_err());
         assert!(p("I64 x; x +;").is_err());
         assert!(p("1 += 2;").is_err());

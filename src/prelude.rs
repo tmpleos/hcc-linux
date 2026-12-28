@@ -58,16 +58,7 @@ const CHUNKS: &[(&str, &str)] = &[
          if (n > 1023) s = MAlloc(n + 1); _Fmt(s, fmt, argc, argv); \"%s\", s; if (s != buf) Free(s); }"),
     ("ToI64", "I64 ToI64(F64 f) { return f; }"),
     ("ToBool", "I64 ToBool(I64 i) { return i != 0; }"),
-    // Unsigned (hcc divides U64 as signed): bit-by-bit long division once either operand has
-    // its top bit set. `r < 0` before the shift means the shifted value no longer fits 64 bits.
-    (
-        "ModU64",
-        "U64 ModU64(U64 *q, U64 d) { I64 n = *q, quo = 0, r = 0, i, carry;\n\
-         if (n >= 0 && d > 0) { *q = n / d; return n % d; }\n\
-         for (i = 63; i >= 0; i--) { carry = r < 0; r = r << 1 | (n >> i) & 1;\n\
-           if (carry || (r ^ 0x8000000000000000) >= (d ^ 0x8000000000000000)) { r -= d; quo |= 1 << i; } }\n\
-         *q = quo; return r; }",
-    ),
+    ("ModU64", "U64 ModU64(U64 *q, U64 d) { U64 n = *q; *q = n / d; return n % d; }"),
     ("ToUpper", "I64 ToUpper(I64 ch) { if (ch >= 'a' && ch <= 'z') return ch - 32; return ch; }"),
     (
         "StrICmp",
@@ -531,6 +522,11 @@ pub fn needs_runtime_fmt(fmt: &[u8]) -> bool {
     false
 }
 
+/// Does the string have a `%F`, which prints a file?
+fn reads_file(fmt: &[u8]) -> bool {
+    fmt.split(|&c| c == b'%').skip(1).any(|s| s.iter().find(|c| !b"-0123456789.*,t$/lh?".contains(c)) == Some(&b'F'))
+}
+
 /// The first conversion in a format string that `_Fmt` does not have.
 pub fn unknown_conversion(fmt: &[u8]) -> Option<char> {
     let mut i = 0;
@@ -543,7 +539,7 @@ pub fn unknown_conversion(fmt: &[u8]) -> Option<char> {
             i += 1;
         }
         match fmt.get(i) {
-            Some(c) if b"%duxXobBpPcCfegnsSzZDTQq".contains(c) => i += 1,
+            Some(c) if b"%duxXobBpPcCfegnsSzZDTQqF".contains(c) => i += 1,
             Some(c) => return Some(*c as char),
             None => return Some('%'),
         }
@@ -556,6 +552,9 @@ pub fn needed(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
     let mut used: Vec<String> = user.iter().filter_map(|t| if let Tok::Ident(s) = &t.tok { Some(s.clone()) } else { None }).collect();
     if user.iter().any(|t| matches!(&t.tok, Tok::Str(s) if needs_runtime_fmt(s))) {
         used.push("Print".to_string());
+    }
+    if user.iter().any(|t| matches!(&t.tok, Tok::Str(s) if reads_file(s))) {
+        used.push("_FmtFile".to_string());
     }
     if user.iter().any(|t| t.tok == Tok::Backtick) {
         used.push("Pow".to_string());
