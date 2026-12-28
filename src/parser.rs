@@ -2036,8 +2036,10 @@ impl<'a> Parser<'a> {
 
     /// Asm inside a function that names a `reg`-bound local's register works on that local: load
     /// it into the register first and store it back afterwards (hcc keeps locals in memory).
-    fn bind_regs(&self, at: &Token, asm: String) -> Result<String, Error> {
-        let Some(f) = &self.cur else { return Ok(asm) };
+    /// Callers expect r13-r15 kept, and unlike rsi, rdi and r10-r12 no generated prologue saves
+    /// them: the caller's value waits in a slot of its own while the block runs.
+    fn bind_regs(&mut self, at: &Token, asm: String) -> Result<String, Error> {
+        let Some(f) = &mut self.cur else { return Ok(asm) };
         let words: Vec<&str> = asm.split(|c: char| !c.is_ascii_alphanumeric()).collect();
         let (mut pre, mut post) = (String::new(), String::new());
         let mut done: Vec<&str> = Vec::new();
@@ -2058,8 +2060,18 @@ impl<'a> Parser<'a> {
                 Loc::Global(_) => continue,
             };
             let r = reg.to_ascii_lowercase();
+            let kept = ["r13", "r14", "r15"].contains(&r.as_str()).then(|| {
+                f.slots += 1;
+                format!("qword ptr [rbp - {}]", 8 * f.slots)
+            });
+            if let Some(kept) = &kept {
+                pre.push_str(&format!("    mov {kept}, {r}\n"));
+            }
             pre.push_str(&format!("    mov {r}, {slot}\n"));
             post.push_str(&format!("    mov {slot}, {r}\n"));
+            if let Some(kept) = &kept {
+                post.push_str(&format!("    mov {r}, {kept}\n"));
+            }
         }
         Ok(pre + &asm + &post)
     }

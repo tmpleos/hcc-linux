@@ -6,7 +6,7 @@
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-0000AA?style=flat-square">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/target-linux%20x86--64-5555FF?style=flat-square">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-0-00AA00?style=flat-square">
-  <img alt="117 test programs" src="https://img.shields.io/badge/test%20programs-117-AA5500?style=flat-square">
+  <img alt="141 test programs" src="https://img.shields.io/badge/test%20programs-141-AA5500?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-AA00AA?style=flat-square"></a>
 </p>
 
@@ -291,7 +291,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 117 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all 141 tests/programs/*.HC, output compared to *.expected
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)
