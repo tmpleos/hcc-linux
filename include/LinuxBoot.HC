@@ -192,6 +192,24 @@ I64 LinuxNs()
   return ts[0]*1000000000+ts[1];
 }
 
+I64 LinuxTimerTicks()
+{//Ticks of SYS_TIMER_FREQ since boot.
+  return (LinuxNs-linux_boot_ns)/1000*SYS_TIMER_FREQ/1000000;
+}
+
+I64 LinuxTimer()
+{//SysTimerRead() adds cnts.timer to what has passed of the jiffy: bring that up to date, and nothing has.
+//Reading the PC's chip takes three port accesses of about 1us, so TimeCal() relies on two reads differing.
+  static I64 last=0;
+  I64 now;
+  do now=LinuxTimerTicks;
+  while (last<=now<last+4);
+  cnts.timer=last=now;
+  return SYS_TIMER0_PERIOD;
+}
+
+fp_linux_timer=&LinuxTimer;
+
 I64 linux_tz_secs=0; //Local time minus UTC. The clock chip keeps local time.
 
 U0 LinuxRTC()
@@ -266,7 +284,7 @@ U0 LinuxTrap(I64 sig,U8 *info,U8 *uc)
     //The interrupt also counts the jiffies the core idled, for the CPU load.
     cpu_structs->total_jiffies=cnts.jiffies;
     cpu_structs->idle_pt_hits=linux_idle_ns*JIFFY_FREQ/1000000000;
-    //tS() reads this where there is no HPET; the PC's timer chip is not there to refine it.
+    //SysTimerRead() brings this up to date by itself (LinuxTimer).
     cnts.timer=val/1000*SYS_TIMER_FREQ/1000000;
     if (fp_linux_tick && (*fp_linux_tick)(rip))
       LinuxTaskCall(g,'Break',0);

@@ -6,6 +6,8 @@ pub struct Program {
     pub funcs: Vec<Func>,
     /// Top-level `asm { }` blocks (translated to Intel syntax), emitted after the functions.
     pub asm: Vec<String>,
+    /// Each line of translated assembly with the line it comes from, to place the assembler's errors.
+    pub asm_lines: Vec<(usize, String)>,
     /// Informational notes for the user (positions as in `Error`).
     pub notes: Vec<crate::error::Error>,
     /// `_extern SYM T name;`: (SYM, global) — asm label SYM names the global's storage.

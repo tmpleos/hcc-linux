@@ -22,6 +22,12 @@ const SIZES: [(&str, &str); 8] = [
 
 /// `blk` makes local labels unique across blocks.
 pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, String> {
+    translate_lines(text, blk, resolve).map(|(asm, _)| asm)
+}
+
+/// Also returns which line of `text` (from 0) each line of the result comes from.
+pub fn translate_lines(text: &str, blk: usize, resolve: Resolver) -> Result<(String, Vec<usize>), String> {
+    let mut from = Vec::new();
     let text = &strip_block_comments(text);
     let mut out = String::new();
     let mut scope = 0usize;
@@ -44,7 +50,10 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
     // `#if COND` ... `#else` ... `#endif` inside the block (MAllocFree's `#if _CFG_HEAP_DBG`): one
     // entry per open `#if`, true while its lines are kept.
     let mut cond: Vec<bool> = Vec::new();
+    let mut before = 0;
     for (n, raw) in lines.iter().map(|(n, r)| (*n, r.as_str())) {
+        from.resize(out.matches('\n').count(), before);
+        before = n;
         let err = |m: String| format!("asm line {}: {m}", n + 1);
         let mut line = raw.split("//").next().unwrap_or("").trim().trim_end_matches(';').trim_end();
         let outer = cond.iter().all(|&c| c);
@@ -140,7 +149,7 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
             flush(&mut vals, &mut out);
             continue;
         }
-        // `JMP I32 @@30` asks for a 32-bit displacement, which the assembler always uses for labels.
+        // Accept explicit branch sizes such as `JMP I32 @@30`. The assembler chooses the encoding.
         let branch = up.starts_with('J') || up == "CALL";
         let ops = split_top(rest)
             .iter()
@@ -157,6 +166,17 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
         // `CLI`/`STI` guard against interrupts in the kernel; a Linux process may not execute them
         // (it would fault) and has nothing to guard against, so they are dropped.
         if up == "CLI" || up == "STI" {
+            continue;
+        }
+        // A bare symbol is an address in TempleOS MOV, but a memory operand
+        // in GNU Intel syntax. Spell out the address for both assemblers.
+        if up == "MOV"
+            && let [dst, src] = ops.as_slice()
+            && let Some(reg) = crate::asm::address_register(dst)
+            && (is_ident(src) || src.starts_with(".Lasm"))
+            && !is_reg(src)
+        {
+            out.push_str(&format!("    lea {reg}, [rip + {src}]\n"));
             continue;
         }
         // TempleOS spellings: `RET1 n` returns and pops n bytes of arguments, `SHL1 RBX` shifts by
@@ -196,7 +216,8 @@ pub fn translate(text: &str, blk: usize, resolve: Resolver) -> Result<String, St
     if !cond.is_empty() {
         return Err("#if without #endif".into());
     }
-    Ok(out)
+    from.resize(out.matches('\n').count(), before);
+    Ok((out, from))
 }
 
 /// Resolves compile-time names the assembler cannot know: `sizeof X` and `Class.member` offsets.
@@ -273,7 +294,7 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
                 return Err("a symbol cannot be shifted".into());
             }
             let sh = r.add as u32;
-            return Ok(Val { sym: None, add: if b[i] == b'<' { l.add << sh } else { l.add >> sh } });
+            return Ok(Val { sym: None, add: if b[i] == b'<' { l.add.wrapping_shl(sh) } else { l.add.wrapping_shr(sh) } });
         }
     }
     let mut total = Val { sym: None, add: 0 };
@@ -301,11 +322,13 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
     if e.is_empty() {
         return Err("empty expression".into());
     }
+    // `(1)(2)` is a term that is the whole expression: evaluating it again would never end.
+    let part = |t: &str| if t == e { Err(format!("cannot evaluate '{t}'")) } else { eval(t, resolve) };
     for (sg, t) in terms {
         if t.is_empty() {
             return Err("empty term".into());
         }
-        if t.contains(['*', '/']) && !(t.starts_with('(') && t.ends_with(')') && eval(t, resolve).is_ok()) {
+        if t.contains(['*', '/']) && !(t.starts_with('(') && t.ends_with(')') && part(t).is_ok()) {
             // Products and quotients of constants (`MP_VECT_ADDR/16`), left to right.
             let mut acc: Option<i64> = None;
             let mut op = '*';
@@ -327,9 +350,9 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
                     }
                     acc = Some(match (acc, op) {
                         (None, _) => v.add,
-                        (Some(a), '*') => a * v.add,
+                        (Some(a), '*') => a.wrapping_mul(v.add),
                         (Some(_), _) if v.add == 0 => return Err("division by zero".into()),
-                        (Some(a), _) => a / v.add,
+                        (Some(a), _) => a.wrapping_div(v.add),
                     });
                     op = c;
                     cur.clear();
@@ -337,14 +360,14 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
                     cur.push(c);
                 }
             }
-            total.add += sg * acc.unwrap_or(0);
+            total.add = total.add.wrapping_add(sg.wrapping_mul(acc.unwrap_or(0)));
         } else if let Some(n) = parse_int(t) {
-            total.add += sg * n;
+            total.add = total.add.wrapping_add(sg.wrapping_mul(n));
         } else if t.starts_with('\'') && let Some(b) = literal_bytes(t).filter(|b| !b.is_empty() && b.len() <= 8) {
             let mut v = [0u8; 8];
             v[..b.len()].copy_from_slice(&b);
             total.add += sg * i64::from_le_bytes(v);
-        } else if t.starts_with('(') && t.ends_with(')') && let Ok(v) = eval(t, resolve) {
+        } else if t.starts_with('(') && t.ends_with(')') && let Ok(v) = part(t) {
             // A parenthesised sub-expression: `(MEM_DFT_STK)+CTaskStk.stk_base`.
             if let Some(sym) = v.sym {
                 if total.sym.is_some() || sg < 0 {
@@ -352,7 +375,7 @@ fn eval(e: &str, resolve: Resolver) -> Result<Val, String> {
                 }
                 total.sym = Some(sym);
             }
-            total.add += sg * v.add;
+            total.add = total.add.wrapping_add(sg.wrapping_mul(v.add));
         } else if let Some(inner) = t.strip_prefix('~') {
             let v = eval(inner, resolve)?;
             if v.sym.is_some() {
@@ -606,6 +629,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn address_immediates_are_unambiguous_in_gnu_syntax() {
+        let asm = translate("MOV RAX,&Five\nMOV EBX,U32 _RET\nMOV R8,RAX\nMOV RCX,[DATA]\n", 0, &|_| None).unwrap();
+        assert_eq!(asm, "    lea rax, [rip + hcf_Five]\n    lea rbx, [rip + _RET]\n    mov r8, rax\n    mov rcx, [rip + DATA]\n");
+    }
+
+    #[test]
     fn if_else_endif() {
         let t = translate("#if 0\n\tNOP\n#if 1\n\tHLT\n#endif\n#else\n\tRET\n#endif\n#if 2-1\n\tLEAVE\n#endif\n", 0, &|_| None).unwrap();
         assert_eq!(t, "    ret\n    leave\n");
@@ -663,6 +692,13 @@ mod tests {
         assert_eq!(eval("'A'-'a'", none).unwrap().add, -32);
         assert_eq!(eval("'a'", none).unwrap().add, 97);
         assert_eq!(eval("'-'", none).unwrap().add, 45);
+    }
+
+    #[test]
+    fn unbalanced_expressions_end_in_an_error() {
+        for e in ["(1)(2)", "(1*2)(3)", ") 0x10", "(", "1)+(2", "((1)"] {
+            assert!(eval(e, &|_| None).is_err(), "{e}");
+        }
     }
 
     #[test]

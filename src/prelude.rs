@@ -5,6 +5,7 @@
 //! must come after the ones it calls.
 
 use crate::lexer::{Tok, Token};
+use std::collections::HashSet;
 
 const CHUNKS: &[(&str, &str)] = &[
     ("StrLen", "I64 StrLen(U8 *s) { I64 n = 0; if (s) while (s[n]) n++; return n; }"),
@@ -24,21 +25,50 @@ const CHUNKS: &[(&str, &str)] = &[
         "MemSet",
         "U8 *MemSet(U8 *dst, I64 val, I64 n) { I64 i; for (i = 0; i < n; i++) dst[i] = val; return dst; }",
     ),
-    // A bump allocator over a fixed arena; `Free` releases nothing.
+    // The heap of the VM and of `#exe` blocks; native programs get `heap.s`.
+    (
+        "hc_heap",
+        "U8 hc_heap[4194304]; I64 hc_heap_top = 0; U8 *hc_heap_free[13];",
+    ),
+    // A block is its length, the size asked for (-1 once freed) and the data. Up to 64 KB the length
+    // is a power of two from 32 on, with a list of free blocks for each; the larger ones share the last.
     (
         "MAlloc",
-        "U8 hc_heap[4194304]; I64 hc_heap_top = 0;\n\
-         U8 *MAlloc(I64 size, U8 *mem_task = 0) {\n\
-           I64 at = (hc_heap_top + 15) & ~15;\n\
-           if (size < 0 || at + size + 16 > 4194304) return 0;\n\
-           hc_heap_top = at + size + 16;\n\
-           *((hc_heap + at + 8)(I64 *)) = size;\n\
-           return hc_heap + at + 16;\n\
+        "U8 *MAlloc(I64 size, U8 *mem_task = 0) {\n\
+           I64 len = 32, k = 0, *w;\n\
+           U8 **at, *p;\n\
+           if (size < 0 || size > 4194288) return 0;\n\
+           while (k < 12 && len < size + 16) { len <<= 1; k++; }\n\
+           if (k == 12) len = (size + 31) & ~15;\n\
+           at = &hc_heap_free[k];\n\
+           while ((p = *at) && *((p - 16)(I64 *)) < len) at = p;\n\
+           if (p) {\n\
+             *at = *(p(U8 **));\n\
+             for (w = p; w < p + size; w++) *w = 0;\n\
+           } else {\n\
+             if (hc_heap_top + len > 4194304) return 0;\n\
+             p = hc_heap + hc_heap_top + 16;\n\
+             hc_heap_top += len;\n\
+             *((p - 16)(I64 *)) = len;\n\
+           }\n\
+           *((p - 8)(I64 *)) = size;\n\
+           return p;\n\
          }",
     ),
     ("MSize", "I64 MSize(U8 *p) { return *((p - 8)(I64 *)); }"),
+    // Ignores what did not come from this heap, such as a block of the program's own `MAlloc`.
+    (
+        "Free",
+        "U0 Free(U8 *p) {\n\
+           I64 *h = p, k = 0;\n\
+           if (p < hc_heap + 16 || p >= hc_heap + hc_heap_top || h[-1] < 0) return;\n\
+           while (k < 12 && 32 << k != h[-2]) k++;\n\
+           h[-1] = -1;\n\
+           h[0] = hc_heap_free[k];\n\
+           hc_heap_free[k] = p;\n\
+         }",
+    ),
     ("CAlloc", "U8 *CAlloc(I64 size, U8 *mem_task = 0) { return MAlloc(size); }"),
-    ("Free", "U0 Free(U8 *p) { }"),
     ("Bt", "I64 Bt(U8 *bf, I64 bit) { return (bf[bit >> 3] >> (bit & 7)) & 1; }"),
     ("Bts", "I64 Bts(U8 *bf, I64 bit) { I64 r = (bf[bit >> 3] >> (bit & 7)) & 1; bf[bit >> 3] = bf[bit >> 3] | (1 << (bit & 7)); return r; }"),
     ("Btr", "I64 Btr(U8 *bf, I64 bit) { I64 r = (bf[bit >> 3] >> (bit & 7)) & 1; bf[bit >> 3] = bf[bit >> 3] & ~(1 << (bit & 7)); return r; }"),
@@ -394,6 +424,8 @@ pub fn task_fields(toks: &mut Vec<Token>) {
     let own = toks.iter().enumerate().any(|(i, t)| {
         matches!(&t.tok, Tok::Ident(n) if n == "Fs")
             && i > 0
+            // `a * Fs->except_ch` uses it.
+            && toks.get(i + 1).is_some_and(|t| t.tok != Tok::Arrow)
             && (toks[i - 1].tok == Tok::Star && i > 1 && matches!(toks[i - 2].tok, Tok::Ident(_)) || matches!(&toks[i - 1].tok, Tok::Ident(n) if n != "return"))
     });
     if own {
@@ -419,47 +451,54 @@ pub fn task_fields(toks: &mut Vec<Token>) {
     }
 }
 
-/// Does `user` define a function called `name` (`<type> name(...) {`)?
-pub(crate) fn defines(user: &[Token], name: &str) -> bool {
-    user.iter().enumerate().any(|(i, t)| {
-        if !matches!(&t.tok, Tok::Ident(s) if s == name) || i == 0 || user.get(i + 1).map(|n| &n.tok) != Some(&Tok::LParen) {
-            return false;
-        }
-        if !matches!(user[i - 1].tok, Tok::Ident(_) | Tok::Star) {
-            return false;
-        }
-        let mut depth = 0;
-        for (j, t) in user.iter().enumerate().skip(i + 1) {
-            match t.tok {
-                Tok::LParen => depth += 1,
-                Tok::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return user.get(j + 1).map(|n| &n.tok) == Some(&Tok::LBrace);
-                    }
+/// Index function bodies once, including signatures with nested default arguments.
+pub(crate) fn functions(user: &[Token]) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    let mut opens = Vec::new();
+    for (i, t) in user.iter().enumerate() {
+        match t.tok {
+            Tok::LParen => opens.push(i),
+            Tok::RParen => {
+                if let Some(start) = opens.pop()
+                    && start >= 2
+                    && matches!(user.get(i + 1).map(|t| &t.tok), Some(Tok::LBrace))
+                    && matches!(user[start - 2].tok, Tok::Ident(_) | Tok::Star)
+                    && let Tok::Ident(name) = &user[start - 1].tok
+                {
+                    names.insert(name.as_str());
                 }
-                _ => {}
             }
+            _ => {}
         }
-        false
-    })
+    }
+    names
 }
 
-/// Does `user` have a class or a global variable called `name`?
-fn declares(user: &[Token], name: &str) -> bool {
+/// Class, global variable and imported C names also take priority over the prelude.
+fn declarations(user: &[Token]) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    let mut import = false;
     let mut depth = 0;
     // Where the statement and, in a declaration, the current declarator start.
     let (mut stmt, mut part) = (0, 0);
     for (i, t) in user.iter().enumerate() {
         match &t.tok {
+            Tok::CImport(_) => import = true,
+            Tok::LParen if import => {
+                if let Tok::Ident(name) = &user[i - 1].tok {
+                    names.insert(name.as_str());
+                }
+                import = false;
+                depth += 1;
+            }
             Tok::LBrace | Tok::LParen | Tok::LBracket => depth += 1,
             Tok::RBrace | Tok::RParen | Tok::RBracket => depth -= 1,
             Tok::Comma if depth == 0 => part = i + 1,
-            Tok::Ident(s) if s == name && i > 0 => {
+            Tok::Ident(s) if i > 0 => {
                 let next = user.get(i + 1).map(|t| &t.tok);
                 if matches!(&user[i - 1].tok, Tok::Ident(k) if k == "class" || k == "union") {
                     if matches!(next, Some(Tok::LBrace | Tok::Colon)) {
-                        return true;
+                        names.insert(s.as_str());
                     }
                 } else if depth == 0
                     && i > stmt
@@ -468,7 +507,7 @@ fn declares(user: &[Token], name: &str) -> bool {
                     && matches!(user[stmt + 1].tok, Tok::Ident(_) | Tok::Star)
                     && user[part..i].iter().all(|t| matches!(t.tok, Tok::Ident(_) | Tok::Star))
                 {
-                    return true;
+                    names.insert(s.as_str());
                 }
             }
             _ => {}
@@ -477,15 +516,7 @@ fn declares(user: &[Token], name: &str) -> bool {
             (stmt, part) = (i + 1, i + 1);
         }
     }
-    false
-}
-
-/// Whether the program declares C function `name` (`extern "C" T name(...);`).
-fn declares_c(user: &[Token], name: &str) -> bool {
-    user.iter().enumerate().filter(|(_, t)| matches!(t.tok, Tok::CImport(_))).any(|(i, _)| {
-        let paren = user[i..].iter().position(|t| t.tok == Tok::LParen);
-        paren.is_some_and(|p| matches!(&user[i + p - 1].tok, Tok::Ident(n) if n == name))
-    })
+    names
 }
 
 /// `SysExit` of a program that uses C libraries: libc's `exit` writes out its buffers first.
@@ -522,9 +553,9 @@ pub fn needs_runtime_fmt(fmt: &[u8]) -> bool {
     false
 }
 
-/// Does the string have a `%F`, which prints a file?
-fn reads_file(fmt: &[u8]) -> bool {
-    fmt.split(|&c| c == b'%').skip(1).any(|s| s.iter().find(|c| !b"-0123456789.*,t$/lh?".contains(c)) == Some(&b'F'))
+/// Does the string have one of these conversions?
+fn converts(fmt: &[u8], which: &str) -> bool {
+    fmt.split(|&c| c == b'%').skip(1).any(|s| s.iter().find(|c| !b"-0123456789.*,t$/lh?".contains(c)).is_some_and(|&c| which.contains(c as char)))
 }
 
 /// The first conversion in a format string that `_Fmt` does not have.
@@ -549,29 +580,46 @@ pub fn unknown_conversion(fmt: &[u8]) -> Option<char> {
 
 /// Tokens of the prelude chunks `user` needs (without the trailing `Eof`), in dependency order.
 pub fn needed(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
-    let mut used: Vec<String> = user.iter().filter_map(|t| if let Tok::Ident(s) = &t.tok { Some(s.clone()) } else { None }).collect();
+    select(user, false)
+}
+
+pub(crate) fn native(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
+    select(user, true)
+}
+
+fn select(user: &[Token], native: bool) -> Result<Vec<Token>, crate::error::Error> {
+    let mut used: HashSet<&str> = user.iter().filter_map(|t| if let Tok::Ident(s) = &t.tok { Some(s.as_str()) } else { None }).collect();
     if user.iter().any(|t| matches!(&t.tok, Tok::Str(s) if needs_runtime_fmt(s))) {
-        used.push("Print".to_string());
+        used.insert("Print");
     }
-    if user.iter().any(|t| matches!(&t.tok, Tok::Str(s) if reads_file(s))) {
-        used.push("_FmtFile".to_string());
-    }
+    // They set a hook of the library's formatter, which a program may replace.
+    let mut hooks = vec![("F", "_FmtFile"), ("pP", "_FmtFun")];
+    hooks.retain(|(conversions, _)| user.iter().any(|t| matches!(&t.tok, Tok::Str(s) if converts(s, conversions))));
     if user.iter().any(|t| t.tok == Tok::Backtick) {
-        used.push("Pow".to_string());
+        used.insert("Pow");
     }
     // TempleOS asm the program carries (`_extern _POW F64 Pow(...)` + `_POW::`) beats the prelude.
     let asm = crate::parser::asm_backed(user);
     let uses_c = user.iter().any(|t| matches!(t.tok, Tok::CImport(_)));
-    let own: Vec<bool> = chunks().iter().map(|(n, _)| defines(user, n) || declares(user, n) || declares_c(user, n) || asm.contains(*n)).collect();
+    let mut names = functions(user);
+    names.extend(declarations(user));
+    let own: Vec<bool> = chunks().iter().map(|(n, _)| names.contains(*n) || asm.contains(*n)).collect();
     let mut lexed: Vec<Option<Vec<Token>>> = vec![None; chunks().len()];
     // What library code itself uses. It never calls the program's functions, which come after it
     // and may do something else: when the program has its own, the library's gets a private name.
-    let mut inner: Vec<String> = Vec::new();
+    let mut inner = HashSet::new();
     loop {
         let mut grew = false;
         for (i, (name, src)) in chunks().iter().enumerate() {
-            if lexed[i].is_none() && (!own[i] && used.iter().any(|u| u == name) || inner.iter().any(|u| u == name)) {
-                let src = if uses_c && *name == "SysExit" { C_EXIT } else { *src };
+            if lexed[i].is_none() && (!own[i] && used.contains(*name) || inner.contains(*name)) {
+                let src = match *name {
+                    "SysExit" if uses_c => C_EXIT,
+                    // Native code supplies this body. Only the VM and #exe need
+                    // the heap in HolyC, with its fixed 4 MiB arena.
+                    "MAlloc" if native && !own[i] => "U8 *MAlloc(I64 size, U8 *mem_task = 0) { return 0; }",
+                    "Free" if native => "U0 Free(U8 *p) { }",
+                    _ => *src,
+                };
                 let mut toks = crate::lexer::lex(src)?;
                 toks.pop(); // Eof
                 for t in &mut toks {
@@ -579,7 +627,7 @@ pub fn needed(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
                 }
                 for t in &toks {
                     if let Tok::Ident(s) = &t.tok {
-                        inner.push(s.clone());
+                        inner.insert(s.clone());
                     }
                 }
                 lexed[i] = Some(toks);
@@ -587,7 +635,11 @@ pub fn needed(user: &[Token]) -> Result<Vec<Token>, crate::error::Error> {
             }
         }
         if !grew {
-            break;
+            let formats = chunks().iter().zip(&lexed).any(|((n, _), l)| *n == "_Fmt" && l.is_some());
+            if !formats || hooks.is_empty() {
+                break;
+            }
+            inner.extend(hooks.drain(..).map(|(_, runtime)| runtime.to_string()));
         }
     }
     let private: std::collections::HashSet<&str> =

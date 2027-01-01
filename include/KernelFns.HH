@@ -25,12 +25,21 @@ U8 linux_rtc[128];
 U0 (*fp_linux_rtc)()=NULL;
 I64 linux_spkr_gate=0,linux_spkr_period=0,linux_spkr_lo=-1;
 U0 (*fp_linux_spkr)(I64 period)=NULL;
+// SysTimerRead() latches the chip's channel 0 and reads it at port 0x40, low byte first. It counts down
+// from SYS_TIMER0_PERIOD in each jiffy. fp_linux_timer returns the count (LinuxBoot.HC).
+I64 (*fp_linux_timer)()=NULL;
+I64 linux_timer_cnt=0;
 I64 InU8(I64 port)
 {
   if (port==0x71)
     return linux_rtc[linux_rtc_reg];
   if (port==0x61)
     return linux_spkr_gate;
+  if (port==0x40) {
+    I64 res=linux_timer_cnt&0xFF;
+    linux_timer_cnt>>=8;
+    return res;
+  }
   return 0;
 }
 U0 OutU8(I64 port, I64 val)
@@ -39,6 +48,9 @@ U0 OutU8(I64 port, I64 val)
     linux_rtc_reg=val&0x7F;
     if (!linux_rtc_reg && fp_linux_rtc)
       (*fp_linux_rtc)();
+  } else if (port==0x43 && !(val&0xF0)) {
+    if (fp_linux_timer)
+      linux_timer_cnt=(*fp_linux_timer)();
   } else if (port==0x43)
     linux_spkr_lo=-1;
   else if (port==0x42 && linux_spkr_lo<0)

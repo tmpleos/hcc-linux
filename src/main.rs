@@ -8,7 +8,10 @@ const USAGE: &str = "usage:
   hcc build --shared <file.HC>... [-o out.so]
                                  compile to a shared library, with a C header beside it
   hcc asm <file.HC>...           print the generated assembly
-  hcc vm <file.HC> [-o out.hcb]  compile to text bytecode
+  hcc vm <file.HC>... [-o out.hcb]
+                                 compile to text bytecode
+  hcc vmrun <file.HC>...         run in a sandbox: no files, processes, network or assembly
+                                 (or one .hcb file made by `hcc vm`)
 several files form one program (later files see earlier ones)
 -i <header.HH> (repeatable) includes a header first, as if the file began with #include
 -l<name> (repeatable) links the C library lib<name>.so, for extern \"C\" functions; -L<dir> adds a
@@ -16,7 +19,11 @@ directory to look in. libc is always searched
 add --as to build/run to use binutils (`as` + `ld`) instead of the built-in assembler and ELF writer";
 
 fn main() -> ExitCode {
-    match real_main() {
+    // The parser and the code generators call themselves for nested code. The system only provides
+    // the part of the stack that is used.
+    let run = std::thread::Builder::new().stack_size(1 << 30).spawn(real_main);
+    let result = run.map_err(|e| e.to_string()).and_then(|t| t.join().unwrap_or_else(|_| Err("hcc: internal error".into())));
+    match result {
         Ok(code) => code,
         Err(msg) => {
             eprintln!("{msg}");
@@ -91,11 +98,20 @@ fn real_main() -> Result<ExitCode, String> {
         fs::write(&out, lib.so).map_err(|e| format!("{}: {e}", out.display()))?;
         return Ok(ExitCode::SUCCESS);
     }
-    if cmd == "vm" {
-        if files.len() > 1 || !pre.is_empty() || use_as {
-            return Err("`vm` takes one file, without -i or --as".into());
+    if cmd == "vm" || cmd == "vmrun" {
+        if use_as {
+            return Err(format!("`{cmd}` does not go with --as"));
         }
-        let code = hcc::compile_to_bytecode(srcs[1].1, base.as_deref()).map_err(|e| map.render(&e, file))?;
+        let code = match srcs[..] {
+            [_, (_, src)] if cmd == "vmrun" && src.starts_with(b"hcb ") => String::from_utf8_lossy(src).into_owned(),
+            _ => hcc::compile_files_to_bytecode(&srcs, base.as_deref(), &mut map).map_err(|e| map.render(&e, file))?,
+        };
+        for n in &map.notes {
+            eprintln!("{}", map.render_as(n, file, "note"));
+        }
+        if cmd == "vmrun" {
+            return hcc::vm::run(&code, &mut std::io::stdout().lock()).map(ExitCode::from);
+        }
         let out = out.map(PathBuf::from).unwrap_or_else(|| Path::new(file).with_extension("hcb"));
         fs::write(&out, code).map_err(|e| format!("{}: {e}", out.display()))?;
         return Ok(ExitCode::SUCCESS);
@@ -113,16 +129,15 @@ fn real_main() -> Result<ExitCode, String> {
         "build" => {
             let default = Path::new(file).with_extension("");
             let out = out.map(PathBuf::from).unwrap_or(default);
-            emit(&asm, use_as, &search, &out)?;
+            emit(&asm, use_as, &search, &out, &map, file)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
             let dir = env::temp_dir().join(format!("hcc-{}", std::process::id()));
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let exe = dir.join("a.out");
-            let built = emit(&asm, use_as, &search, &exe);
-            let status = built.and_then(|_| {
-                let mut cmd = Command::new(&exe);
+            let started = emit(&asm, use_as, &search, &exe, &map, file).and_then(|_| {
+                let mut cmd = command(&exe)?;
                 if !search.dirs.is_empty() {
                     // Libraries found through -L are found there again when the program starts.
                     let old = env::var_os("LD_LIBRARY_PATH").filter(|v| !v.is_empty());
@@ -130,23 +145,36 @@ fn real_main() -> Result<ExitCode, String> {
                     let all = dirs.chain(old.iter().flat_map(env::split_paths));
                     cmd.env("LD_LIBRARY_PATH", env::join_paths(all).map_err(|e| e.to_string())?);
                 }
-                cmd.status().map_err(|e| format!("running program: {e}"))
+                Ok(cmd)
             });
             let _ = fs::remove_dir_all(&dir);
-            Ok(ExitCode::from(status?.code().unwrap_or(1) as u8))
+            // The program takes this process's place, so signals reach it and its status is ours.
+            use std::os::unix::process::CommandExt;
+            Err(format!("running program: {}", started?.exec()))
         }
         _ => Err(USAGE.into()),
     }
 }
 
+/// A command that runs `exe` even once the file is deleted.
+fn command(exe: &Path) -> Result<Command, String> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let file = fs::File::open(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let mut cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    cmd.arg0(exe);
+    // Open until `exec` closes it.
+    std::mem::forget(file);
+    Ok(cmd)
+}
+
 /// Produce the executable `out`, with the built-in assembler or (`use_as`) binutils.
-fn emit(asm: &str, use_as: bool, search: &hcc::dynlib::Search, out: &Path) -> Result<(), String> {
+fn emit(asm: &str, use_as: bool, search: &hcc::dynlib::Search, out: &Path, map: &hcc::error::SourceMap, file: &str) -> Result<(), String> {
     let externs = hcc::dynlib::externs(asm);
     let imports = if externs.is_empty() { None } else { Some(hcc::dynlib::resolve(&externs, search)?) };
     if use_as {
         return assemble_and_link(asm, imports.as_ref(), out);
     }
-    let elf = hcc::asm::assemble_elf(asm, imports.as_ref()).map_err(|e| format!("internal assembler error: {e}"))?;
+    let elf = hcc::asm::assemble_elf(asm, imports.as_ref()).map_err(|e| map.render(&map.asm_error(asm, &e), file))?;
     fs::write(out, elf).map_err(|e| format!("{}: {e}", out.display()))?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(out, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())

@@ -10,7 +10,10 @@ hc__lock:
     xchg qword ptr [rip + hc__heap_lock], rax
     test rax, rax
     jz .Lhl_done
+.Lhl_wait:
     pause
+    cmp qword ptr [rip + hc__heap_lock], 0
+    jne .Lhl_wait
     jmp hc__lock
 .Lhl_done:
     ret
@@ -35,23 +38,20 @@ hc__alloc:
     lea rsi, [rdi + 16]
     cmp rsi, 65536
     ja .Lha_large
-    mov edx, 32
-    xor ecx, ecx
-.Lha_class:
-    cmp rdx, rsi
-    jae .Lha_small
-    add rdx, rdx
-    add rcx, 8
-    jmp .Lha_class
-.Lha_small:
+    lea rcx, [rdi + 15]
+    or ecx, 16
+    bsr ecx, ecx
+    mov edx, 2
+    shl rdx, cl
     call hc__lock
     lea r8, [rip + hc__heap_free]
-    add r8, rcx
+    lea r8, [r8 + rcx*8 - 32]
     mov rax, [r8]
     test rax, rax
     jz .Lha_cut
     mov r9, [rax]
     mov [r8], r9
+    mov qword ptr [rip + hc__heap_lock], 0
     mov r8, rax
     mov rdi, rax
     mov rcx, rdx
@@ -59,7 +59,7 @@ hc__alloc:
     xor eax, eax
     rep stosb
     mov rax, r8
-    jmp .Lha_unlock
+    jmp .Lha_init
 .Lha_cut:
     mov rax, [rip + hc__heap_next]
     lea r8, [rax + rdx]
@@ -80,6 +80,7 @@ hc__alloc:
     add rax, 16
 .Lha_unlock:
     mov qword ptr [rip + hc__heap_lock], 0
+.Lha_init:
     pop rdi
     test rax, rax
     jz .Lha_none
@@ -111,15 +112,9 @@ hc__free:
     mov rsi, [rdi - 16]
     cmp rsi, 65536
     ja .Lhf_large
-    mov edx, 32
+    bsr rcx, rsi
     lea r8, [rip + hc__heap_free]
-.Lhf_class:
-    cmp rdx, rsi
-    jae .Lhf_push
-    add rdx, rdx
-    add r8, 8
-    jmp .Lhf_class
-.Lhf_push:
+    lea r8, [r8 + rcx*8 - 40]
     mov rax, [r8]
     mov [rdi], rax
     mov [r8], rdi
@@ -131,7 +126,4 @@ hc__free:
 .Lhf_unlock:
     mov qword ptr [rip + hc__heap_lock], 0
 .Lhf_ret:
-    ret
-hc__msize:
-    mov rax, [rdi - 8]
     ret

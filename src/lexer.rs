@@ -752,7 +752,9 @@ fn include(toks: Vec<Token>, base: Option<&std::path::Path>, depth: usize, map: 
             return Err(Error::new(l, c, "#include is not available here (or nested too deeply)"));
         };
         let name = String::from_utf8_lossy(name).into_owned();
-        let path = base.join(&name);
+        // TempleOS adds the extension, and finds a compressed file (`.Z`) by its plain name or the other way round.
+        let tries = [name.clone(), format!("{name}.HC"), name.trim_end_matches(".Z").to_string()];
+        let path = tries.iter().map(|n| base.join(n)).find(|p| p.is_file()).unwrap_or_else(|| base.join(&name));
         let bytes = std::fs::read(&path).map_err(|e| Error::new(l, c, format!("#include {name}: {e}")))?;
         let mut inner = lex_file(&path.display().to_string(), &bytes, map)?;
         inner.pop(); // Eof

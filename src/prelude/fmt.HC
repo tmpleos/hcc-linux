@@ -208,6 +208,8 @@ I64 _FmtQuote(U8 *dst, U8 *s, I64 undo, I64 dollar, I64 slash)
 }
 // Reads a file for `%F`; only set in a program that uses it (see `_FmtFile`).
 U8 *(*_fmt_file)(U8 *name, I64 *_size, I64 *_attr) = NULL;
+// The name of a function for `%p`; only set in a program that uses it (see `_FmtFun`).
+I64 (*_fmt_fun)(U8 *dst, I64 addr, I64 comma, I64 max) = NULL;
 // Formats to `dst` and returns the end. Without `w` nothing is written: from NULL, the result is
 // the length.
 U8 *_Fmt(U8 *dst, U8 *fmt, I64 argc, I64 *argv, I64 w = 1)
@@ -258,10 +260,17 @@ U8 *_Fmt(U8 *dst, U8 *fmt, I64 argc, I64 *argv, I64 w = 1)
       else if (c == 'd') n = _FmtNum(tmp, argv[k], 10, 1, 0);
       else if (c == 'u') n = _FmtNum(tmp, argv[k], 10, 0, 0);
       else if (c == 'x') n = _FmtNum(tmp, argv[k], 16, 0, 0);
-      else if (c == 'X' || c == 'P') n = _FmtNum(tmp, argv[k], 16, 0, 1);
+      else if (c == 'p' || c == 'P') {
+        // As in TempleOS, a width with `t` shortens the name and keeps the offset.
+        max = 400;
+        if (trunc && width) { max = width; if (!comma && width > 7) max -= 7; }
+        if (_fmt_fun) n = (*_fmt_fun)(tmp, argv[k], comma, max);
+        if (!n && comma) { tmp[0] = '.'; n = 1; }
+        else if (!n) n = _FmtNum(tmp, argv[k], 16, 0, 1);
+      }
+      else if (c == 'X') n = _FmtNum(tmp, argv[k], 16, 0, 1);
       else if (c == 'o') n = _FmtNum(tmp, argv[k], 8, 0, 0);
       else if (c == 'b' || c == 'B') n = _FmtNum(tmp, argv[k], 2, 0, 0);
-      else if (c == 'p') n = _FmtNum(tmp, argv[k], 16, 0, 0);
       else if (c == 'c' || c == 'C') {
         j = argv[k];
         while (n < 8 && j & 0xFF) {

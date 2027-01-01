@@ -26,3 +26,12 @@ I64 IndirectAliasArg()
   return result * 10 + x;
 }
 "%d\n", IndirectAliasArg();
+
+I64 DirectWrites(I64 x)
+{
+  I64 y=4,(*p)(I64,I64)=&Pair;
+  I64 a=Pair(x++,x);
+  I64 b=p(y++,y);
+  return a*10000+b*10+x+y;
+}
+"%d\n",DirectWrites(7);

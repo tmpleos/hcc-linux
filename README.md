@@ -125,12 +125,20 @@ hcc build <file.HC>... [-o out]   compile to a native Linux executable
 hcc run   <file.HC>...            compile and run
 hcc build --shared <file.HC>...   compile to a shared library (-o out.so)
 hcc asm   <file.HC>...            print the generated assembly (Intel syntax)
+hcc vmrun <file.HC>...            run in a sandbox, without files, processes, network or assembly
+hcc vm    <file.HC>... [-o out]   compile to text bytecode (.hcb), which `hcc vmrun` also takes
 
 several files form one program; later files see earlier ones
 -i <header.HH>   include a header first, as if the file began with #include (repeatable)
 -l<name>         link the C library lib<name>.so (repeatable); -L<dir> adds a directory to look in
 --as             build through binutils (as + ld) instead of the built-in assembler
 ```
+
+`hcc vmrun` is for programs you do not trust: they can print, read standard input, ask the time, sleep
+and exit, in 64 MB of their own memory. Every address is checked, so a wild pointer ends the program with a
+message that names the function. It is far slower than native code (about 100 million simple
+operations a second). The instructions are described at the top of [`src/ir/bytecode.rs`](src/ir/bytecode.rs),
+for other VMs to run them. `#exe` blocks still run at compile time with your rights.
 
 ## Shared libraries
 
@@ -257,14 +265,14 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 
 | Area | Supported |
 |---|---|
-| **Types** | `I8 U8 I16 U16 I32 U32 I64 U64 F64 U0 Bool`, pointers, multi-dimensional arrays, `class` / `union` with inheritance and packed layout, function pointers |
+| **Types** | `I8 U8 I16 U16 I32 U32 I64 U64 F64 U0 Bool`, pointers, multi-dimensional arrays, `class` / `union` with inheritance and packed layout, function pointers; member metadata (`dft_val 38`) is read over |
 | **HolyC syntax** | bare-string print statements (`"x = %d\n", x;`), `Foo;` calls, default and skipped arguments (`F(, 2)`), variadic `...` with `argc` / `argv`, chained comparisons (`1 < i < 9`), the `` ` `` power operator, multi-character constants (`'AB'`) |
 | **Control flow** | `if`, `while`, `do`, `for`, `goto`, `switch` with ranges (`case 3...9:`), auto-numbered `case:` and `start:` / `end:` sub-switches, `try` / `catch` / `throw` across calls |
 | **Systems features** | `asm { }` blocks in TempleOS syntax, `reg` / `noreg` locals bound to registers, `lock` statements, `static` locals, `extern` / `_extern` / `import`, function redefinition with TempleOS shadowing rules |
-| **Preprocessor** | `#include`, `#define`, `#if` with full integer expressions and `defined()`, `#ifdef` / `#ifndef` / `#ifaot` / `#ifjit` / `#else` / `#endif`, `#exe { }` with `StreamPrint`, `__FILE__ __LINE__ __DIR__ __DATE__ __TIME__`, `\` line continuation |
+| **Preprocessor** | `#include` (`.HC` may be left off), `#define`, `#if` with full integer expressions and `defined()`, `#ifdef` / `#ifndef` / `#ifaot` / `#ifjit` / `#else` / `#endif`, `#exe { }` with `StreamPrint`, `__FILE__ __LINE__ __DIR__ __DATE__ __TIME__`, `\` line continuation |
 | **Source format** | CP437 source, DolDoc commands in strings, binary sprite data after the NUL (`$IB$`, `$IS$`) |
 | **Linux** | no asm needed: `SysRead` / `SysWrite` / `SysOpen` / `SysClose` / `SysLSeek` / `SysUnlink` / `SysGetPid` / `SysExit`, any call through `Syscall(n, a1, …, a6)` (negative result is `-errno`), `FileRead` / `FileWrite` / `FileFind` on real files, `ReadLine` from stdin, `Sleep` (ms), `UnixMS`, `ArgC` / `ArgV` / `GetEnv`, directories (`SysMkdir`, `SysRmdir`, `SysRename`, `SysChdir`, `SysGetCwd`, `DirRead`, `FileSize`, `IsDir`), processes (`SysFork`, `SysExecve`, `SysWait`, `SysPipe`, `SysDup2`, `SysKill`, `Shell`) and TCP (`TcpConnect`, `TcpListen`, `TcpAccept`, `TcpPort`). Programs only, not libraries |
-| **Runtime** | `Print` / `StrPrint` / `CatPrint` / `MStrPrint` with TempleOS's conversions (`%d %u %x %X %b %s %c %f %e %g %n %D %T %Q %q %z %Z %S %F`, plus `%o`; flags, `*`, commas, `%h` units; symbol names in `%p` / `%P` are not there), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Rand` / `Seed` (the same numbers as TempleOS after `Seed(n)`), `Str2I64` / `Str2F64` / `Str2Date`, `StrScan`, `StrUtil` / `StrFind`, `Lst*` / `Define*` lists, `QSort` / `QSortI64`, `CQue`, `CFifoU8` / `CFifoI64`, `CHashTable`, `CDate` with `Now` (UTC) and `Date2Struct`, `GetStr` / `GetI64` / `YorN`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
+| **Runtime** | `Print` / `StrPrint` / `CatPrint` / `MStrPrint` with TempleOS's conversions (`%d %u %x %X %b %s %c %f %e %g %n %D %T %Q %q %z %Z %S %F`, plus `%o`; flags, `*`, commas, `%h` units; `%p` and `%P` name the function an address is in, without the document link TempleOS adds for `%P`), `MAlloc` family, `Str*` / `Mem*`, bit ops (`Bt`, `LBts`, `Bsf`, …), `Min` / `Max` / `Clamp`, `Rand` / `Seed` (the same numbers as TempleOS after `Seed(n)`), `Str2I64` / `Str2F64` / `Str2Date`, `StrScan`, `StrUtil` / `StrFind`, `Lst*` / `Define*` lists, `QSort` / `QSortI64`, `CQue`, `CFifoU8` / `CFifoI64`, `CHashTable`, `CDate` with `Now` (UTC) and `Date2Struct`, `GetStr` / `GetI64` / `YorN`, `Ln Exp Pow Log2 Log10 Sqrt Sin Cos Tan ATan Abs Round Floor Ceil` (`Round` sends halves to even, like TempleOS) |
 
 <details>
 <summary>Semantics in detail</summary>
@@ -279,6 +287,7 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
 - **Memory**: `MAlloc` grows as needed, clears what it returns, and reuses freed memory.
 - **Your names win**: a program can define a function, class or global with the name of a runtime one. The runtime keeps using its own.
 - **Exceptions**: `throw(code)` unwinds through calls, loops and `return`, and the catch block reads the code from `except_ch` or `Fs->except_ch`. An uncaught throw prints `unhandled exception` and exits with status 1.
+- **Any expression is a statement.** One that does nothing (`x + 1;`) compiles with a note.
 - **Redefining a function** creates a new symbol. Code after the new definition calls it, and code before keeps the old one, matching TempleOS's hash-table shadowing.
 
 </details>
@@ -292,24 +301,35 @@ Real HolyC, not a C dialect. These parts of TempleOS's language work:
          DolDoc    scopes     syntax      + fix-ups  no libc
 ```
 
-- **`asm.rs`** assembles the instruction forms `codegen` emits and those TempleOS's own assembly uses (string instructions, bit tests, `cmov`, `lock`, `xchg`, x87, scaled indexes, `fs:`/`gs:`). Branches, calls and RIP-relative operands always use 32-bit displacements, so one pass plus fix-ups is enough.
+- **`asm.rs`** assembles the instruction forms `codegen` emits and those TempleOS's own assembly uses (string instructions, bit tests, `cmov`, `lock`, `xchg`, x87, scaled indexes, `fs:`/`gs:`). Nearby backward jumps use 8-bit displacements. Forward jumps, calls and RIP-relative operands use 32-bit displacements so the assembler can still work in one pass plus fix-ups.
 - **`tasm.rs`** translates TempleOS `asm { }` blocks (`NAME::` labels, `@@NN` local labels, `disp[reg]`, `DU8`…`DU64`, `RET1`, `SHL1`, `REP_MOVSB`, constant expressions) into the same assembler input.
-- **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program. Copying, square roots and the x87 functions have short native versions.
+- **`ir/bytecode.rs`** writes the IR, before `ir/opt.rs` improves it, as text bytecode, and **`vm.rs`** runs that. It takes the HolyC versions of the library.
+- **`prelude.rs`** pulls in only the runtime functions a program uses. Most of the runtime is written in HolyC and compiled along with the program. Native versions use SSE2 for `StrLen`, `StrCpy`, `StrCmp`, `StrNCmp` and `MemCmp`, string instructions for copying and typed fills, and hardware instructions for bit scans, byte swaps and math. The native `LBts`, `LBtr`, `LBtc` and `LBEqu` functions use locked bit updates.
 
 <p align="center">
-  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 4,300 lines; the whole compiler is about 9,900 lines.">
+  <img src="docs/img/sizes.svg" width="800" alt="Lines per source file of hcc: parser.rs is the largest at about 4,400 lines; the whole compiler is about 18,000 lines.">
 </p>
 
 ## Testing
 
 ```sh
-cargo test                  # unit tests + all 147 tests/programs/*.HC, output compared to *.expected
+cargo test                  # unit tests + all tests/programs/*.HC, output compared to *.expected
+cargo test --test programs programs_with_binutils -- --ignored  # both backends with GNU as and ld
 scripts/kernelreg.sh        # every TempleOS Kernel file, BlkDev and Compiler joins  (needs ../TempleOS)
 scripts/adamreg.sh          # every MakeAdam.HC item, then the whole Adam chain   (needs ../TempleOS)
 scripts/imagerun.sh --test  # Kernel, Compiler and Adam linked into one image and started  (needs ../TempleOS)
 scripts/kernelrun.sh --test # TempleOS Kernel code run on Linux: tests/kernel/*.HC  (needs ../TempleOS)
 scripts/sweep.py /tmp/hcc-sweep # Demo and Apps startup survey; JSON results and platform groups
 ```
+
+`cargo test` runs each program three ways: through the optimizing IR, through the stack-machine generator and
+in the VM. `scripts/fuzz.py [first seed] [count] [folder]` does the same with random programs and keeps those
+whose outputs differ; `scripts/fuzz.py reduce <file.HC>` cuts one down to the few lines that matter. Both use
+`target/release/hcc`.
+
+Run `cargo build --release` and `python3 scripts/bench.py` to time compilation of 1,000 small functions and one function with 2,500 branches, then run six native benchmarks.
+Pass multiple compiler paths to compare builds, for example `python3 scripts/bench.py /tmp/hcc-old target/release/hcc`.
+The script checks program output and reports median wall time over five runs after a warmup.
 
 The regression scripts should report `OK`; the sweep also records timeouts and errors.
 They expect a TempleOS source tree next to this repo, at `../TempleOS`.
@@ -332,7 +352,7 @@ its result is grouped with the demos that require hardware or multiple cores.
 - [x] Link the runnable Kernel, Compiler and Adam into one image and run its start-up
 - [x] Run the window manager with a live screen, keyboard and mouse on Linux
 - [x] A command prompt in the window: run HolyC and open files
-- [x] An IR with register allocation (`src/ir.rs`): supports switches including unsigned 64-bit ranges and `start:` regions, integer power, floating-point arithmetic/remainder/conversions and `%f`, variadic functions/calls, address-taken locals and parameters, initialized local arrays and aggregates, multi-slot aggregate arguments, pointer calls with scalar or single-slot aggregate arguments, `goto`, register-bound inline `asm` with local `@@` branches, and `try` / `throw` / rethrow across calls. F64 values live in XMM registers, division by constants is a multiplication, addresses use x86's scaled modes, constants and addresses of globals move out of loops (`src/ir/opt.rs`), and loops outside functions are compiled this way too. Other constructs still use the stack-machine path. `HCC_IR=1` dumps the IR and allocation, `HCC_NOIR=1` turns it off
+- [x] An IR with register allocation (`src/ir.rs`): supports switches including unsigned 64-bit ranges and `start:` regions, integer power, floating-point arithmetic/remainder/conversions and `%f`, variadic functions/calls, address-taken locals and parameters, initialized local arrays and aggregates, multi-slot aggregate arguments, pointer calls with scalar or single-slot aggregate arguments, `goto`, register-bound inline `asm` with local `@@` branches, and `try` / `throw` / rethrow across calls. Register-only leaf functions can omit the stack frame. Mask branches use `test` directly. F64 values live in XMM registers, division by many constants uses shifts or multiplication, loads can fold into arithmetic and comparisons, addresses use x86's scaled modes, constants and addresses of globals move out of loops (`src/ir/opt.rs`), and loops outside functions are compiled this way too. Other constructs still use the stack-machine path. `HCC_IR=1` dumps the IR and allocation, `HCC_NOIR=1` turns it off
 - [x] Extend IR coverage to multi-slot aggregate arguments, try/throw across calls and rethrow, and register-bound or control-flow inline `asm`
 - [x] `%e` / `%g` formatting
 - [ ] `Apps/`, `Demo/` and the rest of TempleOS

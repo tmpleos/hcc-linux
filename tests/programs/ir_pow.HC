@@ -18,3 +18,14 @@ I64 PowerWithLiveValue(I64 x)
   return saved * 1000 + (x ` 3);
 }
 "%d\n", PowerWithLiveValue(2);
+
+// Short constant powers use straight-line multiplication. The base still runs once.
+I64 hits=0;
+I64 Touch(I64 n) { hits++; return n; }
+I64 Short(I64 x)
+{
+  I64 n=(Touch(x)`0)+(Touch(x)`-1)+(Touch(x)`1);
+  return n+(x`5)+(x`16)+(x`31)+(x`256)+(3`42);
+}
+"%d\n",Short(-5);
+"%d\n",hits;

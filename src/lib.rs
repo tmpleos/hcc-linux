@@ -8,6 +8,7 @@ pub mod lexer;
 pub mod parser;
 pub mod prelude;
 pub mod tasm;
+pub mod vm;
 
 /// HolyC source -> x86-64 assembly text.
 pub fn compile_to_asm<S: AsRef<[u8]> + ?Sized>(src: &S) -> Result<String, error::Error> {
@@ -36,35 +37,72 @@ pub fn compile_files_to_asm(
 ) -> Result<(String, Vec<error::Error>), error::Error> {
     let mut tokens = lexer::lex_files(files, base, map)?;
     prelude::task_fields(&mut tokens);
-    let mut all = prelude::needed(&tokens)?;
+    let mut all = prelude::native(&tokens)?;
     let runtime = all.len();
-    let user = tokens.clone();
-    all.append(&mut tokens);
-    let native = NATIVE.iter().filter(|(n, ..)| prelude::defines(&all[..runtime], n)).collect::<Vec<_>>();
-    let heap = prelude::defines(&all[..runtime], "MAlloc");
+    all.extend(tokens);
+    let library = prelude::functions(&all[..runtime]);
+    let heap = library.contains("MAlloc");
     let mut prog = parser::parse(&all)?;
+    fun_table(&mut prog);
     let mut notes = std::mem::take(&mut map.notes);
     notes.append(&mut prog.notes);
-    let mut asm = codegen::generate(&prog);
-    native_bodies(&mut asm, &native);
-    if heap {
-        mapped_heap(&mut asm, &prog.csigs, &user);
-    }
+    map.asm_lines = std::mem::take(&mut prog.asm_lines);
+    let asm = codegen::generate_runtime(&prog, None, &library, heap);
     Ok((asm, notes))
 }
 
-/// HolyC source -> bytecode for the VM in the s&box game (format: `ir/bytecode.rs`).
+/// HolyC source -> text bytecode (format: `ir/bytecode.rs`), run by `vm::run` or another VM.
 pub fn compile_to_bytecode(src: &[u8], base: Option<&std::path::Path>) -> Result<String, error::Error> {
-    let mut map = error::SourceMap::default();
-    let mut tokens = lexer::lex_files(&[("", src)], base, &mut map)?;
+    compile_files_to_bytecode(&[("", src)], base, &mut error::SourceMap::default())
+}
+
+/// The same for several files, as one program.
+pub fn compile_files_to_bytecode(
+    files: &[(&str, &[u8])],
+    base: Option<&std::path::Path>,
+    map: &mut error::SourceMap,
+) -> Result<String, error::Error> {
+    let mut tokens = lexer::lex_files(files, base, map)?;
     prelude::task_fields(&mut tokens);
     let mut all = prelude::needed(&tokens)?;
-    all.append(&mut tokens);
-    let prog = parser::parse(&all)?;
+    let runtime = all.len();
+    all.extend(tokens);
+    let mut prog = parser::parse(&all)?;
+    fun_table(&mut prog);
     if let Some(f) = prog.cimports.first() {
         return Err(error::Error::new(0, 0, format!("the VM cannot call C function '{}'", f.name)));
     }
-    ir::bytecode::generate(&prog).map_err(|m| error::Error::new(0, 0, m))
+    ir::bytecode::generate(&prog, &prelude::functions(&all[..runtime])).map_err(|m| error::Error::new(0, 0, m))
+}
+
+/// A label behind the last function.
+pub(crate) const CODE_END: &str = "hc_code_end";
+
+/// Fills the library's table of function names, if the program has one: it prints with `%p`.
+fn fun_table(prog: &mut ast::Program) {
+    use ast::{BinOp, Conv, Dest, Expr, Loc, Stmt};
+    const TABLE: &str = "hc_fun_tab";
+    let is_table = |s: &Stmt| matches!(s, Stmt::Decl { loc: Loc::Global(g), .. } if g == TABLE);
+    let Some(at) = prog.stmts.iter().position(is_table) else { return };
+    let mut words = Vec::new();
+    for f in &prog.funcs {
+        // `Name.1` is a redefinition, `hcp_Name` the library's when the program has its own.
+        let name = f.name.split('.').next().unwrap();
+        words.push(Expr::FnAddr(f.name.clone()));
+        words.push(Expr::Str(name.strip_prefix("hcp_").unwrap_or(name).into()));
+    }
+    words.push(Expr::FnAddr(CODE_END.into()));
+    words.push(Expr::Num(0));
+    if let Stmt::Decl { slots, .. } = &mut prog.stmts[at] {
+        *slots = words.len();
+    }
+    let fill = words.into_iter().enumerate().map(|(k, value)| {
+        let base = Box::new(Expr::AddrOf(Loc::Global(TABLE.into())));
+        let addr = Box::new(Expr::Bin(BinOp::Add, base, Box::new(Expr::Num(8 * k as i64))));
+        Stmt::Expr(Expr::Set { dest: Dest::Mem { addr, conv: Conv::I64 }, value: Box::new(value), old: None })
+    });
+    let fill: Vec<Stmt> = fill.collect();
+    prog.stmts.splice(at + 1..at + 1, fill);
 }
 
 /// Several files compiled as one shared library. Exported are the functions the files
@@ -78,31 +116,29 @@ pub fn compile_files_to_so(
 ) -> Result<SharedLib, error::Error> {
     let mut tokens = lexer::lex_files(files, base, map)?;
     prelude::task_fields(&mut tokens);
-    let mut all = prelude::needed(&tokens)?;
-    let user = tokens.clone();
+    let mut all = prelude::native(&tokens)?;
     let prelude_len = all.len();
-    all.append(&mut tokens);
+    all.extend(tokens);
     let mut prog = parser::parse(&all)?;
+    fun_table(&mut prog);
     let mut notes = std::mem::take(&mut map.notes);
     notes.append(&mut prog.notes);
+    map.asm_lines = std::mem::take(&mut prog.asm_lines);
+    let user = prelude::functions(&all[prelude_len..]);
     let mut exports = Vec::new();
-    for f in prog.csigs.iter().filter(|f| prelude::defines(&user, &f.name)) {
+    for f in prog.csigs.iter().filter(|f| user.contains(f.name.as_str())) {
         match f.unsupported {
             Some(why) => notes.push(error::Error::new(0, 0, format!("{} is not exported: {why}", f.name))),
             None => exports.push(f),
         }
     }
-    let mut asm = codegen::generate_with(&prog, Some(&exports));
-    let native = NATIVE.iter().filter(|(n, ..)| prelude::defines(&all[..prelude_len], n)).collect::<Vec<_>>();
-    native_bodies(&mut asm, &native);
+    let library = prelude::functions(&all[..prelude_len]);
+    let mut asm = codegen::generate_runtime(&prog, Some(&exports), &library, !user.contains("MAlloc"));
     per_thread_handlers(&mut asm);
     let stem = soname.split('.').next().unwrap_or(soname);
     let stem = stem.strip_prefix("lib").unwrap_or(stem);
     let query = format!("hcc_thrown_{}", stem.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
     thrown_query(&mut asm, &query);
-    if !prelude::defines(&user, "MAlloc") {
-        mapped_heap(&mut asm, &prog.csigs, &user);
-    }
     // Each global is exported under its own name, and as `hc_name`, a pointer to it. C goes
     // through the pointer: a direct reference would make the executable its own copy.
     let globals: Vec<_> = prog
@@ -124,7 +160,7 @@ pub fn compile_files_to_so(
         false => Some(dynlib::resolve(&externs, search).map_err(|m| error::Error::new(0, 0, m))?),
     };
     let so = asm::assemble_so(&asm, &names, &data, soname, imports.as_ref())
-        .map_err(|m| error::Error::new(0, 0, format!("internal assembler error: {m}")))?;
+        .map_err(|m| map.asm_error(&asm, &m))?;
     let mut header = format!(
         "{HEADER_MARK} for {soname}. Do not edit. */\n#pragma once\n#include <stdint.h>\n\n\
          #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n"
@@ -201,20 +237,63 @@ fn thrown_query(asm: &mut String, name: &str) {
     asm.push_str("    ret\n");
 }
 
+// Each count is in elements. REP STOS uses an unsigned count, so skip
+// nonpositive lengths just as the HolyC loop does.
+macro_rules! native_fill {
+    ($name:literal, $op:literal) => {
+        ($name, concat!(
+            "mov r9, rdi\nmov rdi, [rsp + 8]\nmov rax, [rsp + 16]\nmov rcx, [rsp + 24]\nmov r8, rdi\n",
+            "test rcx, rcx\njle .Lnt_", $name, "\nrep ", $op, "\n.Lnt_", $name, ":\n",
+            "mov rax, r8\nmov rdi, r9\nret 24"
+        ))
+    };
+}
+
+// A memory bit instruction indexes from its base in signed bit units. Align
+// the base down and add the dropped bytes to the index so even an unaligned
+// bit field cannot cause a split lock or touch an unmapped neighboring page.
+macro_rules! locked_bit {
+    ($name:literal, $op:literal) => {
+        ($name, concat!(
+            "mov rdx, [rsp + 8]\nmov rcx, [rsp + 16]\nmov r8, rdx\nand r8, 7\nand rdx, -8\n",
+            "lea rcx, [rcx + r8*8]\nxor eax, eax\nlock ", $op, " qword ptr [rdx], rcx\nsetc al\nret 16"
+        ))
+    };
+}
+
 /// Runtime functions whose HolyC version (which the VM runs, and which says what they do) has a
 /// faster or more exact native body: (name, body). Arguments are at `[rsp + 8]` and up, the function
 /// pops them, and rsi, rdi and r10-r15 are kept.
 const NATIVE: &[(&str, &str)] = &[
+    locked_bit!("LBts", "bts"),
+    locked_bit!("LBtr", "btr"),
+    locked_bit!("LBtc", "btc"),
+    ("Bsf", "mov rcx, [rsp + 8]\nmov rdx, -1\nbsf rax, rcx\ncmovz rax, rdx\nret 8"),
+    ("Bsr", "mov rcx, [rsp + 8]\nmov rdx, -1\nbsr rax, rcx\ncmovz rax, rdx\nret 8"),
+    ("EndianU16", "mov eax, [rsp + 8]\nbswap eax\nshr eax, 16\nret 8"),
+    ("EndianU32", "mov eax, [rsp + 8]\nbswap eax\nret 8"),
+    ("EndianI64", "mov rax, [rsp + 8]\nbswap rax\nret 8"),
+    // Compare 16 bytes at once until a mismatch or NUL. The shared loop
+    // switches to bytes near either page boundary and at the count limit.
+    ("StrCmp", "mov r8, [rsp + 8]\nmov r9, [rsp + 16]\nmov rcx, 0x7FFFFFFFFFFFFFFF\ncall .Lnt_str_compare\nret 16"),
+    ("StrNCmp", "mov r8, [rsp + 8]\nmov r9, [rsp + 16]\nmov rcx, [rsp + 24]\ncall .Lnt_str_compare\nret 24"),
+    ("ModU64", "mov r8, [rsp + 8]\nmov rax, [r8]\nxor edx, edx\ndiv qword ptr [rsp + 16]\nmov [r8], rax\nmov rax, rdx\nret 16"),
+    // Scan aligned blocks so a terminator at the end of a page is safe.
+    // The first mask discards bytes before the pointer.
+    ("StrLen", include_str!("strlen.s")),
+    // Copy complete aligned source blocks only when they contain no NUL.
+    // Nearby forward overlap needs the original byte-at-a-time store order.
+    ("StrCpy", include_str!("strcpy.s")),
+    ("MemCmp", include_str!("memcmp.s")),
     (
         "MemCpy",
         "mov r8, rsi\nmov r9, rdi\nmov rdi, [rsp + 8]\nmov rsi, [rsp + 16]\nmov rcx, [rsp + 24]\nmov rax, rdi\n\
          test rcx, rcx\njle .Lnt_memcpy\nrep movsb\n.Lnt_memcpy:\nmov rsi, r8\nmov rdi, r9\nret 24",
     ),
-    (
-        "MemSet",
-        "mov r9, rdi\nmov rdi, [rsp + 8]\nmov rax, [rsp + 16]\nmov rcx, [rsp + 24]\nmov r8, rdi\n\
-         test rcx, rcx\njle .Lnt_memset\nrep stosb\n.Lnt_memset:\nmov rax, r8\nmov rdi, r9\nret 24",
-    ),
+    native_fill!("MemSet", "stosb"),
+    native_fill!("MemSetU16", "stosw"),
+    native_fill!("MemSetU32", "stosd"),
+    native_fill!("MemSetI64", "stosq"),
     (
         "Sqrt",
         "mov rax, [rsp + 8]\ntest rax, rax\njle .Lnt_sqrt\nmovq xmm0, rax\nsqrtsd xmm0, xmm0\nmovq rax, xmm0\nret 8\n\
@@ -237,58 +316,6 @@ const NATIVE: &[(&str, &str)] = &[
          fstp qword ptr [rsp + 8]\nmov rax, [rsp + 8]\nret 8\n.Lnt_ln:\nxor eax, eax\nret 8",
     ),
 ];
-
-/// Put the `NATIVE` bodies in place of those compiled from the prelude.
-fn native_bodies(asm: &mut String, funcs: &[&(&str, &str)]) {
-    for (name, body) in funcs {
-        let label = format!("\nhcf_{name}:\n");
-        let Some(at) = asm.find(&label) else { continue };
-        let start = at + label.len();
-        // A function has one `ret`, its last line.
-        let Some(ret) = asm[start..].find("\n    ret") else { continue };
-        let end = start + ret + 1 + asm[start + ret + 1..].find('\n').unwrap_or(0) + 1;
-        let lines: String = body.lines().map(|l| format!("{}{l}\n", if l.ends_with(':') { "" } else { "    " })).collect();
-        asm.replace_range(start..end, &lines);
-    }
-}
-
-/// The prelude's `MAlloc`, `Free` and `MSize`, a fixed arena that never reuses anything, are
-/// replaced with a heap that grows and reuses what is freed, behind a spinlock (`heap.s`). A block is
-/// a 16-byte header (its length, then the size asked for, -1 once freed) and the data. Blocks up to
-/// 64 KB have a power-of-two length from 32 up, are cut from 1 MB mappings and go to a free list per
-/// length, cleared when reused; larger ones are mapped on their own.
-fn mapped_heap(asm: &mut String, sigs: &[ast::CSig], user: &[lexer::Token]) {
-    let mut heap = false;
-    for (name, body) in [("MAlloc", "hc__alloc"), ("Free", "hc__free"), ("MSize", "hc__msize")] {
-        let Some(f) = sigs.iter().find(|f| f.name == name) else { continue };
-        if prelude::defines(user, name) {
-            continue;
-        }
-        // The bump-allocator version stays behind under another label, uncalled.
-        *asm = asm.replacen(&format!("\nhcf_{name}:\n"), &format!("\nhcu_{name}:\n"), 1);
-        let ret = match (f.pops, name) {
-            (false, _) => "ret",
-            (true, "MAlloc") => "ret 16",
-            (true, _) => "ret 8",
-        };
-        // The heap code uses rsi, rdi, r10 and r11 (and `syscall` takes r11), which callers may keep values in.
-        asm.push_str(&format!(
-            ".text\nhcf_{name}:\n    push rsi\n    push rdi\n    push r10\n    push r11\n    mov rdi, [rsp + 40]\n    \
-             call {body}\n    pop r11\n    pop r10\n    pop rdi\n    pop rsi\n    {ret}\n"
-        ));
-        heap = true;
-    }
-    if heap {
-        asm.push_str(include_str!("heap.s"));
-        // The arena is not needed.
-        let clear = "lea rdi, [rip + hc_hc_heap]\n    mov ecx, 524288\n";
-        if asm.contains(clear) {
-            *asm = asm
-                .replacen("\nhc_hc_heap: .zero 4194304\n", "\nhc_hc_heap: .zero 8\n", 1)
-                .replacen(clear, "lea rdi, [rip + hc_hc_heap]\n    mov ecx, 1\n", 1);
-        }
-    }
-}
 
 /// C and C++ keywords (and `<stdint.h>`-era macros) that HolyC allows as function names.
 const C_RESERVED: &str = "alignas alignof and and_eq asm auto bitand bitor bool break case catch char \

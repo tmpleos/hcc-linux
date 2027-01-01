@@ -27,6 +27,8 @@ B:/Test/A.TXT,0001 hello
 found=1
 plugins=19 64
 chkptr=1 0 0
+timer=0 1
+calibrated=1
 default=9 3
 now=1
 served=42

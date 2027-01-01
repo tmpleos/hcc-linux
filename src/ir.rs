@@ -1,15 +1,15 @@
 //! A register-allocated code generator for the functions it understands.
 //!
 //! `compile` lowers a `Func` to a three-address IR over virtual registers (`V`), removes dead
-//! code, allocates registers by linear scan over live intervals and prints x86-64. A function
-//! unsupported constructs are left to the stack-machine generator in `codegen.rs`, so the two
-//! coexist.
+//! code, allocates registers by linear scan over live intervals and prints x86-64. Functions
+//! with unsupported constructs use the stack-machine generator in `codegen.rs`.
 //!
 //! Registers. The calling convention is TempleOS's: a callee may clobber rax, rbx, rcx, rdx, r8
 //! and r9 and keeps rsi, rdi and r10-r15. rax, rcx and rdx are scratch here (division, shifts,
 //! operands that live on the stack). The allocator hands out
 //!   * `rbx r8 r9`, free to use but lost across a call, and
 //!   * `rsi rdi r10 r11 r12`, which survive calls but must be saved and restored by this function.
+//!
 //! Those five are the ones the stack-machine generator saves in every frame, which is what lets
 //! `try`/`throw` skip over frames: whoever catches restores them. Using r13-r15 would break that.
 //!
@@ -95,6 +95,20 @@ enum AOp {
     URem,
 }
 
+impl AOp {
+    fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Mul => "imul",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+            _ => unreachable!("shift and division have dedicated emitters"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PieceOp {
     Lit(Vec<u8>),
@@ -158,6 +172,8 @@ enum Op {
     CmpJmp(Cc, V, Val, usize),
     /// Jump if the value is non-zero (`true`) or zero (`false`).
     TestJmp(V, bool, usize),
+    /// Branch on (a & b) without materializing the masked value.
+    MaskJmp(V, Val, bool, usize),
     Ret(Option<Val>),
     FNeg(V, V),
     IToF(V, V),
@@ -165,6 +181,8 @@ enum Op {
     FBin(FOp, V, Val, Val),
     // Only made by `opt.rs`:
     LoadX(Conv, V, Mem),
+    ArithMem(AOp, V, V, Mem),
+    CmpMemJmp(Conv, Mem, i32, bool, usize),
     StoreX(Conv, Mem, Val),
     /// Jump if the comparison's truth equals the flag.
     FCmpJmp(FOp, V, V, bool, usize),
@@ -314,25 +332,30 @@ fn asm_writes_memory(s: &str) -> bool {
 }
 
 fn asm_has_call(s: &str) -> bool {
-    s.lines().any(|line| line.trim_start().split_whitespace().next().is_some_and(|op| op.eq_ignore_ascii_case("call")))
+    s.lines().any(|line| line.split_whitespace().next().is_some_and(|op| op.eq_ignore_ascii_case("call")))
 }
 
 fn asm_memory_call_address(target: &str) -> bool {
     let Some(addr) = target.strip_prefix("qword ptr ").unwrap_or(target)
         .strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return false; };
     let addr: String = addr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    // A translated MOV reg,&Function is LEA reg,[rip + symbol]. Its
+    // address never depends on the caller's stack layout.
+    if let Some(label) = addr.strip_prefix("rip+") {
+        return !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    }
     let regs: Vec<&str> = REGS.iter().chain(SCRATCH.iter()).map(|names| names[0]).collect();
     regs.iter().copied().chain(["rbp"]).any(|base| {
         let Some(mut rest) = addr.strip_prefix(base) else { return false; };
-        if let Some(after_plus) = rest.strip_prefix('+') {
-            if let Some((_, after_index)) = regs.iter().filter_map(|reg| after_plus.strip_prefix(reg).map(|tail| (reg, tail)))
-                .find(|(_, tail)| tail.is_empty() || tail.starts_with('*') || tail.starts_with('+') || tail.starts_with('-')) {
-                rest = after_index;
-                if let Some(after_scale) = rest.strip_prefix('*') {
-                    let Some(scale) = after_scale.chars().next() else { return false; };
-                    if !['1', '2', '4', '8'].contains(&scale) { return false; }
-                    rest = &after_scale[1..];
-                }
+        if let Some(after_plus) = rest.strip_prefix('+')
+            && let Some(after_index) = regs.iter().filter_map(|reg| after_plus.strip_prefix(reg))
+                .find(|tail| tail.is_empty() || tail.starts_with(['*', '+', '-']))
+        {
+            rest = after_index;
+            if let Some(after_scale) = rest.strip_prefix('*') {
+                let Some(scale) = after_scale.chars().next() else { return false; };
+                if !['1', '2', '4', '8'].contains(&scale) { return false; }
+                rest = &after_scale[1..];
             }
         }
         rest.is_empty() || rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))
@@ -713,25 +736,40 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `v` may be a variable's own register, which a later assignment would change under it:
-    /// copy it when `later` contains one.
-    fn snap(&mut self, v: Val, later: &[&Expr]) -> Val {
-        match v {
-            Val::R(r) if r < self.nvars && later.iter().any(|e| self.writes_var(e)) => self.copy(v),
-            v => v,
+    /// Snapshot a register-backed variable only when a later expression
+    /// writes that same variable. Address-taken variables already load into temps.
+    fn snap<'e>(&mut self, v: Val, later: impl IntoIterator<Item = &'e Expr>) -> Val {
+        if let Val::R(r) = v
+            && r < self.nvars
+            && later.into_iter().any(|e| self.writes_var(e, r))
+        {
+            return self.copy(v);
         }
+        v
     }
 
-    fn writes_var(&self, e: &Expr) -> bool {
-        let mut w = false;
+    fn writes_var(&self, e: &Expr, r: V) -> bool {
+        let mut written = false;
         visit(e, &mut |x| {
-            if let Expr::Set { dest: Dest::Var { loc, .. }, .. } = x
-                && !matches!(loc, Loc::Global(_))
-            {
-                w = true;
+            if let Expr::Set { dest: Dest::Var { loc, .. }, .. } = x {
+                written |= match loc {
+                    Loc::Local(n) => *n == r as usize,
+                    Loc::Param(i) => self.f.slots + *i == r as usize,
+                    Loc::Global(_) => false,
+                };
             }
         });
-        w
+        written
+    }
+
+    /// Calls push right to left, with variadic arguments before fixed arguments.
+    fn call_args(&mut self, args: &[Expr], fixed_after: &[Expr]) -> Vec<Val> {
+        let mut values = Vec::with_capacity(args.len());
+        for i in (0..args.len()).rev() {
+            let v = self.expr(&args[i]);
+            values.push(self.snap(v, args[..i].iter().chain(fixed_after)));
+        }
+        values
     }
 
     /// The value narrowed by `conv`, as a new value unless it already is that.
@@ -781,7 +819,7 @@ impl<'a> Lower<'a> {
             Expr::FNeg(x) => { let a=self.expr(x); let a=self.reg(a); let t=self.tmp(); self.push(Op::FNeg(t,a)); Val::R(t) }
             Expr::IToF(x) => { let a=self.expr(x); let a=self.reg(a); let t=self.tmp(); self.push(Op::IToF(t,a)); Val::R(t) }
             Expr::FToI(x) => { let a=self.expr(x); let a=self.reg(a); let t=self.tmp(); self.push(Op::FToI(t,a)); Val::R(t) }
-            Expr::FBin(op,a,b) => { let av=self.expr(a); let av=self.snap(av,&[&**b]); let bv=self.expr(b); let av=self.reg(av); let bv=self.reg(bv); let t=self.tmp(); self.push(Op::FBin(*op,t,Val::R(av),Val::R(bv))); Val::R(t) }
+            Expr::FBin(op,a,b) => { let av=self.expr(a); let av=self.snap(av,[&**b]); let bv=self.expr(b); let av=self.reg(av); let bv=self.reg(bv); let t=self.tmp(); self.push(Op::FBin(*op,t,Val::R(av),Val::R(bv))); Val::R(t) }
             Expr::Var(Loc::Local(n)) if self.addressed.get(*n).copied().unwrap_or(false) => {
                 let t = self.tmp();
                 self.push(Op::LocalLoad(self.local_convs[*n], t, *n));
@@ -846,7 +884,7 @@ impl<'a> Lower<'a> {
             },
             Expr::Xor(l, r) => {
                 let lv = self.expr(l);
-                let lv = self.snap(lv, &[&**r]);
+                let lv = self.snap(lv, [&**r]);
                 let rv = self.expr(r);
                 let (lr, rr) = (self.reg(lv), self.reg(rv));
                 let (t1, t2, d) = (self.tmp(), self.tmp(), self.tmp());
@@ -866,10 +904,42 @@ impl<'a> Lower<'a> {
                 Val::R(d)
             }
             Expr::Bin(op, l, r) => {
+                // Fold before large literals are materialized in a register.
+                if let (Expr::Num(a), Expr::Num(b)) = (&**l, &**r)
+                    && let Some(n) = fold(*op, *a, *b)
+                {
+                    return self.imm(n);
+                }
                 let lv = self.expr(l);
-                let lv = self.snap(lv, &[&**r]);
+                let lv = self.snap(lv, [&**r]);
                 let rv = self.expr(r);
                 if *op == BinOp::Pow {
+                    if let Val::I(n) = rv {
+                        // Both operands have already been evaluated, even for x ` 0.
+                        if n <= 0 {
+                            return Val::I(1);
+                        }
+                        if let Val::I(base) = lv {
+                            return self.imm((base as i64).wrapping_pow(n as u32));
+                        }
+                        // Start at the leading one bit, then square and multiply.
+                        // Bound the expansion for large, dense exponents.
+                        let bits = n.ilog2();
+                        if bits + n.count_ones() - 1 <= 8 {
+                            let base = self.reg(lv);
+                            let mut result = base;
+                            for bit in (0..bits).rev() {
+                                let square = self.tmp();
+                                self.push(Op::Arith(AOp::Mul, square, result, Val::R(result)));
+                                result = square;
+                                if n & (1 << bit) != 0 {
+                                    result = self.tmp();
+                                    self.push(Op::Arith(AOp::Mul, result, square, Val::R(base)));
+                                }
+                            }
+                            return Val::R(result);
+                        }
+                    }
                     // Power repeatedly changes its operands. Copy variable registers first so
                     // the loop cannot change a local or parameter used by the source expression.
                     let base_v = self.copy(lv);
@@ -904,6 +974,17 @@ impl<'a> Lower<'a> {
                     (Val::I(_), Val::R(_), BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) => (rv, lv),
                     _ => (lv, rv),
                 };
+                // Both sides have run, including any calls and assignments.
+                match (*op, rv) {
+                    (BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::BitXor, Val::I(0))
+                    | (BinOp::Mul | BinOp::Div | BinOp::UDiv, Val::I(1))
+                    | (BinOp::BitAnd, Val::I(-1)) => return lv,
+                    (BinOp::Shl | BinOp::Shr | BinOp::UShr, Val::I(k)) if k & 63 == 0 => return lv,
+                    (BinOp::Mul | BinOp::BitAnd, Val::I(0))
+                    | (BinOp::Rem | BinOp::URem, Val::I(1)) => return Val::I(0),
+                    (BinOp::BitOr, Val::I(-1)) => return Val::I(-1),
+                    _ => {}
+                }
                 let a = self.reg(lv);
                 let t = self.tmp();
                 if op.is_compare() {
@@ -915,39 +996,29 @@ impl<'a> Lower<'a> {
             }
             Expr::Set { dest, value, old } => self.set(dest, value, old.as_deref(), true),
             Expr::Copy { dst, src, size } => {
-                let d=self.expr(dst); let d=self.snap(d,&[&**src]); let d=self.reg(d);
+                let d=self.expr(dst); let d=self.snap(d,[&**src]); let d=self.reg(d);
                 let s=self.expr(src); let s=self.reg(s); let t=self.tmp(); self.push(Op::MemCopy(t,d,s,*size)); Val::R(t)
             }
             Expr::Call { name, args, pops } => {
-                // Arguments are evaluated last first, as they are pushed.
-                let mut vals = Vec::new();
-                for i in (0..args.len()).rev() {
-                    let v = self.expr(&args[i]);
-                    let later: Vec<&Expr> = args[..i].iter().collect();
-                    vals.push(self.snap(v, &later));
-                }
+                let args = self.call_args(args, &[]);
                 let t = self.tmp();
-                self.push(Op::Call { d: Some(t), name: name.clone(), args: vals, pops: *pops });
+                self.push(Op::Call { d: Some(t), name: name.clone(), args, pops: *pops });
                 Val::R(t)
             }
-            Expr::CallVar { name,args,extra,pops } => {
-                let mut ex=Vec::new(); for i in (0..extra.len()).rev(){ let v=self.expr(&extra[i]); let later:Vec<&Expr>=extra[..i].iter().chain(args.iter()).collect(); ex.push(self.snap(v,&later)); }
-                let mut av=Vec::new(); for i in (0..args.len()).rev(){ let v=self.expr(&args[i]); av.push(self.snap(v,&args[..i].iter().collect::<Vec<_>>())); }
-                let t=self.tmp(); self.push(Op::CallVar{d:Some(t),name:name.clone(),args:av,extra:ex,pops:*pops}); Val::R(t)
+            Expr::CallVar { name, args, extra, pops } => {
+                let extra = self.call_args(extra, args);
+                let args = self.call_args(args, &[]);
+                let t = self.tmp();
+                self.push(Op::CallVar { d: Some(t), name: name.clone(), args, extra, pops: *pops });
+                Val::R(t)
             }
             Expr::CallPtr { target, args, extra } => {
                 let target = self.expr(target);
-                let later:Vec<&Expr>=args.iter().chain(extra.iter().flatten()).collect();
-                let target = self.snap(target, &later);
-                let mut ex=Vec::new();
-                if let Some(extra)=extra { for i in (0..extra.len()).rev(){let v=self.expr(&extra[i]);let later:Vec<&Expr>=extra[..i].iter().chain(args.iter()).collect();ex.push(self.snap(v,&later));} }
-                let mut vals = Vec::new();
-                for i in (0..args.len()).rev() {
-                    let v = self.expr(&args[i]);
-                    vals.push(self.snap(v, &args[..i].iter().collect::<Vec<_>>()));
-                }
+                let target = self.snap(target, args.iter().chain(extra.iter().flatten()));
+                let extra = extra.as_ref().map(|ex| self.call_args(ex, args));
+                let args = self.call_args(args, &[]);
                 let t = self.tmp();
-                self.push(Op::CallPtr { d: Some(t), target, args: vals, extra: ex.into() });
+                self.push(Op::CallPtr { d: Some(t), target, args, extra });
                 Val::R(t)
             }
             Expr::Seq(a, b) => {
@@ -1000,7 +1071,7 @@ impl<'a> Lower<'a> {
             }
             Dest::Mem { addr, conv } => {
                 let a = self.expr(addr);
-                let a = self.snap(a, &[value]);
+                let a = self.snap(a, [value]);
                 let a = self.reg(a);
                 let val = self.expr(value);
                 self.push(Op::Store(*conv, a, val));
@@ -1043,7 +1114,7 @@ impl<'a> Lower<'a> {
             }
             Expr::Bin(op, l, r) if op.is_compare() => {
                 let lv = self.expr(l);
-                let lv = self.snap(lv, &[&**r]);
+                let lv = self.snap(lv, [&**r]);
                 let rv = self.expr(r);
                 let a = self.reg(lv);
                 let cc = if when { cc_of(*op) } else { cc_of(*op).inv() };
@@ -1251,7 +1322,7 @@ impl<'a> Lower<'a> {
                 let mut vals = Vec::new();
                 for (k, e) in exprs.iter().enumerate() {
                     let v = self.expr(e);
-                    let v = self.snap(v, &exprs[k + 1..]);
+                    let v = self.snap(v, exprs[k + 1..].iter().copied());
                     vals.push(self.reg(v));
                 }
                 let mut vals = vals.into_iter();
@@ -1331,6 +1402,14 @@ fn fold(op: BinOp, a: i64, b: i64) -> Option<i64> {
         BinOp::Add => a.wrapping_add(b),
         BinOp::Sub => a.wrapping_sub(b),
         BinOp::Mul => a.wrapping_mul(b),
+        // Leave divide-by-zero and MIN / -1 for hardware to report.
+        BinOp::Div => a.checked_div(b)?,
+        BinOp::Rem => a.checked_rem(b)?,
+        BinOp::UDiv => (a as u64).checked_div(b as u64)? as i64,
+        BinOp::URem => (a as u64).checked_rem(b as u64)? as i64,
+        BinOp::Shl => a.wrapping_shl(b as u32),
+        BinOp::Shr => a.wrapping_shr(b as u32),
+        BinOp::UShr => (a as u64).wrapping_shr(b as u32) as i64,
         BinOp::BitAnd => a & b,
         BinOp::BitOr => a | b,
         BinOp::BitXor => a ^ b,
@@ -1340,7 +1419,11 @@ fn fold(op: BinOp, a: i64, b: i64) -> Option<i64> {
         BinOp::Le => (a <= b) as i64,
         BinOp::Gt => (a > b) as i64,
         BinOp::Ge => (a >= b) as i64,
-        _ => return None,
+        BinOp::ULt => ((a as u64) < b as u64) as i64,
+        BinOp::ULe => ((a as u64) <= b as u64) as i64,
+        BinOp::UGt => (a as u64 > b as u64) as i64,
+        BinOp::UGe => (a as u64 >= b as u64) as i64,
+        BinOp::Pow => return None,
     })
 }
 
@@ -1348,84 +1431,114 @@ fn fold(op: BinOp, a: i64, b: i64) -> Option<i64> {
 // Uses and definitions, dead code
 // ---------------------------------------------------------------------------------------------
 
-fn val_uses(v: &Val, out: &mut Vec<V>) {
+fn val_uses(v: &Val, out: &mut dyn FnMut(V)) {
     if let Val::R(r) = v {
-        out.push(*r);
+        out(*r);
     }
 }
 
-fn uses(op: &Op) -> Vec<V> {
-    let mut u = Vec::new();
+fn visit_uses(op: &Op, read: &mut dyn FnMut(V)) {
     match op {
-        Op::Imm(..) | Op::GLoad(..) | Op::GAddr(..) | Op::SymAddr(..) | Op::Str(..) | Op::FnAddr(..) | Op::LoadParam(..) | Op::LocalLoad(..) | Op::LocalAddr(..) | Op::ParamLoad(..) | Op::ParamAddr(..) | Op::ArgvPtr(..) => {}
-        Op::Label(_) | Op::Jmp(_) | Op::CallLabel(_) | Op::SubEntry(_) | Op::RawRet | Op::Asm(_)
-        | Op::TryEnter(_) | Op::TryExit | Op::TryCatch | Op::KTryEnter(..) | Op::KTryExit
-        | Op::UnwindTry(_) | Op::Throw => {}
-        Op::Mov(_, v) | Op::GStore(_, v) => val_uses(v, &mut u),
-        Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) => {
-            u.push(*a);
-            val_uses(b, &mut u);
+        Op::Imm(..)
+        | Op::GLoad(..)
+        | Op::GAddr(..)
+        | Op::SymAddr(..)
+        | Op::Str(..)
+        | Op::FnAddr(..)
+        | Op::LoadParam(..)
+        | Op::LocalLoad(..)
+        | Op::LocalAddr(..)
+        | Op::ParamLoad(..)
+        | Op::ParamAddr(..)
+        | Op::ArgvPtr(..) => {}
+        Op::Label(_)
+        | Op::Jmp(_)
+        | Op::CallLabel(_)
+        | Op::SubEntry(_)
+        | Op::RawRet
+        | Op::Asm(_)
+        | Op::TryEnter(_)
+        | Op::TryExit
+        | Op::TryCatch
+        | Op::KTryEnter(..)
+        | Op::KTryExit
+        | Op::UnwindTry(_)
+        | Op::Throw => {}
+        Op::Mov(_, v) | Op::GStore(_, v) => val_uses(v, read),
+        Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) | Op::MaskJmp(a, b, ..) => {
+            read(*a);
+            val_uses(b, read);
         }
-        Op::Neg(_, s) | Op::Ext(_, _, s) | Op::Load(_, _, s) | Op::TestJmp(s, ..) => u.push(*s),
+        Op::Neg(_, s) | Op::Ext(_, _, s) | Op::Load(_, _, s) | Op::TestJmp(s, ..) => read(*s),
         Op::Store(_, a, v) => {
-            u.push(*a);
-            val_uses(v, &mut u);
+            read(*a);
+            val_uses(v, read);
         }
-        Op::Call { args, .. } => args.iter().for_each(|a| val_uses(a, &mut u)),
-        Op::CallVar { args,extra,.. } => args.iter().chain(extra).for_each(|a|val_uses(a,&mut u)),
-        Op::CallPtr { target, args, extra, .. } => { val_uses(target, &mut u); args.iter().for_each(|a| val_uses(a, &mut u)); extra.iter().flatten().for_each(|a|val_uses(a,&mut u)); }
-        Op::LocalStore(_, _, v) => val_uses(v, &mut u),
-        Op::ParamStore(_, _, v) => val_uses(v, &mut u),
+        Op::Call { args, .. } => args.iter().for_each(|a| val_uses(a, read)),
+        Op::CallVar { args, extra, .. } => args.iter().chain(extra).for_each(|a| val_uses(a, read)),
+        Op::CallPtr { target, args, extra, .. } => {
+            val_uses(target, read);
+            args.iter().for_each(|a| val_uses(a, read));
+            extra.iter().flatten().for_each(|a| val_uses(a, read));
+        }
+        Op::LocalStore(_, _, v) => val_uses(v, read),
+        Op::ParamStore(_, _, v) => val_uses(v, read),
         Op::Print(ps) => {
             for p in ps {
-                if let PieceOp::Int(v, _) | PieceOp::Str(v, _) | PieceOp::Char(v, _) | PieceOp::Float(v,_,_) = p {
-                    u.push(*v);
+                if let PieceOp::Int(v, _) | PieceOp::Str(v, _) | PieceOp::Char(v, _) | PieceOp::Float(v, _, _) = p {
+                    read(*v);
                 }
             }
         }
-        Op::Ret(v) => v.iter().for_each(|a| val_uses(a, &mut u)),
-        Op::ExcStore(v)=>val_uses(v,&mut u),
-        Op::MemCopy(_,d,s,_)=>{u.push(*d);u.push(*s);}
-        Op::FNeg(_,a)|Op::IToF(_,a)|Op::FToI(_,a) => u.push(*a),
-        Op::FBin(_,_,a,b) => { val_uses(a,&mut u); val_uses(b,&mut u); }
-        Op::LoadX(_, _, m) => opt::mem_uses(m, &mut |v| u.push(v)),
-        Op::StoreX(_, m, v) => {
-            opt::mem_uses(m, &mut |v| u.push(v));
-            val_uses(v, &mut u);
+        Op::Ret(v) => v.iter().for_each(|a| val_uses(a, read)),
+        Op::ExcStore(v) => val_uses(v, read),
+        Op::MemCopy(_, d, s, _) => {
+            read(*d);
+            read(*s);
         }
-        Op::FCmpJmp(_, a, b, ..) => u.extend([*a, *b]),
+        Op::FNeg(_, a) | Op::IToF(_, a) | Op::FToI(_, a) => read(*a),
+        Op::FBin(_, _, a, b) => {
+            val_uses(a, read);
+            val_uses(b, read);
+        }
+        Op::ArithMem(_, _, a, m) => {
+            read(*a);
+            opt::mem_uses(m, read);
+        }
+        Op::LoadX(_, _, m) | Op::CmpMemJmp(_, m, ..) => opt::mem_uses(m, read),
+        Op::StoreX(_, m, v) => {
+            opt::mem_uses(m, read);
+            val_uses(v, read);
+        }
+        Op::FCmpJmp(_, a, b, ..) => {
+            read(*a);
+            read(*b);
+        }
     }
-    u
+}
+
+// Match either &Op or &mut Op so retargeting and liveness agree on the destination.
+macro_rules! destination {
+    ($op:expr) => {
+        match $op {
+            Op::Imm(d, _) | Op::Mov(d, _) | Op::Arith(_, d, ..) | Op::ArithMem(_, d, ..) | Op::Neg(d, _)
+            | Op::SetCc(_, d, ..) | Op::Ext(_, d, _) | Op::Load(_, d, _) | Op::LoadX(_, d, _)
+            | Op::GLoad(d, _) | Op::GAddr(d, _) | Op::SymAddr(d, _) | Op::Str(d, _) | Op::FnAddr(d, _)
+            | Op::LoadParam(d, _) | Op::ArgvPtr(d, _) | Op::MemCopy(d, ..)
+            | Op::ParamLoad(_, d, _) | Op::ParamAddr(d, _) | Op::LocalLoad(_, d, _) | Op::LocalAddr(d, _)
+            | Op::FNeg(d, _) | Op::IToF(d, _) | Op::FToI(d, _) | Op::FBin(_, d, ..)
+            | Op::Call { d: Some(d), .. } | Op::CallPtr { d: Some(d), .. } | Op::CallVar { d: Some(d), .. } => Some(d),
+            _ => None,
+        }
+    };
 }
 
 fn def_mut(op: &mut Op) -> Option<&mut V> {
-    match op {
-        Op::Imm(d, _)
-        | Op::Mov(d, _)
-        | Op::Arith(_, d, _, _)
-        | Op::Neg(d, _)
-        | Op::SetCc(_, d, _, _)
-        | Op::Ext(_, d, _)
-        | Op::Load(_, d, _)
-        | Op::LoadX(_, d, _)
-        | Op::GLoad(d, _)
-        | Op::GAddr(d, _)
-        | Op::SymAddr(d, _)
-        | Op::Str(d, _)
-        | Op::FnAddr(d, _)
-        | Op::LoadParam(d, _) | Op::ArgvPtr(d,_) => Some(d),
-        Op::MemCopy(d,_,_,_)=>Some(d),
-        Op::ParamLoad(_,d,_)|Op::ParamAddr(d,_)=>Some(d),
-        Op::FNeg(d,_)|Op::IToF(d,_)|Op::FToI(d,_)|Op::FBin(_,d,_,_) => Some(d),
-        Op::LocalLoad(_, d, _) | Op::LocalAddr(d, _) => Some(d),
-        Op::Call { d, .. } | Op::CallPtr { d, .. } | Op::CallVar { d, .. } => d.as_mut(),
-        _ => None,
-    }
+    destination!(op)
 }
 
 fn def(op: &Op) -> Option<V> {
-    let mut o = op.clone();
-    def_mut(&mut o).map(|d| *d)
+    destination!(op).copied()
 }
 
 /// Drops operations whose result nothing reads (and the result of a call nobody uses).
@@ -1433,9 +1546,7 @@ fn dce(ops: &mut Vec<Op>, nv: usize) {
     loop {
         let mut cnt = vec![0u32; nv];
         for o in ops.iter() {
-            for u in uses(o) {
-                cnt[u as usize] += 1;
-            }
+            visit_uses(o, &mut |u| cnt[u as usize] += 1);
         }
         let mut changed = false;
         ops.retain_mut(|o| {
@@ -1524,7 +1635,7 @@ struct Alloc {
 fn result_after_operands(o: &Op) -> bool {
     matches!(
         o,
-        Op::Mov(..) | Op::Arith(..) | Op::Neg(..) | Op::SetCc(..) | Op::Ext(..) | Op::Load(..) | Op::LoadX(..)
+        Op::Mov(..) | Op::Arith(..) | Op::ArithMem(..) | Op::Neg(..) | Op::SetCc(..) | Op::Ext(..) | Op::Load(..) | Op::LoadX(..)
             | Op::FNeg(..) | Op::IToF(..) | Op::FToI(..) | Op::FBin(..)
     )
 }
@@ -1539,26 +1650,40 @@ fn set(s: &mut [u64], i: usize) {
 /// Basic blocks, by the index of their first op, and the registers live at both ends of each.
 struct Flow {
     starts: Vec<usize>,
-    live_in: Vec<Vec<u64>>,
-    live_out: Vec<Vec<u64>>,
+    words: usize,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
+    /// For large functions, bit positions only for values read before
+    /// definition in at least one block. Otherwise bit v denotes register v.
+    registers: Option<Vec<usize>>,
 }
 
 impl Flow {
     fn end_of(&self, b: usize, n: usize) -> usize {
         self.starts.get(b + 1).copied().unwrap_or(n)
     }
+
+    fn for_live(&self, sets: &[u64], b: usize, mut visit: impl FnMut(usize)) {
+        for (w, &word) in sets[b * self.words..(b + 1) * self.words].iter().enumerate() {
+            let mut left = word;
+            while left != 0 {
+                let i = w * 64 + left.trailing_zeros() as usize;
+                visit(self.registers.as_ref().map_or(i, |regs| regs[i]));
+                left &= left - 1;
+            }
+        }
+    }
 }
 
 fn liveness(ops: &[Op], nv: usize) -> Flow {
     let n = ops.len();
-    let nw = nv.div_ceil(64).max(1);
     // Basic blocks.
     let mut leader = vec![false; n + 1];
     leader[0] = true;
     for (i, o) in ops.iter().enumerate() {
         match o {
             Op::Label(_) | Op::SubEntry(_) => leader[i] = true,
-            Op::Jmp(_) | Op::CmpJmp(..) | Op::TestJmp(..) | Op::FCmpJmp(..) | Op::Ret(_) => leader[i + 1] = true,
+            Op::Jmp(_) | Op::CmpJmp(..) | Op::MaskJmp(..) | Op::CmpMemJmp(..) | Op::TestJmp(..) | Op::FCmpJmp(..) | Op::Ret(_) => leader[i + 1] = true,
             _ => {}
         }
     }
@@ -1584,62 +1709,129 @@ fn liveness(ops: &[Op], nv: usize) -> Flow {
     let call_blocks: Vec<usize> = (0..nb)
         .filter(|&b| ops[starts[b]..end_of(b)].iter().any(|o| matches!(o, Op::CallLabel(_))))
         .collect();
+    // A `try` body can be left for its handler at any call or `throw`, which are not ends of blocks:
+    // what the handler reads is live throughout the blocks of the body. TempleOS's own handlers
+    // return to where the body ends.
+    let mut handlers: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut resumes: Vec<usize> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    for b in 0..nb {
+        handlers[b].extend(&active);
+        for o in &ops[starts[b]..end_of(b)] {
+            match o {
+                Op::TryEnter(catch) | Op::KTryEnter(catch, _) => {
+                    active.push(by_label[catch]);
+                    handlers[b].push(by_label[catch]);
+                    if let Op::KTryEnter(_, untry) = o {
+                        resumes.push(by_label[untry]);
+                    }
+                }
+                Op::TryExit | Op::KTryExit => {
+                    active.pop();
+                }
+                _ => {}
+            }
+        }
+    }
     let succ: Vec<Vec<usize>> = (0..nb)
         .map(|b| {
             let next = (b + 1 < nb).then_some(b + 1);
             let mut out: Vec<usize> = match &ops[end_of(b) - 1] {
                 Op::Jmp(l) => vec![by_label[l]],
-                Op::CmpJmp(.., l) | Op::TestJmp(_, _, l) | Op::FCmpJmp(.., l) => [Some(by_label[l]), next].into_iter().flatten().collect(),
+                Op::CmpJmp(.., l) | Op::MaskJmp(.., l) | Op::CmpMemJmp(.., l) | Op::TestJmp(_, _, l) | Op::FCmpJmp(.., l) => [Some(by_label[l]), next].into_iter().flatten().collect(),
                 Op::Ret(_) => vec![],
                 _ => next.into_iter().collect(),
             };
             for o in &ops[starts[b]..end_of(b)] {
                 match o {
                     Op::CallLabel(l) => out.extend(sub_entry.get(l)),
-                    Op::RawRet => out.extend(&call_blocks),
+                    Op::RawRet => out.extend(call_blocks.iter().chain(&resumes)),
                     _ => {}
                 }
             }
             out
         })
         .collect();
-    let mut gen_ = vec![vec![0u64; nw]; nb];
-    let mut kill = vec![vec![0u64; nw]; nb];
-    for b in 0..nb {
-        for o in &ops[starts[b]..end_of(b)] {
-            for u in uses(o) {
-                if !bit(&kill[b], u as usize) {
-                    set(&mut gen_[b], u as usize);
+    // A temporary defined before every read in its block cannot be live
+    // across an edge. Avoid a blocks × temporaries matrix for large functions.
+    let mut slots = Vec::new();
+    let mut registers = None;
+    if nv > 64 && nb > 8 {
+        slots.resize(nv, usize::MAX);
+        let mut regs = Vec::new();
+        let mut defined = vec![usize::MAX; nv];
+        for b in 0..nb {
+            for o in &ops[starts[b]..end_of(b)] {
+                visit_uses(o, &mut |v| {
+                    let i = v as usize;
+                    if defined[i] != b && slots[i] == usize::MAX {
+                        slots[i] = regs.len();
+                        regs.push(i);
+                    }
+                });
+                if let Some(d) = def(o) {
+                    defined[d as usize] = b;
                 }
             }
-            if let Some(d) = def(o) {
-                set(&mut kill[b], d as usize);
+        }
+        registers = Some(regs);
+    }
+    let count = registers.as_ref().map_or(nv, Vec::len);
+    let nw = count.div_ceil(64);
+    let slot = |v: V| slots.get(v as usize).copied().unwrap_or(v as usize);
+    let mut gen_ = vec![0u64; nw * nb];
+    let mut kill = vec![0u64; nw * nb];
+    for b in 0..nb {
+        let row = b * nw..(b + 1) * nw;
+        let gen_row = &mut gen_[row.clone()];
+        let kill_row = &mut kill[row];
+        for o in &ops[starts[b]..end_of(b)] {
+            visit_uses(o, &mut |u| {
+                let i = slot(u);
+                if i < count && !bit(kill_row, i) {
+                    set(gen_row, i);
+                }
+            });
+            if let Some(d) = def(o)
+                && slot(d) < count
+            {
+                set(kill_row, slot(d));
             }
         }
     }
-    let mut live_in = vec![vec![0u64; nw]; nb];
-    let mut live_out = vec![vec![0u64; nw]; nb];
+    let mut live_in = vec![0u64; nw * nb];
+    let mut live_out = vec![0u64; nw * nb];
     loop {
         let mut changed = false;
         for b in (0..nb).rev() {
-            let mut out = vec![0u64; nw];
+            // Starting from empty sets, liveness only grows. Accumulate successor
+            // bits in place. Only live-in changes can affect a predecessor.
+            let out = &mut live_out[b * nw..(b + 1) * nw];
             for &s in &succ[b] {
-                for w in 0..nw {
-                    out[w] |= live_in[s][w];
+                for (word, input) in out.iter_mut().zip(&live_in[s * nw..(s + 1) * nw]) {
+                    *word |= input;
                 }
             }
-            let inn: Vec<u64> = (0..nw).map(|w| gen_[b][w] | (out[w] & !kill[b][w])).collect();
-            if out != live_out[b] || inn != live_in[b] {
-                changed = true;
-                live_out[b] = out;
-                live_in[b] = inn;
+            for (w, &word) in out.iter().enumerate() {
+                let i = b * nw + w;
+                let input = live_in[i] | gen_[i] | (word & !kill[i]);
+                changed |= input != live_in[i];
+                live_in[i] = input;
+            }
+            for &h in &handlers[b] {
+                for w in 0..nw {
+                    let read = live_in[h * nw + w];
+                    changed |= read & !live_in[b * nw + w] != 0;
+                    live_in[b * nw + w] |= read;
+                    live_out[b * nw + w] |= read;
+                }
             }
         }
         if !changed {
             break;
         }
     }
-    Flow { starts, live_in, live_out }
+    Flow { starts, words: nw, live_in, live_out, registers }
 }
 
 fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
@@ -1650,7 +1842,11 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
     let mut cost = vec![0u64; nv];
     for (o, depth) in ops.iter().zip(opt::depths(ops)) {
         let c = 1 << (3 * depth.min(8));
-        uses(o).into_iter().chain(def(o)).for_each(|v| cost[v as usize] += c);
+        let mut charge = |v: V| cost[v as usize] += c;
+        visit_uses(o, &mut charge);
+        if let Some(d) = def(o) {
+            charge(d);
+        }
     }
     // One interval per register: from its first mention or block it is live into, to its last.
     let mut span: Vec<Option<(usize, usize)>> = vec![None; nv];
@@ -1661,20 +1857,11 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
         });
     };
     for b in 0..flow.starts.len() {
-        for (live, at) in [(&flow.live_in[b], flow.starts[b]), (&flow.live_out[b], flow.end_of(b, n) - 1)] {
-            for (w, &word) in live.iter().enumerate() {
-                let mut left = word;
-                while left != 0 {
-                    touch(w * 64 + left.trailing_zeros() as usize, at);
-                    left &= left - 1;
-                }
-            }
-        }
+        flow.for_live(&flow.live_in, b, |v| touch(v, flow.starts[b]));
+        flow.for_live(&flow.live_out, b, |v| touch(v, flow.end_of(b, n) - 1));
     }
     for (i, o) in ops.iter().enumerate() {
-        for u in uses(o) {
-            touch(u as usize, i);
-        }
+        visit_uses(o, &mut |u| touch(u as usize, i));
         if let Some(d) = def(o) {
             touch(d as usize, i);
         }
@@ -1748,7 +1935,11 @@ fn alloc(ops: &[Op], nv: usize, force_stack: bool) -> Alloc {
             false
         });
         // The first operand's is best: then nothing needs to be moved.
-        let first = uses(&ops[start]).first().and_then(|u| handed.iter().find(|h| h.0 == *u)).map(|h| h.1);
+        let mut operand = None;
+        if !handed.is_empty() {
+            visit_uses(&ops[start], &mut |u| { operand.get_or_insert(u); });
+        }
+        let first = operand.and_then(|u| handed.iter().find(|h| h.0 == u)).map(|h| h.1);
         if in_xmm(v, (start, end)) {
             let hint = first.and_then(|p| if let Place::Xmm(x) = p { Some(x) } else { None });
             if let Some(x) = hint.or_else(|| (0..XMMS).find(|&x| free_xmm[x])) {
@@ -1849,12 +2040,20 @@ fn magic(d: i64) -> (i64, u32) {
     (m as u64 as i64, p - 64)
 }
 
-/// The low 64 bits of the 65-bit multiplier for unsigned division by `d`, and its shift:
-/// `h = high(m * x); x / d = (((x - h) >> 1) + h) >> (shift - 1)`.
-fn unsigned_magic(d: u64) -> (u64, u32) {
-    let s = 64 - (d - 1).leading_zeros();
-    let m = (((1u128 << s) - d as u128) << 64) / d as u128 + 1;
-    (m as u64, s)
+/// Multiplier and shift for a non-power-of-two unsigned divisor (2 < d < 2^31).
+/// Rounding 2^(64+s)/d up is exact for every u64 dividend if the excess
+/// m*d - 2^(64+s) is at most 2^s. Otherwise one more bit always suffices.
+fn unsigned_magic(d: u64) -> (u128, u32) {
+    let mut s = d.ilog2();
+    let scale = 1u128 << (64 + s);
+    let d = d as u128;
+    let mut m = scale.div_ceil(d);
+    if m * d - scale > 1 << s {
+        s += 1;
+        m = (scale * 2).div_ceil(d);
+    }
+    let trim = m.trailing_zeros().min(s);
+    (m >> trim, s - trim)
 }
 
 struct Em<'a> {
@@ -1863,6 +2062,9 @@ struct Em<'a> {
     out: String,
     uid: usize,
     spill_base: usize,
+    frameless: bool,
+    /// The preceding instruction left ZF equal to (register == 0).
+    zero_flag: Option<V>,
     try_depth: usize,
     kexc: bool,
 }
@@ -1875,6 +2077,13 @@ impl Em<'_> {
         if self.try_depth == 0 || self.kexc { return; }
         for (off, reg) in [(32, "rsi"), (40, "rdi"), (48, "r10"), (56, "r11"), (64, "r12")] {
             self.line(&format!("mov qword ptr [rsp + {off}], {reg}"));
+        }
+    }
+    fn param(&self, k: usize) -> String {
+        if self.frameless {
+            format!("[rsp + {}]", 8 + 8 * k)
+        } else {
+            format!("[rbp + {}]", 16 + 8 * k)
         }
     }
     fn slot(k: usize) -> String {
@@ -2052,7 +2261,10 @@ impl Em<'_> {
         format!(".Li{}_{l}", self.uid)
     }
 
-    fn cmp(&mut self, a: V, b: Val) {
+    fn cmp(&mut self, cc: Cc, a: V, b: Val, zf: Option<V>) {
+        if zf == Some(a) && b == Val::I(0) && matches!(cc, Cc::E | Cc::Ne) {
+            return;
+        }
         let b_stack = matches!(b, Val::R(r) if !self.is_reg(r));
         let ao = if !self.is_reg(a) && b_stack { self.in_reg(a, "rax") } else { self.o(a) };
         match b {
@@ -2116,11 +2328,23 @@ impl Em<'_> {
                 let (m, s) = unsigned_magic(n as u64);
                 self.line(&format!("mov rax, {}", m as i64));
                 self.line(&format!("mul {ao}"));
-                self.line(&format!("mov rax, {ao}"));
-                self.line("sub rax, rdx");
-                self.line("shr rax, 1");
-                self.line("add rax, rdx");
-                self.line(&format!("shr rax, {}", s - 1));
+                if m <= u64::MAX as u128 {
+                    if s != 0 {
+                        self.line(&format!("shr rdx, {s}"));
+                    }
+                    if op == AOp::UDiv {
+                        return "rdx";
+                    }
+                    self.line("mov rax, rdx");
+                } else {
+                    // The implicit 65th bit adds the dividend to the high product.
+                    // Average without overflow, consuming one bit of the shift.
+                    self.line(&format!("mov rax, {ao}"));
+                    self.line("sub rax, rdx");
+                    self.line("shr rax, 1");
+                    self.line("add rax, rdx");
+                    self.line(&format!("shr rax, {}", s - 1));
+                }
             }
         }
         if matches!(op, AOp::Div | AOp::UDiv) {
@@ -2134,6 +2358,16 @@ impl Em<'_> {
 
     fn arith(&mut self, op: AOp, d: V, a: V, b: Val) {
         match op {
+            // Leave -1 to IDIV: MIN / -1 must still raise a divide exception.
+            // A negative divisor changes only the quotient's sign.
+            AOp::Div | AOp::Rem if matches!(b, Val::I(..=-2)) => {
+                let Val::I(n) = b else { unreachable!() };
+                let res = self.div_const(op, a, -(n as i64));
+                if op == AOp::Div {
+                    self.line("neg rax");
+                }
+                self.mov_to(d, res);
+            }
             AOp::Div | AOp::Rem | AOp::UDiv | AOp::URem if matches!(b, Val::I(n) if n >= 2) => {
                 let Val::I(n) = b else { unreachable!() };
                 let res = self.div_const(op, a, n as i64);
@@ -2176,17 +2410,14 @@ impl Em<'_> {
                     self.line(&format!("mov {rd}, {ao}"));
                 }
                 self.line(&format!("{mn} {rd}, {count}"));
+                // Shifting by a multiple of 64 leaves the flags unchanged.
+                if matches!(b, Val::I(n) if n & 63 != 0) {
+                    self.zero_flag = Some(d);
+                }
                 self.fin(d, &rd);
             }
             _ => {
-                let mn = match op {
-                    AOp::Add => "add",
-                    AOp::Sub => "sub",
-                    AOp::Mul => "imul",
-                    AOp::And => "and",
-                    AOp::Or => "or",
-                    _ => "xor",
-                };
+                let mn = op.mnemonic();
                 let rd = self.def_reg(d);
                 let mut ao = self.o(a);
                 let mut bo = self.vo(b);
@@ -2222,6 +2453,7 @@ impl Em<'_> {
                     if matches!(op, AOp::Sub) {
                         self.line(&format!("neg {rd}"));
                         self.line(&format!("add {rd}, {ao}"));
+                        self.zero_flag = Some(d);
                         self.fin(d, &rd);
                         return;
                     } else {
@@ -2232,12 +2464,17 @@ impl Em<'_> {
                     self.line(&format!("mov {rd}, {ao}"));
                 }
                 self.line(&format!("{mn} {rd}, {bo}"));
+                if op != AOp::Mul {
+                    self.zero_flag = Some(d);
+                }
                 self.fin(d, &rd);
             }
         }
     }
 
     fn op(&mut self, i: usize, ops: &[Op], strs: &mut dyn FnMut(&[u8]) -> String) {
+        // Consume once, including at labels where other control paths can join.
+        let zf = self.zero_flag.take();
         match &ops[i] {
             Op::Imm(d, n) => self.imm(*d, *n),
             Op::Mov(d, Val::I(n)) => self.imm(*d, *n as i64),
@@ -2262,6 +2499,31 @@ impl Em<'_> {
                 }
             }
             Op::Arith(op, d, a, b) => self.arith(*op, *d, *a, *b),
+            Op::ArithMem(op, d, a, m) => {
+                // The allocator can hand the destination a dying address register.
+                // Keep it intact until the load. mem() reserves RAX and RDX.
+                let at = self.mem(m);
+                let mut rd = self.o(*d);
+                let mut overlap = false;
+                opt::mem_uses(m, &mut |v| overlap |= self.place[v as usize] == self.place[*d as usize]);
+                if overlap || !self.is_reg(*d) {
+                    rd = "rcx".into();
+                }
+                let src = self.o(*a);
+                if rd != src {
+                    self.line(&format!("mov {rd}, {src}"));
+                }
+                self.line(&format!("{} {rd}, qword ptr {at}", op.mnemonic()));
+                if *op != AOp::Mul {
+                    self.zero_flag = Some(*d);
+                }
+                self.mov_to(*d, &rd);
+            }
+            Op::CmpMemJmp(conv, m, n, nz, l) => {
+                let at = self.mem(m);
+                self.line(&format!("cmp {} {at}, {n}", ptr(conv.size())));
+                self.line(&format!("j{} {}", if *nz { "ne" } else { "e" }, self.label(*l)));
+            }
             Op::Neg(d, s) => {
                 let rd = self.def_reg(*d);
                 let so = self.o(*s);
@@ -2269,10 +2531,11 @@ impl Em<'_> {
                     self.line(&format!("mov {rd}, {so}"));
                 }
                 self.line(&format!("neg {rd}"));
+                self.zero_flag = Some(*d);
                 self.fin(*d, &rd);
             }
             Op::SetCc(cc, d, a, b) => {
-                self.cmp(*a, *b);
+                self.cmp(*cc, *a, *b, zf);
                 let rd = self.def_reg(*d);
                 self.line(&format!("set{} al", cc.name()));
                 self.line(&format!("movzx {}, al", sub(&rd, 4)));
@@ -2337,7 +2600,7 @@ impl Em<'_> {
                 self.fin(*d, &rd);
             }
             Op::LoadParam(d, k) => {
-                self.load(Conv::I64, *d, &format!("[rbp + {}]", 16 + 8 * k));
+                self.load(Conv::I64, *d, &self.param(*k));
             }
             Op::LocalLoad(c, d, n) => self.load(*c, *d, &Self::slot(*n)),
             Op::LocalStore(c, n, v) => {
@@ -2353,13 +2616,16 @@ impl Em<'_> {
                 let rd=self.def_reg(*d); let addr=Self::slot(*n);
                 self.line(&format!("lea {rd}, {addr}")); self.fin(*d,&rd);
             }
-            Op::ParamLoad(c, d, n) => self.load(*c, *d, &format!("[rbp + {}]", 16 + 8 * n)),
+            Op::ParamLoad(c, d, n) => self.load(*c, *d, &self.param(*n)),
             Op::ParamStore(c,n,v) => {
-                let addr=format!("[rbp + {}]",16+8*n);
+                let addr = self.param(*n);
                 match v { Val::I(k) if c.size()!=8=>self.line(&format!("mov {} {addr}, {k}",ptr(c.size()))),Val::I(k) if fits(*k as i64)=>self.line(&format!("mov qword ptr {addr}, {k}")),Val::I(k)=>{self.line(&format!("mov rax, {k}"));self.line(&format!("mov qword ptr {addr}, rax"));},Val::R(r)=>{let ro=self.in_reg(*r,"rax");self.line(&format!("mov {} {addr}, {}",ptr(c.size()),sub(&ro,c.size())));}}
             }
-            Op::ParamAddr(d,n) => { let rd=self.def_reg(*d); self.line(&format!("lea {rd}, [rbp + {}]",16+8*n)); self.fin(*d,&rd); }
-            Op::ArgvPtr(d,fixed) => { let rd=self.def_reg(*d); self.line(&format!("lea {rd}, [rbp + {}]",16+8*fixed)); self.fin(*d,&rd); }
+            Op::ParamAddr(d, n) | Op::ArgvPtr(d, n) => {
+                let rd = self.def_reg(*d);
+                self.line(&format!("lea {rd}, {}", self.param(*n)));
+                self.fin(*d, &rd);
+            }
             Op::Call { d, name, args, pops } => {
                 self.snapshot_try_regs();
                 for a in args {
@@ -2549,18 +2815,27 @@ impl Em<'_> {
                 self.line(&format!("jmp {s}"));
             }
             Op::CmpJmp(cc, a, b, l) => {
-                self.cmp(*a, *b);
+                self.cmp(*cc, *a, *b, zf);
                 let s = self.label(*l);
                 self.line(&format!("j{} {s}", cc.name()));
             }
+            Op::MaskJmp(a, b, nz, l) => {
+                // TEST requires a register or immediate on the right. A negative
+                // immediate must sign-extend to include bits 32 through 63.
+                let (left, right) = match *b {
+                    Val::I(n) => {
+                        let size = match n { 0..=255 => 1, 256.. => 4, _ => 8 };
+                        (self.sized(*a, size), n.to_string())
+                    }
+                    Val::R(r) if self.is_reg(*a) => (self.o(r), self.o(*a)),
+                    Val::R(r) => (self.o(*a), self.in_reg(r, "rax")),
+                };
+                self.line(&format!("test {left}, {right}"));
+                let s = self.label(*l);
+                self.line(&format!("j{} {s}", if *nz { "nz" } else { "z" }));
+            }
             Op::TestJmp(v, nz, l) => {
-                if self.is_reg(*v) {
-                    let o = self.o(*v);
-                    self.line(&format!("test {o}, {o}"));
-                } else {
-                    let o = self.o(*v);
-                    self.line(&format!("cmp {o}, 0"));
-                }
+                self.cmp(Cc::E, *v, Val::I(0), zf);
                 let s = self.label(*l);
                 self.line(&format!("j{} {s}", if *nz { "nz" } else { "z" }));
             }
@@ -2748,7 +3023,8 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
         return None;
     }
     let (mut ops, mut nv, local_space) = lower(f, registrations, kexc)?;
-    if opt::plain(&ops) {
+    let plain = opt::plain(&ops);
+    if plain {
         opt::optimize(&mut ops, &mut nv, f.slots + f.params);
     }
     // TempleOS restores the registers saved at SysTry entry before running a catch block.
@@ -2759,11 +3035,23 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
     if std::env::var_os("HCC_IR").is_some() {
         dump(f, &ops, &a);
     }
-    let mut em = Em { place: &a.place, span: &a.span, out: String::new(), uid, spill_base: local_space, try_depth: 0, kexc };
+    // Register-only locals and parameters need no home slots. Keep the original
+    // layout for inline assembly, exception frames and addressable locals.
+    let compact = plain && !kexc && !ops.iter().any(|o| matches!(o, Op::LocalLoad(..) | Op::LocalStore(..) | Op::LocalAddr(..)));
+    let local_space = if compact { 0 } else { local_space };
     let frame = ((a.nspill + a.saved.len() + local_space) * 8 + 15) & !15;
+    // A leaf with no frame storage can address its arguments directly from RSP.
+    let frameless = compact && frame == 0
+        && !ops.iter().any(|o| matches!(o, Op::Call { .. } | Op::CallPtr { .. } | Op::CallVar { .. } | Op::Print(_)));
+    let mut em = Em {
+        place: &a.place, span: &a.span, out: String::new(), uid,
+        spill_base: local_space, frameless, zero_flag: None, try_depth: 0, kexc,
+    };
     writeln!(em.out, "hcf_{}:", f.name).unwrap();
-    em.line("push rbp");
-    em.line("mov rbp, rsp");
+    if !frameless {
+        em.line("push rbp");
+        em.line("mov rbp, rsp");
+    }
     if frame > 0 {
         em.line(&format!("sub rsp, {frame}"));
     }
@@ -2771,8 +3059,8 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
         em.line(&format!("mov [rbp - {}], {}", 8 * (local_space + a.nspill + k + 1), REGS[r][0]));
     }
     let tops = opt::aligned_tops(&ops);
-    for i in 0..ops.len() {
-        if tops[i] {
+    for (i, aligned) in tops.into_iter().enumerate() {
+        if aligned {
             em.line(".balign 32");
         }
         em.op(i, &ops, strs);
@@ -2781,7 +3069,9 @@ pub(crate) fn compile_with_registrations(f: &Func, uid: usize, strs: &mut dyn Fn
     for (k, &r) in a.saved.iter().enumerate() {
         em.line(&format!("mov {}, [rbp - {}]", REGS[r][0], 8 * (local_space + a.nspill + k + 1)));
     }
-    em.line("leave");
+    if !frameless {
+        em.line("leave");
+    }
     if f.pops && f.variadic {
         let fixed=f.params-2;
         em.line("pop rcx");
@@ -2808,7 +3098,7 @@ fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Ve
     fn scan_stmts(ss: &[Stmt], addressed: &mut [bool], param_base: usize, f: &Func) {
         for s in ss {
             match s {
-                Stmt::Decl { init, .. } => if let Some(e) = init { scan_expr(e, addressed,param_base); },
+                Stmt::Decl { init: Some(e), .. } => scan_expr(e, addressed, param_base),
                 Stmt::If { cond, then, els } => { scan_expr(cond, addressed,param_base); scan_stmts(then, addressed,param_base, f); if let Some(e)=els { scan_stmts(e,addressed,param_base, f); } }
                 Stmt::While { cond, body, step } => { scan_expr(cond,addressed,param_base); scan_stmts(body,addressed,param_base, f); scan_stmts(step,addressed,param_base, f); }
                 Stmt::DoWhile { body, cond } => { scan_stmts(body,addressed,param_base, f); scan_expr(cond,addressed,param_base); }
@@ -2893,13 +3183,11 @@ fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Ve
     // Parameters are read from the caller's slots once, on entry.
     let mut ops = Vec::new();
     for i in 0..f.params {
-        if l.params_used[i] {
-            if !l.addressed[f.slots+i] {
-                let v = (f.slots + i) as V;
-                ops.push(Op::LoadParam(v, i));
-                if f.param_convs[i] != Conv::I64 {
-                    ops.push(Op::Ext(f.param_convs[i], v, v));
-                }
+        if l.params_used[i] && !l.addressed[f.slots + i] {
+            let v = (f.slots + i) as V;
+            ops.push(Op::LoadParam(v, i));
+            if f.param_convs[i] != Conv::I64 {
+                ops.push(Op::Ext(f.param_convs[i], v, v));
             }
         }
     }
@@ -2915,7 +3203,11 @@ fn lower(f: &Func, registrations: &[RegistrationCall], kexc: bool) -> Option<(Ve
             ops.push(Op::ArgvPtr(0, f.params - 1));
         }
     }
-    ops.append(&mut l.ops);
+    if ops.is_empty() {
+        ops = l.ops;
+    } else {
+        ops.extend(l.ops);
+    }
     let nv = l.nv as usize;
     dce(&mut ops, nv);
     Some((ops, nv, l.addressed.len()))
@@ -2952,6 +3244,64 @@ mod tests {
         assert_eq!(asm_memory_effect("FADD", "U64 [RAX]"), Some(false));
         assert_eq!(asm_memory_effect("BT", "U64 [RAX],3"), Some(false));
         assert_eq!(asm_memory_effect("UNKNOWN", "U64 [RAX]"), None);
+    }
+
+    #[test]
+    fn large_flow_tracks_only_values_that_can_cross_edges() {
+        // More than one word of live registers with holes between them.
+        let mut ops = Vec::new();
+        for b in 0..10 {
+            ops.push(Op::Label(b));
+            for i in 0..70 {
+                let v = 2 * i;
+                if b == 0 {
+                    ops.push(Op::Imm(v, 42));
+                }
+                ops.push(Op::Imm(v + 1, 1));
+                ops.push(Op::Arith(AOp::Add, v, v, Val::R(v + 1)));
+            }
+        }
+        ops.push(Op::TestJmp(0, true, 1));
+        ops.push(Op::Ret(Some(Val::R(8))));
+        let flow = liveness(&ops, 140);
+        assert_eq!(flow.words, 2);
+        let mut live = Vec::new();
+        flow.for_live(&flow.live_out, 9, |v| live.push(v));
+        live.sort_unstable();
+        assert_eq!(live, (0..140).step_by(2).collect::<Vec<_>>());
+        flow.for_live(&flow.live_in, 0, |_| panic!("all values initialized at entry"));
+    }
+
+    #[test]
+    fn unsigned_division_multipliers_cover_quotient_boundaries() {
+        let mut seed = 42u64;
+        for d in (3u64..4096).chain((12..31).flat_map(|k| [(1 << k) - 1, (1 << k) + 1])) {
+            if d.is_power_of_two() {
+                continue;
+            }
+            let (m, s) = unsigned_magic(d);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let last = u64::MAX / d * d;
+            for x in [0, d - 1, d, d + 1, seed, seed / d * d, last - 1, last, u64::MAX] {
+                let high = ((m as u64 as u128 * x as u128) >> 64) as u64;
+                let q = if m >> 64 == 0 { high >> s } else { (high + ((x - high) >> 1)) >> (s - 1) };
+                assert_eq!(q, x / d, "{x}/{d}");
+            }
+        }
+    }
+
+    #[test]
+    fn register_only_leaf_uses_incoming_stack_and_tests_mask_directly() {
+        let tokens = crate::lexer::lex("I64 Leaf(I64 a,I64 b) { if (a&8) return b; return a; }").unwrap();
+        let program = crate::parser::parse(&tokens).unwrap();
+        let leaf = &program.funcs[0];
+        let normal = compile(leaf, 1, &mut |_| unreachable!(), false).unwrap().text;
+        assert!(normal.contains("[rsp + 8]") && normal.contains("[rsp + 16]"));
+        assert!(!normal.contains("rbp") && !normal.contains("leave"));
+        assert!(normal.contains("    test ") && !normal.contains("    and "));
+        assert!(normal.contains("ret 16"));
+        let kernel = compile(leaf, 1, &mut |_| unreachable!(), true).unwrap().text;
+        assert!(kernel.contains("push rbp") && kernel.contains("[rbp + 16]") && kernel.contains("leave"));
     }
 
     #[test]

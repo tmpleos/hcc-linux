@@ -86,6 +86,22 @@ ExePrint("#include \"~/HomeKeyPlugIns\"\n");
 "plugins=%d %d\n",ExePrint("StrLen(BIBLE_FILENAME);"),ExePrint("GR_PEN_BRUSHES_NUM;");
 // ChkPtr() asks Linux whether the page is mapped.
 "chkptr=%d %d %d\n",ChkPtr(&sys_run_level),ChkPtr(NULL),ChkPtr(0x700000000000);
+// The system timer advances between any two reads.
+U0 ImageTimer()
+{
+  I64 i,last=SysTimerRead,now,stuck=0;
+  F64 t0=tS;
+  for (i=0;i<20000;i++) {
+    now=SysTimerRead;
+    if (now<=last) stuck++;
+    last=now;
+  }
+  "timer=%d %d\n",stuck,tS>t0;
+  TimeCal;
+  Busy(200);
+  "calibrated=%d\n",TimeCal>1000000;
+}
+ImageTimer;
 // A default naming a global is declared to the prompt along with its function.
 I64 ImageDft(I64 a=ms_hard.pos.x+9)
 {

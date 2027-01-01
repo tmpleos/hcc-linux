@@ -1,9 +1,19 @@
 //! Compiles every tests/programs/*.HC, runs it, and compares stdout to *.expected.
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[test]
 fn programs_produce_expected_output() {
+    check_programs(false);
+}
+
+#[test]
+#[ignore = "requires GNU as and ld"]
+fn programs_with_binutils() {
+    check_programs(true);
+}
+
+fn check_programs(binutils: bool) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs");
     let mut n = 0;
     for entry in fs::read_dir(dir).unwrap() {
@@ -15,8 +25,13 @@ fn programs_produce_expected_output() {
         for stack_backend in [false, true] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_hcc"));
             cmd.arg("run").arg(&path);
+            if binutils {
+                cmd.arg("--as");
+            }
             if stack_backend {
                 cmd.env("HCC_NOIR", "1");
+            } else {
+                cmd.env_remove("HCC_NOIR");
             }
             let out = cmd.output().unwrap();
             assert!(out.status.success(), "{} ({stack_backend}): {}", path.display(), String::from_utf8_lossy(&out.stderr));
@@ -25,6 +40,33 @@ fn programs_produce_expected_output() {
         n += 1;
     }
     assert!(n >= 2, "no test programs found");
+}
+
+/// The VM runs the IR before `opt.rs` and the HolyC versions of the library, so this also checks
+/// that the optimizer and the native bodies do not change what a program does.
+#[test]
+fn programs_run_the_same_in_the_vm() {
+    // What the sandbox does not have: assembly, exported symbols, the kernel's exception
+    // functions, and other system calls than printing, reading, the time and exiting.
+    const NOT_IN_VM: &[&str] = &[
+        "asmblock", "asmdef", "asmextern", "asmextvar", "asmloop", "ir_asm", "ir_asm_branch_push", "ir_asm_call",
+        "ir_asm_implicit_clobber", "ir_asm_memory_store", "ir_asm_x87_store", "ir_exports", "ir_kernel_throw",
+        "ir_syscall", "ir_variadic_addr", "linuxproc", "linuxsys", "regasm", "regkeep", "regparam", "strscan", "vector_scan",
+    ];
+    let mut n = 0;
+    for entry in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        if path.extension().is_none_or(|e| e != "HC") || NOT_IN_VM.contains(&name) {
+            continue;
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("vmrun").arg(&path).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let expected = fs::read(path.with_extension("expected")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&expected), "{name}");
+        n += 1;
+    }
+    assert!(n >= 130, "only {n} programs ran");
 }
 
 #[test]
@@ -283,6 +325,46 @@ fn compile_errors_are_reported() {
     let _ = fs::remove_file(&f);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unterminated string"));
+}
+
+#[test]
+fn errors_name_the_line_they_are_on() {
+    for (src, want) in [
+        ("I64 F()\n{\n  asm {\n    MOV RAX,1\n    /* a\n       b */\n    BADOP RAX,RBX\n  }\n  return 1;\n}\nF;\n", ":7:1: error: asm: unsupported operands for `badop`"),
+        ("asm {\nFOO::\n  CALL &Nope\n  RET\n}\n_extern FOO U0 Foo();\nFoo;\n", ":3:1: error: asm: undefined symbol 'Nope'"),
+        ("\nU0 F() { goto x; }\nF;\n", ":2:15: error: no label 'x' here"),
+        ("class C {\n  I64 a\n  I64 b;\n};\n", ":3:3: error: expected ';' after member"),
+        ("class C {\n  I64 a b;\n};\n", ":2:9: error: expected ';' after member"),
+        ("class C {\n  I64 a fmt \"x\"\n  I64 b;\n};\n", ":3:3: error: expected ';' after member"),
+        ("asm {\n  MOV RAX,U64 ) 0x10[RBP]\n}\n", ":2:1: error: asm: "),
+        ("U0 F() {\nx:\nx: ; }\nF;\n", ":3:1: error: label 'x' is there twice"),
+    ] {
+        let out = run_source("line", src, "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(want), "{src}{err}");
+    }
+}
+
+/// Nested code may be as deep as a program that writes HolyC makes it.
+#[test]
+fn deep_nesting_compiles() {
+    let n = 3000;
+    let src = format!("I64 x = {}7{};\n{}x++;{}\n\"%d\\n\", x;\n", "(".repeat(n), ")".repeat(n), "{".repeat(n), "}".repeat(n));
+    let out = run_source("deep", &src, "");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// TempleOS leaves `.HC` off, and its files may say `.HC.Z` for one that is not compressed here.
+#[test]
+fn include_finds_files_as_templeos_names_them() {
+    let d = std::env::temp_dir().join(format!("hcc-include-{}", std::process::id()));
+    fs::create_dir_all(d.join("sub")).unwrap();
+    fs::write(d.join("Lib.HC"), "U0 A() { \"lib\\n\"; }\n").unwrap();
+    fs::write(d.join("sub/Mid.HC"), "#include \"../Lib\"\n").unwrap();
+    fs::write(d.join("m.HC"), "#include \"sub/Mid.HC.Z\"\nA;\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hcc")).arg("run").arg(d.join("m.HC")).output().unwrap();
+    let _ = fs::remove_dir_all(&d);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "lib\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// Compiles and runs `src`, with `input` on its standard input.

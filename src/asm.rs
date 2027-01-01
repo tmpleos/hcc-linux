@@ -1,8 +1,8 @@
 //! A small x86-64 assembler for exactly the Intel-syntax subset that `codegen` emits, plus a
 //! static ELF writer, so that `hcc` needs neither `as` nor `ld`.
 //!
-//! Every branch, call and RIP-relative operand uses a 32-bit displacement, so instruction sizes
-//! never depend on label addresses and one pass plus fix-ups is enough.
+//! Backward jumps to nearby text labels use short displacements. Forward references
+//! use fixed-width fields so one pass plus fix-ups is enough.
 
 use crate::dynlib::Imports;
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ enum Sec {
     Null,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Reg {
     n: u8,
     /// Width in bytes (16 for an xmm register).
@@ -87,13 +87,28 @@ const REGS8: [&str; 16] = [
 ];
 
 fn parse_reg(s: &str) -> Option<Reg> {
-    for (tab, size) in [(&REGS64, 8), (&REGS32, 4), (&REGS16, 2), (&REGS8, 1)] {
-        if let Some(n) = tab.iter().position(|r| *r == s) {
-            return Some(Reg { n: n as u8, size });
+    // Select the width before looking up the register number. Symbols and
+    // immediates are common here too, especially in address expressions.
+    let (tab, size) = match s.as_bytes() {
+        [b'x', b'm', b'm', ..] => {
+            let n: u8 = s[3..].parse().ok()?;
+            return (n < 16).then_some(Reg { n, size: 16 });
         }
-    }
-    let n: u8 = s.strip_prefix("xmm")?.parse().ok()?;
-    (n < 16).then_some(Reg { n, size: 16 })
+        [b'r', b'0'..=b'9', .., b'd'] | [b'e', _, _] => (&REGS32, 4),
+        [b'r', b'0'..=b'9', .., b'w'] => (&REGS16, 2),
+        [b'r', b'0'..=b'9', .., b'b'] | [_, b'l'] | [_, _, b'l'] => (&REGS8, 1),
+        [b'r', _] | [b'r', _, _] => (&REGS64, 8),
+        [_, b'x' | b'p' | b'i'] => (&REGS16, 2),
+        _ => return None,
+    };
+    let n = tab.iter().position(|r| *r == s)?;
+    Some(Reg { n: n as u8, size })
+}
+
+/// Full register for an address immediate. TempleOS also uses 32-bit
+/// destinations for labels because its code normally lives below 4 GiB.
+pub(crate) fn address_register(s: &str) -> Option<&'static str> {
+    parse_reg(s).filter(|r| matches!(r.size, 4 | 8)).map(|r| REGS64[r.n as usize])
 }
 
 fn parse_num(s: &str) -> Option<i64> {
@@ -112,22 +127,15 @@ fn parse_mem(inner: &str, size: Option<u8>) -> Result<Mem, String> {
     let mut m = Mem { base: None, index: None, scale: 0, disp: 0, rip_sym: None, size, seg: None };
     let mut sign = 1i64;
     let mut rip = false;
-    let mut cur = String::new();
-    let mut toks: Vec<(i64, String)> = Vec::new();
-    for ch in inner.chars().chain(['+']) {
-        match ch {
-            '+' | '-' => {
-                let t = cur.trim().to_string();
-                if !t.is_empty() {
-                    toks.push((sign, t));
-                }
-                cur.clear();
-                sign = if ch == '-' { -1 } else { 1 };
-            }
-            c => cur.push(c),
+    let mut start = 0;
+    for (end, sep) in inner.match_indices(['+', '-']).chain([(inner.len(), "")]) {
+        let t = inner[start..end].trim();
+        let sg = sign;
+        sign = if sep == "-" { -1 } else { 1 };
+        start = end + 1;
+        if t.is_empty() {
+            continue;
         }
-    }
-    for (sg, t) in toks {
         if t == "rip" {
             rip = true;
         } else if let Some((a, b)) = t.split_once('*') {
@@ -149,7 +157,7 @@ fn parse_mem(inner: &str, size: Option<u8>) -> Result<Mem, String> {
                 return Err(format!("bad index in '{t}'"));
             }
             (m.index, m.scale) = (Some(r.n), scale);
-        } else if let Some(r) = parse_reg(&t).filter(|r| r.size == 8) {
+        } else if let Some(r) = parse_reg(t).filter(|r| r.size == 8) {
             if sg < 0 {
                 return Err("a register cannot be subtracted".into());
             }
@@ -163,10 +171,10 @@ fn parse_mem(inner: &str, size: Option<u8>) -> Result<Mem, String> {
             } else {
                 return Err("too many registers in address".into());
             }
-        } else if let Some(n) = parse_num(&t) {
+        } else if let Some(n) = parse_num(t) {
             m.disp += sg * n;
         } else if rip {
-            m.rip_sym = Some(t);
+            m.rip_sym = Some(t.to_owned());
         } else {
             return Err(format!("bad address component '{t}'"));
         }
@@ -217,26 +225,6 @@ fn parse_op(s: &str) -> Result<Op, String> {
         return Ok(Op::Sym(rest.to_string()));
     }
     Err(format!("cannot parse operand '{s}'"))
-}
-
-fn split_ops(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut depth, mut start) = (0, 0);
-    for (i, c) in s.char_indices() {
-        match c {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if !s.trim().is_empty() {
-        out.push(&s[start..]);
-    }
-    out
 }
 
 fn fits8(n: i64) -> bool {
@@ -346,11 +334,10 @@ impl Asm {
                     }
                 }
                 "byte" => {
-                    let mut bytes = Vec::new();
+                    let bytes = self.sec_mut(*sec).ok_or(".byte outside text/rodata")?;
                     for p in args.split(',') {
                         bytes.push(parse_num(p.trim()).ok_or("bad .byte value")? as u8);
                     }
-                    self.sec_mut(*sec).ok_or(".byte outside text/rodata")?.extend(bytes);
                 }
                 "short" | "long" | "quad" => {
                     let size = match name {
@@ -432,8 +419,15 @@ impl Asm {
         if prefix.is_some() {
             return Err("unsupported rep instruction".into());
         }
-        let ops: Vec<Op> = split_ops(rest).into_iter().map(parse_op).collect::<Result<_, _>>()?;
-        self.insn(mn, &ops, line)
+        // The supported Intel syntax uses commas only between operands.
+        let mut ops = [Op::Imm(0), Op::Imm(0), Op::Imm(0)];
+        let mut count = 0;
+        for arg in rest.split_terminator(',') {
+            let dst = ops.get_mut(count).ok_or("too many operands")?;
+            *dst = parse_op(arg)?;
+            count += 1;
+        }
+        self.insn(mn, &ops[..count], line)
     }
 
     /// Emit prefix, REX, opcode, ModRM (+SIB, displacement). `imm_len` is the size of an immediate
@@ -499,6 +493,18 @@ impl Asm {
 
     fn imm(&mut self, n: i64, size: usize) {
         self.text.extend(&n.to_le_bytes()[..size]);
+    }
+
+    /// A known label in this section has a fixed distance from the next instruction.
+    /// Keep forward jumps wide so alignment and outstanding fix-ups never move.
+    fn jump(&mut self, short: u8, near: &[u8], sym: &str, line: usize) {
+        if let Some(&(Sec::Text, target)) = self.syms.get(sym)
+            && let Ok(disp) = i8::try_from(target as i64 - (self.text.len() as i64 + 2))
+        {
+            self.text.extend([short, disp as u8]);
+        } else {
+            self.branch(near, sym, line);
+        }
     }
 
     fn branch(&mut self, opcode: &[u8], sym: &str, line: usize) {
@@ -713,7 +719,7 @@ impl Asm {
         if let Some(c) = mn.strip_prefix('j').and_then(cc) {
             return match ops {
                 [Sym(s)] => {
-                    self.branch(&[0x0F, 0x80 + c], s, line);
+                    self.jump(0x70 + c, &[0x0F, 0x80 + c], s, line);
                     Ok(())
                 }
                 _ => bad(),
@@ -767,9 +773,9 @@ impl Asm {
             ("syscall", []) => self.text.extend([0x0F, 0x05]),
             ("cqo", []) => self.text.extend([0x48, 0x99]),
             ("call", [Sym(s)]) => self.branch(&[0xE8], s, line),
-            ("jmp", [Sym(s)]) => self.branch(&[0xE9], s, line),
-            // `loop` only has an 8-bit displacement; labels here are resolved with 32-bit ones, so it
-            // becomes `lea rcx, [rcx - 1]; jrcxz +5; jmp target`, which leaves the flags alone too.
+            ("jmp", [Sym(s)]) => self.jump(0xEB, &[0xE9], s, line),
+            // Emulate LOOP without changing flags. JRCXZ skips exactly five
+            // bytes, so the final JMP must always use the near encoding.
             ("loop", [Sym(s)]) => {
                 self.text.extend([0x48, 0x8D, 0x49, 0xFF, 0xE3, 0x05]);
                 self.branch(&[0xE9], s, line);
@@ -980,6 +986,28 @@ impl Asm {
                     Reg(r) => self.modrm(p, w, &[0x0F, 0xA3 + 8 * (n - 4)], r.n, rm, 0, line, &[]),
                     _ => unreachable!(),
                 }
+            }
+            ("bsf" | "bsr", [Reg(d), Reg(s)]) if d.size == s.size && matches!(d.size, 4 | 8) => {
+                let op = if mn == "bsf" { 0xBC } else { 0xBD };
+                self.modrm(None, d.size == 8, &[0x0F, op], d.n, Rm::Reg(*s), 0, line, &[]);
+            }
+            ("bswap", [Reg(r)]) if matches!(r.size, 4 | 8) => {
+                if r.size == 8 || r.n >= 8 {
+                    self.text.push(0x40 | if r.size == 8 { 8 } else { 0 } | (r.n >> 3));
+                }
+                self.text.extend([0x0F, 0xC8 + (r.n & 7)]);
+            }
+            ("movdqu", [Reg(d), Mem(m)]) if d.size == 16 => {
+                self.modrm(Some(0xF3), false, &[0x0F, 0x6F], d.n, Rm::Mem(m), 0, line, &[]);
+            }
+            ("movdqu", [Mem(m), Reg(s)]) if s.size == 16 => {
+                self.modrm(Some(0xF3), false, &[0x0F, 0x7F], s.n, Rm::Mem(m), 0, line, &[]);
+            }
+            ("pcmpeqb", [Reg(d), Reg(s)]) if d.size == 16 && s.size == 16 => {
+                self.modrm(Some(0x66), false, &[0x0F, 0x74], d.n, Rm::Reg(*s), 0, line, &[]);
+            }
+            ("pmovmskb", [Reg(d), Reg(s)]) if d.size == 4 && s.size == 16 => {
+                self.modrm(Some(0x66), false, &[0x0F, 0xD7], d.n, Rm::Reg(*s), 0, line, &[]);
             }
             ("addsd" | "subsd" | "mulsd" | "divsd" | "sqrtsd", [Reg(d), src @ (Reg(_) | Mem(_))]) if d.size == 16 => {
                 let op = match mn {
@@ -1680,6 +1708,14 @@ mod tests {
             ("neg rax", &[0x48, 0xF7, 0xD8]),
             ("cqo", &[0x48, 0x99]),
             ("rep stosq", &[0xF3, 0x48, 0xAB]),
+            ("bswap r9", &[0x49, 0x0F, 0xC9]),
+            ("bswap eax", &[0x0F, 0xC8]),
+            ("bsr rax, rcx", &[0x48, 0x0F, 0xBD, 0xC1]),
+            ("bsf eax, edx", &[0x0F, 0xBC, 0xC2]),
+            ("movdqu [r8], xmm0", &[0xF3, 0x41, 0x0F, 0x7F, 0x00]),
+            ("movdqu xmm8, [r9]", &[0xF3, 0x45, 0x0F, 0x6F, 0x01]),
+            ("pcmpeqb xmm0, xmm1", &[0x66, 0x0F, 0x74, 0xC1]),
+            ("pmovmskb eax, xmm8", &[0x66, 0x41, 0x0F, 0xD7, 0xC0]),
             ("addsd xmm0, xmm1", &[0xF2, 0x0F, 0x58, 0xC1]),
             ("ucomisd xmm1, xmm0", &[0x66, 0x0F, 0x2E, 0xC8]),
             ("addsd xmm9, qword ptr [rbx + r8*8]", &[0xF2, 0x46, 0x0F, 0x58, 0x0C, 0xC3]),
@@ -1752,6 +1788,29 @@ mod tests {
         for (line, want) in cases {
             assert_eq!(enc(line), *want, "{line}");
         }
+    }
+
+    #[test]
+    fn register_names_have_the_right_width_and_number() {
+        for (names, size) in [(REGS64, 8), (REGS32, 4), (REGS16, 2), (REGS8, 1)] {
+            for (n, name) in names.into_iter().enumerate() {
+                assert_eq!(parse_reg(name), Some(Reg { n: n as u8, size }));
+            }
+        }
+        assert_eq!(parse_reg("xmm15"), Some(Reg { n: 15, size: 16 }));
+        assert_eq!(parse_reg("xmm16"), None);
+    }
+
+    #[test]
+    fn short_jumps_use_distance_from_instruction_end() {
+        let a = Asm::assemble("top: .zero 126\n jne top\n jmp top\n here: jmp here\n call here").unwrap();
+        assert_eq!(&a.text[126..], &[0x75, 0x80, 0xE9, 0, 0, 0, 0, 0xEB, 0xFE, 0xE8, 0, 0, 0, 0]);
+        assert_eq!(a.fixups.len(), 2);
+        let a = Asm::assemble("top: .zero 127\n je top\n loop top").unwrap();
+        assert_eq!(&a.text[127..129], &[0x0F, 0x84]);
+        assert_eq!(&a.text[137..140], &[0xE3, 5, 0xE9]);
+        let a = Asm::assemble(".section .rodata\n msg: .byte 0\n .text\n jmp msg").unwrap();
+        assert_eq!(a.text[0], 0xE9);
     }
 
     #[test]

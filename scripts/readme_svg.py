@@ -108,15 +108,15 @@ def coverage():
 
 
 def sizes():
-    files = [f'src/{f}' for f in sorted(os.listdir('src')) if f.endswith('.rs')] + ['src/prelude/fmt.HC']
+    files = [f'src/{d}{f}' for d in ('', 'ir/', 'prelude/') for f in sorted(os.listdir(f'src/{d}')) if f.endswith(('.rs', '.HC'))]
     rows = sorted(((sum(1 for _ in open(f, encoding='latin-1')), f[4:]) for f in files), reverse=True)
     w = Window(50, round(len(rows) * 1.5) + 6, ' hcc: lines per source file ')
     most = rows[0][0]
-    track = 24 * w.cell
+    track = 21 * w.cell
     for i, (lines, name) in enumerate(rows):
         row = 2 + i * 1.5
         w.put(2, row, name, BLUE)
-        w.rect(17 * w.cell, round(row * w.cell) + 2, max(2, round(track * lines / most)), w.cell - 4, LTBLUE)
+        w.rect(20 * w.cell, round(row * w.cell) + 2, max(2, round(track * lines / most)), w.cell - 4, LTBLUE)
         w.put(w.c - 2 - len(n(lines)), row, n(lines), BLACK)
     total = sum(r[0] for r in rows)
     w.put(2, round(len(rows) * 1.5) + 3, f'{n(total)} lines, no crates, no as/ld', BLUE)

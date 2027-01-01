@@ -82,3 +82,17 @@ I64 Code(I64 v)
   }
   return bad;
 }
+
+// Eight threads each own one bit of the same byte.
+U8 lock_bits[16];
+I64 HammerBits(I64 bit)
+{
+  I64 i,bad=0;
+  for (i=0;i<10000;i++) {
+    bad+=LBts(lock_bits+7,bit)!=0;
+    bad+=LBtc(lock_bits+7,bit)!=1;
+    bad+=LBEqu(lock_bits+7,bit,TRUE)!=0;
+    bad+=LBtr(lock_bits+7,bit)!=1;
+  }
+  return bad;
+}

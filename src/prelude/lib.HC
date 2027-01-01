@@ -430,7 +430,7 @@ I64 BCnt(I64 d) { I64 n = 0; while (d) { d &= d - 1; n++; } return n; }
 //@BEqu
 Bool BEqu(U8 *bf, I64 bit, Bool val) { if (val) return Bts(bf, bit); return Btr(bf, bit); }
 //@LBEqu
-Bool LBEqu(U8 *bf, I64 bit, Bool val) { return BEqu(bf, bit, val); }
+Bool LBEqu(U8 *bf, I64 bit, Bool val) { if (val) return LBts(bf, bit); return LBtr(bf, bit); }
 //@DayOfWeek
 I64 DayOfWeek(I64 i) { if (i >= 0) return i % 7; return 6 - (6 - i) % 7; }
 //@FirstDayOfMon
@@ -598,3 +598,27 @@ next:
 }
 //@_FmtFile
 _fmt_file = &FileRead;
+//@_FmtFun
+// Pairs of a function's address and name; the last has no name and is the end of the code. The
+// compiler fills it in (`fun_table` in lib.rs).
+I64 hc_fun_tab[2];
+// `%p`: "&Name+0x0012", or "&Name" with a comma. Returns the length, 0 if `addr` is not code.
+I64 _FmtFun(U8 *dst, I64 addr, I64 comma, I64 max)
+{
+  I64 *t, *best = NULL, n = 0, off, i;
+  U8 *s;
+  for (t = hc_fun_tab; t[1]; t += 2)
+    if (t[0] <= addr && (!best || t[0] > best[0])) best = t;
+  if (!best || addr >= t[0]) return 0;
+  dst[n++] = '&';
+  if (max > 400) max = 400;
+  for (s = best[1]; *s && n < max; s++) dst[n++] = *s;
+  if (!comma) {
+    off = addr - best[0];
+    if (off > 0xFFFF) off = 0xFFFF;
+    dst[n++] = '+'; dst[n++] = '0'; dst[n++] = 'x';
+    for (i = 12; i >= 0; i -= 4) dst[n++] = "0123456789ABCDEF"[off >> i & 15];
+  }
+  return n;
+}
+_fmt_fun = &_FmtFun;

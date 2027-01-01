@@ -348,6 +348,18 @@ _pow_i64:
     ret
 ";
 
+/// Write a literal directly into the data section without a String per byte.
+fn emit_bytes(data: &mut String, label: &str, bytes: &[u8], terminate: bool) {
+    write!(data, "{label}: .byte ").unwrap();
+    for (i, byte) in bytes.iter().copied().chain(terminate.then_some(0)).enumerate() {
+        if i != 0 {
+            data.push(',');
+        }
+        write!(data, "{byte}").unwrap();
+    }
+    data.push('\n');
+}
+
 struct Gen {
     data: String,
     text: String,
@@ -385,8 +397,8 @@ struct Gen {
     var_labels: Vec<(String, String)>,
     /// `hcf_X` names that top-level asm uses and no function defines: `&X` of a global variable.
     asm_addrs: HashSet<String>,
-    /// The translated top-level asm blocks.
-    asm_text: Vec<String>,
+    /// Byte offset immediately after each exported assembly label.
+    asm_labels: HashMap<String, (usize, usize)>,
     /// Globals that are asm labels: `hc_X` goes beside `X:` in the asm block.
     asm_globals: Vec<String>,
 }
@@ -421,6 +433,28 @@ pub fn generate(prog: &Program) -> String {
 /// `exports`: build for a shared library. The top-level code becomes `hc__init`, which the
 /// dynamic loader calls, and each of these functions gets a C (System V) entry under its name.
 pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
+    generate_runtime(prog, exports, &HashSet::new(), false)
+}
+
+/// Select native bodies only for definitions supplied by the prelude. Private
+/// copies of library functions have the same ABI as their public counterparts.
+pub(crate) fn generate_runtime(prog: &Program, exports: Option<&[&CSig]>, library: &HashSet<&str>, mapped_heap: bool) -> String {
+    let functions: HashSet<&str> = prog.funcs.iter().map(|f| f.name.as_str()).collect();
+    let mut asm_labels = HashMap::new();
+    let mut globals = Vec::new();
+    for (block, text) in prog.asm.iter().enumerate() {
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            offset += line.len();
+            if let Some(name) = line.trim_end_matches('\n').strip_prefix(".globl ") {
+                globals.push(name);
+                if text[offset..].strip_prefix(name).is_some_and(|s| s.starts_with(":\n")) {
+                    asm_labels.insert(name.to_owned(), (block, offset + name.len() + 2));
+                }
+            }
+        }
+    }
+    let declared: HashSet<&str> = globals.iter().copied().collect();
     let mut g = Gen {
         data: String::new(),
         text: String::new(),
@@ -434,22 +468,15 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
         goto_depths: HashMap::new(),
         loop_tries: Vec::new(),
         uses_exc: false,
-        kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| prog.funcs.iter().any(|f| f.name == *n)),
-        asm_exports: prog
-            .asm
-            .iter()
-            .flat_map(|a| a.lines())
-            .filter_map(|l| l.strip_prefix(".globl "))
-            .filter(|l| !l.starts_with("hcf_") && !l.starts_with("hc_") && !prog.funcs.iter().any(|f| f.name == *l))
+        kexc: ["SysTry", "SysUntry", "_throw_fn"].iter().all(|n| functions.contains(n)),
+        asm_exports: globals.into_iter()
+            .filter(|l| !l.starts_with("hcf_") && !l.starts_with("hc_") && !functions.contains(l))
             .map(String::from)
-            .chain(prog.var_labels.iter().map(|(l, _)| l.clone()).filter(|l| {
-                let def = format!(".globl {l}\n");
-                !prog.asm.iter().any(|a| a.contains(&def))
-            }))
+            .chain(prog.var_labels.iter().filter(|(l, _)| !declared.contains(l.as_str())).map(|(l, _)| l.clone()))
             .collect(),
         glbl_exports: prog.globals.clone(),
         thunks: prog.thunks.clone(),
-        exports: if prog.funcs.iter().any(|f| f.name == "LinuxExportFun") {
+        exports: if functions.contains("LinuxExportFun") {
             prog.funcs.iter().map(|f| f.name.clone()).collect()
         } else {
             Vec::new()
@@ -459,7 +486,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
         uses_print: false,
         uses_pow: false,
         var_labels: prog.var_labels.clone(),
-        asm_text: prog.asm.clone(),
+        asm_labels,
         asm_globals: Vec::new(),
         asm_aliases: Vec::new(),
         asm_addrs: prog
@@ -467,7 +494,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
             .iter()
             .flat_map(|a| a.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
             .filter_map(|w| w.strip_prefix("hcf_"))
-            .filter(|n| !prog.funcs.iter().any(|f| f.name == *n))
+            .filter(|n| !functions.contains(n))
             .map(str::to_string)
             .collect(),
     };
@@ -476,11 +503,54 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
             g.stmt(stmt);
         }
     }
+    let mut heap = false;
+    let mut string_compare = false;
     for f in &prog.funcs {
-        g.func(f);
+        let name = f.name.as_str();
+        if !library.contains(name) {
+            g.func(f);
+            continue;
+        }
+        if mapped_heap && matches!(name, "MAlloc" | "Free") {
+            heap = true;
+            // Keep the HolyC callee-saved registers touched by heap.s and SYSCALL.
+            let body = if name == "MAlloc" { "hc__alloc" } else { "hc__free" };
+            writeln!(g.funcs,
+                "hcf_{name}:\n    push rsi\n    push rdi\n    push r10\n    push r11\n    mov rdi, [rsp + 40]\n    \
+                 call {body}\n    pop r11\n    pop r10\n    pop rdi\n    pop rsi"
+            ).unwrap();
+            if f.pops {
+                writeln!(g.funcs, "    ret {}", 8 * f.params).unwrap();
+            } else {
+                g.funcs.push_str("    ret\n");
+            }
+        } else if let Some((native, body)) = crate::NATIVE.iter().find(|(n, _)| *n == name.strip_prefix("hcp_").unwrap_or(name))
+        {
+            string_compare |= matches!(*native, "StrCmp" | "StrNCmp");
+            writeln!(g.funcs, "hcf_{name}:").unwrap();
+            for line in body.lines() {
+                let indent = if line.ends_with(':') { "" } else { "    " };
+                writeln!(g.funcs, "{indent}{line}").unwrap();
+            }
+        } else {
+            g.func(f);
+        }
     }
 
-    let mut out = String::new();
+    // What `%p` takes for the end of the code.
+    writeln!(g.funcs, "hcf_{}:", crate::CODE_END).unwrap();
+    if heap {
+        // Blocks have a 16-byte header (capacity including header, requested
+        // length or -1 when free). The 12 free lists cover 32 through 65536
+        // bytes. BSR(size + 15 | 16) gives log2(capacity) - 1. Larger blocks
+        // get their own mapping. Reused blocks are cleared outside the lock.
+        g.funcs.push_str(include_str!("heap.s"));
+    }
+    if string_compare {
+        g.funcs.push_str(include_str!("strcmp.s"));
+    }
+
+    let mut out = String::with_capacity(g.text.len() + g.funcs.len() + g.data.len() + g.bss.len() + 1024);
     out.push_str(".intel_syntax noprefix\n");
     // Writable: HolyC code edits string literals in place (`StrFirstRem("red",...)`).
     out.push_str(".data\n");
@@ -494,7 +564,7 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
             // The prelude's `ArgC` and friends read the kernel's initial stack through this global.
             // Its declaration zeroes it with the other globals, so the stack pointer is kept in
             // `hc__argsp0` and copied over that zeroing.
-            let mut text = g.text.clone();
+            let mut text = g.text;
             if out.contains("\nhc_hc_argsp: .zero ") {
                 out.push_str("    mov [rip + hc__argsp0], rsp\n");
                 text = text.replace(
@@ -539,17 +609,23 @@ pub fn generate_with(prog: &Program, exports: Option<&[&CSig]>) -> String {
         }
         writeln!(out, "    call hcf_{name}\n    leave\n    ret {}", 8 * by_value.len()).unwrap();
     }
-    for blk in &prog.asm {
-        let mut blk = blk.clone();
-        for sym in &g.asm_globals {
-            let label = format!(".globl {sym}\n{sym}:\n");
-            blk = blk.replacen(&label, &format!("{label}hc_{sym}:\n"), 1);
+    // Insert aliases while copying the assembly once. Later declarations
+    // are closest to the label, matching repeated insertion at its end.
+    let mut inserts = vec![Vec::new(); prog.asm.len()];
+    for (label, sym) in g.asm_globals.iter().map(|s| (s, s)).chain(g.asm_aliases.iter().map(|(l, s)| (l, s))) {
+        let (block, offset) = g.asm_labels[label];
+        inserts[block].push((offset, sym));
+    }
+    for (blk, mut labels) in prog.asm.iter().zip(inserts) {
+        labels.reverse();
+        labels.sort_by_key(|&(offset, _)| offset);
+        let mut start = 0;
+        for (offset, sym) in labels {
+            out.push_str(&blk[start..offset]);
+            writeln!(out, "hc_{sym}:").unwrap();
+            start = offset;
         }
-        for (l, sym) in &g.asm_aliases {
-            let label = format!(".globl {l}\n{l}:\n");
-            blk = blk.replacen(&label, &format!("{label}hc_{sym}:\n"), 1);
-        }
-        out.push_str(&blk);
+        out.push_str(&blk[start..]);
     }
     if g.uses_print {
         out.push_str(PRINT_RT);
@@ -801,15 +877,13 @@ impl Gen {
     /// Whether a global declaration is the asm's own data (a header's `U8 INT_WAKE[8];` for
     /// `INT_WAKE::`, or `_extern SYM T name;`): it gets no storage and nothing to zero.
     fn global_is_asm_data(&self, sym: &str, no_init: bool) -> Option<Result<(), String>> {
-        let label = format!(".globl {sym}\n{sym}:\n");
-        if no_init && self.asm_text.iter().any(|a| a.contains(&label)) {
+        if !no_init {
+            return None;
+        }
+        if self.asm_labels.contains_key(sym) {
             return Some(Ok(()));
         }
-        let defined = |l: &str| {
-            let def = format!(".globl {l}\n{l}:\n");
-            self.asm_text.iter().any(|a| a.contains(&def))
-        };
-        if no_init && let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && defined(l)) {
+        if let Some((l, _)) = self.var_labels.iter().find(|(l, g)| g == sym && self.asm_labels.contains_key(l)) {
             return Some(Err(l.clone()));
         }
         None
@@ -845,9 +919,9 @@ impl Gen {
         let mut strs = |bytes: &[u8]| {
             let n = *strings;
             *strings += 1;
-            let list: Vec<String> = bytes.iter().chain(&[0u8]).map(|b| b.to_string()).collect();
-            writeln!(data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
-            format!(".Lstr{n}")
+            let label = format!(".Lstr{n}");
+            emit_bytes(data, &label, bytes, true);
+            label
         };
         let Some(c) = crate::ir::compile_with_registrations(f, uid, &mut strs, self.kexc, registrations) else {
             return false;
@@ -1138,10 +1212,8 @@ impl Gen {
                 }
             }
             Stmt::Decl { loc, init, slots, conv } => {
-                if let Loc::Global(sym) = loc {
-                    if !self.global_storage(sym, init.is_none(), *slots) {
-                        return;
-                    }
+                if let Loc::Global(sym) = loc && !self.global_storage(sym, init.is_none(), *slots) {
+                    return;
                 }
                 let a = Self::addr(loc);
                 if *slots > 1 {
@@ -1203,8 +1275,8 @@ impl Gen {
                 self.place("end", r);
             }
             Stmt::Goto(name) => {
-                if let Some(&depth) = self.goto_depths.get(name) {
-                    if self.try_depth > depth { self.unwind(self.try_depth - depth); }
+                if let Some(&depth) = self.goto_depths.get(name) && self.try_depth > depth {
+                    self.unwind(self.try_depth - depth);
                 }
                 self.emit(&format!("jmp .Lgt_{name}"));
             }
@@ -1393,8 +1465,7 @@ impl Gen {
     fn string(&mut self, bytes: &[u8]) -> String {
         let label = format!(".Lstr{}", self.strings);
         self.strings += 1;
-        let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
-        writeln!(self.data, "{label}: .byte {}", list.join(",")).unwrap();
+        emit_bytes(&mut self.data, &label, bytes, false);
         label
     }
 
@@ -1500,8 +1571,7 @@ impl Gen {
             Expr::Str(bytes) => {
                 let n = self.strings;
                 self.strings += 1;
-                let list: Vec<String> = bytes.iter().chain(&[0u8]).map(|b| b.to_string()).collect();
-                writeln!(self.data, ".Lstr{n}: .byte {}", list.join(",")).unwrap();
+                emit_bytes(&mut self.data, &format!(".Lstr{n}"), bytes, true);
                 self.emit(&format!("lea rax, [rip + .Lstr{n}]"));
             }
             Expr::AddrOf(loc) => self.emit(&format!("lea rax, {}", Self::addr(loc))),

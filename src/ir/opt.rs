@@ -34,8 +34,9 @@ pub(super) fn plain(ops: &[Op]) -> bool {
 }
 
 pub(super) fn optimize(ops: &mut Vec<Op>, nv: &mut usize, nvars: usize) {
+    post_updates(ops, nvars);
     addresses(ops, *nv, nvars);
-    float_branches(ops, *nv);
+    fuse_branches(ops, *nv);
     dce(ops, *nv);
     // Printing takes its operands in general registers. A copy keeps a sum that is printed at
     // the end in a float register until then.
@@ -59,6 +60,7 @@ pub(super) fn optimize(ops: &mut Vec<Op>, nv: &mut usize, nvars: usize) {
     hoist(ops, nv);
     dead_stores(ops, *nv);
     dce(ops, *nv);
+    fold_loads(ops, *nv, nvars);
 }
 
 /// Calls `f` with every register `op` reads.
@@ -78,12 +80,16 @@ fn each_use(op: &mut Op, f: &mut dyn FnMut(&mut V)) {
     }
     match op {
         Op::Mov(_, v) | Op::GStore(_, v) | Op::LocalStore(_, _, v) | Op::ParamStore(_, _, v) | Op::ExcStore(v) => val(v, f),
-        Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) | Op::Store(_, a, b) => {
+        Op::Arith(_, _, a, b) | Op::SetCc(_, _, a, b) | Op::CmpJmp(_, a, b, _) | Op::MaskJmp(a, b, ..) | Op::Store(_, a, b) => {
             f(a);
             val(b, f);
         }
         Op::Neg(_, s) | Op::Ext(_, _, s) | Op::Load(_, _, s) | Op::TestJmp(s, ..) | Op::FNeg(_, s) | Op::IToF(_, s) | Op::FToI(_, s) => f(s),
-        Op::LoadX(_, _, m) => mem(m, f),
+        Op::ArithMem(_, _, a, m) => {
+            f(a);
+            mem(m, f);
+        }
+        Op::LoadX(_, _, m) | Op::CmpMemJmp(_, m, ..) => mem(m, f),
         Op::StoreX(_, m, v) => {
             mem(m, f);
             val(v, f);
@@ -130,43 +136,88 @@ fn def_counts(ops: &[Op], nv: usize) -> Vec<u32> {
 // ---------------------------------------------------------------------------------------------
 
 /// A value as the sum of up to two registers times 1, 2, 4 or 8 and a constant.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Sum {
-    terms: Vec<(V, i64)>,
-    disp: i64,
+    first: (V, u8),
+    second: Option<(V, u8)>,
+    disp: i32,
 }
 
 impl Sum {
     fn of(v: V) -> Sum {
-        Sum { terms: vec![(v, 1)], disp: 0 }
+        Sum { first: (v, 1), second: None, disp: 0 }
     }
-    fn plus(&self, o: &Sum) -> Option<Sum> {
-        let mut s = Sum { terms: self.terms.clone(), disp: self.disp.checked_add(o.disp)? };
-        for &(v, k) in &o.terms {
-            match s.terms.iter_mut().find(|t| t.0 == v) {
-                Some(t) => t.1 += k,
-                None => s.terms.push((v, k)),
+
+    fn uses(self, v: V) -> bool {
+        self.first.0 == v || self.second.is_some_and(|(r, _)| r == v)
+    }
+
+    fn offset(self, delta: i64) -> Option<Sum> {
+        Some(Sum { disp: (self.disp as i64 + delta).try_into().ok()?, ..self })
+    }
+
+    fn plus(mut self, other: Sum) -> Option<Sum> {
+        self.disp = self.disp.checked_add(other.disp)?;
+        for (v, scale) in std::iter::once(other.first).chain(other.second) {
+            if self.first.0 == v {
+                self.first.1 += scale;
+            } else if let Some((r, k)) = &mut self.second {
+                if *r != v {
+                    return None;
+                }
+                *k += scale;
+            } else {
+                self.second = Some((v, scale));
             }
         }
-        s.valid()
+        let a = self.first.1;
+        let b = self.second.map_or(1, |(_, k)| k);
+        (a.is_power_of_two() && b.is_power_of_two() && a <= 8 && b <= 8 && (a == 1 || b == 1)).then_some(self)
     }
-    fn times(&self, k: i64) -> Option<Sum> {
-        let terms = self.terms.iter().map(|&(v, c)| Some((v, c.checked_mul(k)?))).collect::<Option<_>>()?;
-        Sum { terms, disp: self.disp.checked_mul(k)? }.valid()
+
+    fn times(self, k: i64) -> Option<Sum> {
+        if self.second.is_some() || !matches!(k, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        let scale = self.first.1 * k as u8;
+        let disp = self.disp.checked_mul(k as i32)?;
+        (scale <= 8).then_some(Sum { first: (self.first.0, scale), second: None, disp })
     }
-    fn valid(self) -> Option<Sum> {
-        let scaled = self.terms.iter().filter(|t| t.1 != 1).count();
-        let ok = self.terms.len() <= 2 && scaled <= 1 && self.terms.iter().all(|t| matches!(t.1, 1 | 2 | 4 | 8));
-        (ok && fits(self.disp)).then_some(self)
-    }
-    /// Is reading memory through this better than through a register holding the sum?
-    fn mem(&self, symbol: impl Fn(V) -> Option<String>) -> Mem {
-        let disp = self.disp as i32;
-        match self.terms[..] {
-            [(v, 1)] => Mem { base: symbol(v).map_or(Base::R(v), Base::Sym), index: None, disp },
-            [(v, k)] => Mem { base: Base::None, index: Some((v, k as u8)), disp },
-            [(a, 1), (b, k)] | [(b, k), (a, 1)] => Mem { base: Base::R(a), index: Some((b, k as u8)), disp },
+
+    fn mem(self, symbol: impl Fn(V) -> Option<String>) -> Mem {
+        let disp = self.disp;
+        match (self.first, self.second) {
+            ((v, 1), None) => Mem { base: symbol(v).map_or(Base::R(v), Base::Sym), index: None, disp },
+            (term, None) => Mem { base: Base::None, index: Some(term), disp },
+            ((v, 1), Some(term)) | (term, Some((v, 1))) => Mem { base: Base::R(v), index: Some(term), disp },
             _ => unreachable!(),
+        }
+    }
+}
+
+/// Recover the old value of a post-increment from the updated register.
+/// This avoids a copy for *p++ and while (n--) without moving memory accesses.
+fn post_updates(ops: &mut [Op], nvars: usize) {
+    for i in 2..ops.len() {
+        let Op::Mov(old, Val::R(v)) = ops[i - 2] else { continue };
+        let Op::Arith(op, d, src, Val::I(k)) = ops[i - 1] else { continue };
+        if (old as usize) < nvars || old == v || d != v || src != v {
+            continue;
+        }
+        let delta = match op {
+            AOp::Add => k,
+            AOp::Sub if k != i32::MIN => -k,
+            _ => continue,
+        };
+        match ops[i] {
+            Op::Load(conv, dst, addr) if addr == old && delta != i32::MIN => {
+                let m = Mem { base: Base::R(v), index: None, disp: -delta };
+                ops[i] = Op::LoadX(conv, dst, m);
+            }
+            Op::TestJmp(t, nz, l) if t == old => {
+                ops[i] = Op::CmpJmp(if nz { Cc::Ne } else { Cc::E }, v, Val::I(delta), l);
+            }
+            _ => {}
         }
     }
 }
@@ -189,7 +240,7 @@ fn addresses(ops: &mut [Op], nv: usize, nvars: usize) {
     // unused, so old ones are dropped.
     let mut known: Vec<(V, Sum)> = Vec::new();
     for o in ops.iter_mut() {
-        let sum = |v: V| known.iter().find(|k| k.0 == v).map_or_else(|| Sum::of(v), |k| k.1.clone());
+        let sum = |v: V| known.iter().find(|k| k.0 == v).map_or_else(|| Sum::of(v), |k| k.1);
         let new = match o {
             Op::Label(_) => {
                 known.clear();
@@ -197,25 +248,22 @@ fn addresses(ops: &mut [Op], nv: usize, nvars: usize) {
             }
             Op::Arith(op @ (AOp::Add | AOp::Sub), d, a, Val::I(n)) => {
                 let n = if *op == AOp::Add { *n as i64 } else { -(*n as i64) };
-                let step = Sum { terms: vec![], disp: n };
-                sum(*a).plus(&step).or_else(|| Sum::of(*a).plus(&step)).map(|s| (*d, s))
+                sum(*a).offset(n).or_else(|| Sum::of(*a).offset(n)).map(|s| (*d, s))
             }
             Op::Arith(AOp::Add, d, a, Val::R(b)) => {
                 let (x, y) = (sum(*a), sum(*b));
                 let (oa, ob) = (Sum::of(*a), Sum::of(*b));
-                x.plus(&y).or_else(|| oa.plus(&y)).or_else(|| x.plus(&ob)).or_else(|| oa.plus(&ob)).map(|s| (*d, s))
+                x.plus(y).or_else(|| oa.plus(y)).or_else(|| x.plus(ob)).or_else(|| oa.plus(ob)).map(|s| (*d, s))
             }
             Op::Arith(op @ (AOp::Mul | AOp::Shl), d, a, Val::I(n)) => {
                 let k = if *op == AOp::Mul { *n as i64 } else { 1i64.checked_shl(*n as u32).unwrap_or(0) };
-                let x = sum(*a);
-                let whole = if x.terms.len() == 1 { x.times(k) } else { None };
-                whole.or_else(|| Sum::of(*a).times(k)).map(|s| (*d, s))
+                sum(*a).times(k).or_else(|| Sum::of(*a).times(k)).map(|s| (*d, s))
             }
             Op::Mov(d, Val::R(s)) => Some((*d, sum(*s))),
             Op::Load(conv, d, a) => {
                 let s = sum(*a);
                 let m = s.mem(|v| symbols.get(&v).cloned());
-                if !s.terms.is_empty() && m != (Mem { base: Base::R(*a), index: None, disp: 0 }) {
+                if m != (Mem { base: Base::R(*a), index: None, disp: 0 }) {
                     *o = Op::LoadX(*conv, *d, m);
                 }
                 None
@@ -231,12 +279,12 @@ fn addresses(ops: &mut [Op], nv: usize, nvars: usize) {
             _ => None,
         };
         if let Some(d) = def(o) {
-            known.retain(|(v, s)| *v != d && s.terms.iter().all(|t| t.0 != d));
+            known.retain(|(v, s)| *v != d && !s.uses(d));
         }
         // A variable (`p = a + i`) already holds its address.
         if let Some((d, s)) = new
             && d as usize >= nvars
-            && s.terms.iter().all(|t| t.0 != d)
+            && !s.uses(d)
         {
             if known.len() >= 32 {
                 known.remove(0);
@@ -246,27 +294,78 @@ fn addresses(ops: &mut [Op], nv: usize, nvars: usize) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Floats
-// ---------------------------------------------------------------------------------------------
-
-/// `t = a < b; if (t)` as one compare and branch.
-fn float_branches(ops: &mut Vec<Op>, nv: usize) {
-    if !ops.iter().any(|o| matches!(o, Op::FBin(..))) {
+/// Fold a temporary load only into its immediate consumer. This keeps memory
+/// accesses in order even when pointers alias or another task changes a global.
+fn fold_loads(ops: &mut Vec<Op>, nv: usize, nvars: usize) {
+    if !ops.iter().any(|o| matches!(o, Op::Load(..) | Op::LoadX(..) | Op::GLoad(..))) {
         return;
     }
     let mut reads = vec![0u32; nv];
-    ops.iter().flat_map(uses).for_each(|u| reads[u as usize] += 1);
+    for o in ops.iter() {
+        visit_uses(o, &mut |v| reads[v as usize] += 1);
+    }
+    let mut remove = Vec::new();
     for i in 1..ops.len() {
-        if let (Op::FBin(op, d, Val::R(a), Val::R(b)), Op::TestJmp(t, when, l)) = (&ops[i - 1], &ops[i])
-            && d == t
-            && reads[*d as usize] == 1
-            && matches!(op, FOp::Eq | FOp::Ne | FOp::Lt | FOp::Le | FOp::Gt | FOp::Ge)
-        {
-            let (unused, jump) = (*d, Op::FCmpJmp(*op, *a, *b, *when, *l));
-            ops[i - 1] = Op::Mov(unused, Val::I(0)); // `dce` drops it
-            ops[i] = jump;
+        let (conv, t) = match ops[i - 1] {
+            Op::Load(c, t, _) | Op::LoadX(c, t, _) => (c, t),
+            Op::GLoad(t, _) => (Conv::I64, t),
+            _ => continue,
+        };
+        if (t as usize) < nvars || reads[t as usize] != 1 {
+            continue;
         }
+        let addr = || match &ops[i - 1] {
+            Op::Load(_, _, v) => Mem { base: Base::R(*v), index: None, disp: 0 },
+            Op::LoadX(_, _, m) => m.clone(),
+            Op::GLoad(_, name) => Mem { base: Base::Sym(name.clone()), index: None, disp: 0 },
+            _ => unreachable!(),
+        };
+        ops[i] = match ops[i] {
+            Op::Arith(op @ (AOp::Add | AOp::Sub | AOp::Mul | AOp::And | AOp::Or | AOp::Xor), d, a, Val::R(b))
+                if b == t && conv == Conv::I64 => Op::ArithMem(op, d, a, addr()),
+            Op::TestJmp(v, nz, l) if v == t => Op::CmpMemJmp(conv, addr(), 0, nz, l),
+            Op::CmpJmp(cc @ (Cc::E | Cc::Ne), v, Val::I(n), l)
+                if v == t && fold_conv(conv, n as i64) == n as i64 => Op::CmpMemJmp(conv, addr(), n, cc == Cc::Ne, l),
+            _ => continue,
+        };
+        remove.push(i - 1);
+    }
+    if !remove.is_empty() {
+        let mut removed = remove.into_iter().peekable();
+        let mut index = 0;
+        ops.retain(|_| {
+            let keep = removed.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+    }
+}
+
+/// A branch can consume the flags directly if it is the only use of the result.
+fn fuse_branches(ops: &mut [Op], nv: usize) {
+    if !ops.iter().any(|o| matches!(o, Op::FBin(..) | Op::Arith(AOp::And, ..))) {
+        return;
+    }
+    let mut reads = vec![0u32; nv];
+    ops.iter_mut().for_each(|o| each_use(o, &mut |v| reads[*v as usize] += 1));
+    for i in 1..ops.len() {
+        let (t, when, l) = match ops[i] {
+            Op::TestJmp(t, when, l) => (t, when, l),
+            Op::CmpJmp(cc @ (Cc::E | Cc::Ne), t, Val::I(0), l) => (t, cc == Cc::Ne, l),
+            _ => continue,
+        };
+        if reads[t as usize] != 1 {
+            continue;
+        }
+        let jump = match ops[i - 1] {
+            Op::Arith(AOp::And, d, a, b) if d == t => Op::MaskJmp(a, b, when, l),
+            Op::FBin(op, d, Val::R(a), Val::R(b)) if d == t
+                && matches!(op, FOp::Eq | FOp::Ne | FOp::Lt | FOp::Le | FOp::Gt | FOp::Ge) =>
+                Op::FCmpJmp(op, a, b, when, l),
+            _ => continue,
+        };
+        ops[i - 1] = Op::Mov(t, Val::I(0)); // dce drops it
+        ops[i] = jump;
     }
 }
 
@@ -275,7 +374,7 @@ fn float_ops(ops: &[Op], nv: usize) -> Vec<bool> {
     let mut f = vec![false; nv];
     for o in ops {
         if let Op::FBin(..) | Op::FNeg(..) | Op::FToI(..) | Op::FCmpJmp(..) = o {
-            uses(o).iter().for_each(|&u| f[u as usize] = true);
+            visit_uses(o, &mut |u| f[u as usize] = true);
         }
         if let Op::FBin(FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Rem, d, ..) | Op::FNeg(d, _) | Op::IToF(d, _) = o {
             f[*d as usize] = true;
@@ -329,7 +428,7 @@ pub(super) fn float_class(ops: &[Op], nv: usize) -> Vec<bool> {
                 }
             }
             _ => {
-                uses(o).into_iter().for_each(&mut not);
+                visit_uses(o, &mut not);
                 def(o).into_iter().for_each(&mut not);
             }
         }
@@ -357,7 +456,7 @@ pub(super) fn clobbers_xmm(o: &Op) -> bool {
 
 fn target(o: &Op) -> Option<usize> {
     match o {
-        Op::Jmp(l) | Op::CmpJmp(.., l) | Op::TestJmp(.., l) | Op::FCmpJmp(.., l) => Some(*l),
+        Op::Jmp(l) | Op::CmpJmp(.., l) | Op::MaskJmp(.., l) | Op::CmpMemJmp(.., l) | Op::TestJmp(.., l) | Op::FCmpJmp(.., l) => Some(*l),
         _ => None,
     }
 }
@@ -497,20 +596,21 @@ fn dead_stores(ops: &mut Vec<Op>, nv: usize) {
         return;
     }
     let flow = liveness(ops, nv);
+    // Mark with the block number to reuse the scratch set without clearing it.
+    let mut live = vec![usize::MAX; nv];
     let mut keep = vec![true; ops.len()];
     for b in 0..flow.starts.len() {
-        let mut live = flow.live_out[b].clone();
-        for i in (flow.starts[b]..flow.end_of(b, ops.len())).rev() {
+        let end = flow.end_of(b, ops.len());
+        flow.for_live(&flow.live_out, b, |v| live[v] = b);
+        for i in (flow.starts[b]..end).rev() {
             if let Some(d) = def(&ops[i]) {
-                if !bit(&live, d as usize) && matches!(ops[i], Op::Imm(..) | Op::Mov(..) | Op::Ext(..) | Op::Arith(AOp::Add | AOp::Sub, ..) | Op::LoadParam(..)) {
+                if live[d as usize] != b && matches!(ops[i], Op::Imm(..) | Op::Mov(..) | Op::Ext(..) | Op::Arith(AOp::Add | AOp::Sub, ..) | Op::LoadParam(..)) {
                     keep[i] = false;
                     continue;
                 }
-                live[d as usize / 64] &= !(1 << (d % 64));
+                live[d as usize] = usize::MAX;
             }
-            for u in uses(&ops[i]) {
-                set(&mut live, u as usize);
-            }
+            visit_uses(&ops[i], &mut |u| live[u as usize] = b);
         }
     }
     let mut i = 0;

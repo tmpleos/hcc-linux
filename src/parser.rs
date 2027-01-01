@@ -7,9 +7,10 @@ const KEYWORDS: &[&str] =
     &["I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "U0", "if", "else", "while", "do", "for", "return", "break", "continue", "switch", "case", "default", "class", "union", "try", "catch", "throw"];
 
 pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
+    let defined = crate::prelude::functions(tokens);
     let mut p = Parser {
         toks: tokens,
-        os_print: crate::prelude::defines(tokens, "KDDocPutS"),
+        os_print: defined.contains("KDDocPutS"),
         i: 0,
         scopes: vec![HashMap::new()],
         global_at: HashMap::new(),
@@ -29,8 +30,13 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
         switch_depth: 0,
         start_code: None,
         uid: 0,
+        notes: Vec::new(),
+        asm_lines: Vec::new(),
+        labels: Default::default(),
+        gotos: Vec::new(),
         dollar: None,
-        ext_decls: Vec::new(),
+        ext_decls: HashMap::new(),
+        ext_names: None,
         classes: Vec::new(),
         pending: Vec::new(),
         static_inits: Vec::new(),
@@ -53,7 +59,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     let externs: Vec<String> = (0..tokens.len()).filter_map(|i| extern_proto(tokens, i)).map(|(sym, _)| sym).collect();
     // An asm block is dropped (library code replaces it) only if none of its `_extern` labels is bound.
     let labels = asm_labels(tokens);
-    p.bound = bindable(tokens, &labels);
+    p.bound = bindable(tokens, &labels, &defined);
     let mut var_labels = Vec::new();
     p.prescan = true;
     while p.peek().tok != Tok::Eof {
@@ -138,26 +144,20 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
             if !is_ext {
                 p.next();
             }
-            let before: Vec<String> = p.scopes[0].keys().cloned().collect();
-            let ext_before: Vec<String> = p.ext_decls.iter().map(|(n, _)| n.clone()).collect();
+            // Record the names actually declared, including a redeclaration
+            // that supersedes a pending extern. A prior definition wins.
+            p.ext_names = Some(Vec::new());
             p.extern_decl = !is_ext;
-            let st = p.stmt();
+            let st = p.stmt()?;
             p.extern_decl = false;
-            let st = st?;
+            let names = p.ext_names.take().unwrap();
             let pend = std::mem::take(&mut p.pending);
-            // A repeated `extern T name;` (AExts.HC, then a stub header) consumed the earlier entry in
-            // `declare`; it is still an extern, so register it again.
-            let names: Vec<String> = p.scopes[0]
-                .keys()
-                .filter(|k| !before.contains(k) || (ext_before.contains(k) && !p.ext_decls.iter().any(|(n, _)| n == *k)))
-                .cloned()
-                .collect();
             if is_ext {
                 // `_extern SYM T name;`: a plain global, unless a later definition replaces it.
                 let mut all = pend;
                 all.extend(st);
                 if let Some(n) = names.first() {
-                    p.ext_decls.push((n.clone(), all));
+                    p.ext_decls.insert(n.clone(), all);
                     // Asm names the variable by SYM: codegen makes the two one storage (the asm
                     // block's, if one defines SYM).
                     if let Some(l) = ext_label.take() {
@@ -185,7 +185,7 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
                 for n in names {
                     let (own, rest) = all.into_iter().partition(|s| matches!(s, Stmt::Decl { loc: Loc::Global(g), .. } if *g == n));
                     all = rest;
-                    p.ext_decls.push((n, own));
+                    p.ext_decls.insert(n, own);
                 }
             }
             continue;
@@ -234,7 +234,9 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     }
     // `static` locals live in globals; their declarations run once, before the program body.
     let mut all = std::mem::take(&mut p.static_inits);
-    for (_, st) in std::mem::take(&mut p.ext_decls) {
+    let mut pending: Vec<_> = std::mem::take(&mut p.ext_decls).into_iter().collect();
+    pending.sort_by_key(|(name, _)| p.global_at[name]);
+    for (_, st) in pending {
         all.extend(st);
     }
     all.extend(stmts);
@@ -276,7 +278,12 @@ pub fn parse(tokens: &[Token]) -> Result<Program, Error> {
     csigs.sort_by(|a, b| a.name.cmp(&b.name));
     let cglobals = p.c_globals();
     let cimports = std::mem::take(&mut p.cimports);
-    Ok(Program { stmts: all, funcs, asm, notes, var_labels, globals, thunks, csigs, cglobals, cimports })
+    notes.append(&mut p.notes);
+    if let Some((_, e)) = p.gotos.iter().find(|(l, _)| !p.labels.contains(l)) {
+        return Err(e.clone());
+    }
+    let asm_lines = std::mem::take(&mut p.asm_lines);
+    Ok(Program { stmts: all, funcs, asm, asm_lines, notes, var_labels, globals, thunks, csigs, cglobals, cimports })
 }
 
 #[derive(Clone)]
@@ -472,6 +479,10 @@ struct Parser<'a> {
     deferred_defaults: std::collections::HashSet<(String, usize)>,
     /// Source of each `(function, parameter index)` default, for `func_decls`.
     default_src: std::collections::HashMap<(String, usize), String>,
+    /// The `goto` labels so far.
+    labels: std::collections::HashSet<String>,
+    /// The labels jumped to, with what to say if one is missing.
+    gotos: Vec<(String, Error)>,
     /// Name of the function being parsed (makes `goto` labels unique).
     cur_name: String,
     cur: Option<FnCtx>,
@@ -483,6 +494,8 @@ struct Parser<'a> {
     /// subroutine, so `break`/`continue` may not leave it (TempleOS: "'break' not allowed").
     start_code: Option<(usize, usize)>,
     uid: usize,
+    notes: Vec<Error>,
+    asm_lines: Vec<(usize, String)>,
     classes: Vec<Class>,
     /// Declarations of hidden globals (class-result temporaries at top level), emitted before the statement.
     pending: Vec<Stmt>,
@@ -493,7 +506,9 @@ struct Parser<'a> {
     /// Inside a class body: the current member offset, readable as `$$`.
     dollar: Option<i64>,
     /// Globals declared with `extern`: the real definition (if any) replaces them.
-    ext_decls: Vec<(String, Vec<Stmt>)>,
+    ext_decls: HashMap<String, Vec<Stmt>>,
+    /// Names introduced by the extern statement currently being parsed.
+    ext_names: Option<Vec<String>>,
 }
 
 /// A `class` (members packed one after another, no padding, as in HolyC) or a `union`.
@@ -1023,7 +1038,7 @@ impl<'a> Parser<'a> {
                     let nt = self.peek();
                     let n = self.array_size()?;
                     // `U8 u[0];` is a trailing flexible array member.
-                    if n < 0 || n > 1 << 24 {
+                    if !(0..=1 << 24).contains(&n) {
                         return Self::err(nt, "array size must be between 0 and 16777216");
                     }
                     self.expect(Tok::RBracket, "']' after array size")?;
@@ -1033,10 +1048,25 @@ impl<'a> Parser<'a> {
                     ty = Ty::Ptr(Box::new(elem));
                     array = true;
                 }
-                // DolDoc member metadata (`format "..."`, `data "..."`) only matters to the editor.
-                while matches!(&self.peek().tok, Tok::Ident(n) if n == "format" || n == "data") {
-                    self.next();
-                    while matches!(self.peek().tok, Tok::Str(_)) {
+                // Metadata of the member (`format "$$DA$$" dft_val 6/2 output_fun &Show`): only code that
+                // looks classes up at run time can read it, so it has no use in a program of its own.
+                // A type's name here, or a name without a value, is a missing `;` or `,`.
+                if matches!(self.peek().tok, Tok::Ident(_))
+                    && !self.is_type_tok(self.peek())
+                    && !matches!(self.peek_at(1).tok, Tok::Semi | Tok::Comma | Tok::RBrace | Tok::LBracket)
+                {
+                    let mut depth = 0;
+                    loop {
+                        if self.is_type_tok(self.peek()) && depth == 0 {
+                            return Self::err(self.peek(), "expected ';' after member");
+                        }
+                        match self.peek().tok {
+                            Tok::LParen | Tok::LBracket => depth += 1,
+                            Tok::RParen | Tok::RBracket => depth -= 1,
+                            Tok::Comma if depth == 0 => break,
+                            Tok::Semi | Tok::LBrace | Tok::RBrace | Tok::Eof => break,
+                            _ => {}
+                        }
                         self.next();
                     }
                 }
@@ -1200,15 +1230,14 @@ impl<'a> Parser<'a> {
         }
         if self.extern_decl
             && self.scopes.len() == 1
-            && !self.ext_decls.iter().any(|(n, _)| n == name)
+            && !self.ext_decls.contains_key(name)
             && let Some(v) = self.scopes[0].get(name)
         {
             // `extern T name;` after the definition (a stub header, then AExts.HC) declares nothing new.
             return Ok(v.loc.clone());
         }
-        if self.scopes.len() == 1 && self.ext_decls.iter().any(|(n, _)| n == name) {
+        if self.scopes.len() == 1 && self.ext_decls.remove(name).is_some() {
             // The real definition of an `extern` global.
-            self.ext_decls.retain(|(n, _)| n != name);
             self.scopes[0].remove(name);
         }
         if self.scopes.last().unwrap().contains_key(name) {
@@ -1222,6 +1251,9 @@ impl<'a> Parser<'a> {
             // The highest slot index is the lowest address, which is where an array starts.
             Loc::Local(f.slots - 1)
         } else if self.scopes.len() == 1 {
+            if let Some(names) = &mut self.ext_names {
+                names.push(name.to_owned());
+            }
             self.global_at.insert(name.to_string(), self.i);
             Loc::Global(name.to_string())
         } else {
@@ -1363,7 +1395,7 @@ impl<'a> Parser<'a> {
         let returns_value = ret.is_some();
         let ret_ty = ret.clone();
         let nt = self.next();
-        let Tok::Ident(name) = &nt.tok else { unreachable!() };
+        let Tok::Ident(name) = &nt.tok else { return Self::err(nt, "expected a function name") };
         // The kernel's own `throw()` is a library function; the language `throw` is built in, so
         // the library one is kept under another name (it is never called by that name).
         let renamed;
@@ -1464,10 +1496,8 @@ impl<'a> Parser<'a> {
                         self.expr_t()
                     };
                     let v = v.and_then(|v| self.coerce(v, &ty, at));
-                    if v.is_ok() {
-                        if let Some(src) = spell_tokens(&self.toks[start..self.i]) {
-                            self.default_src.insert((name.clone(), names.len()), src);
-                        }
+                    if v.is_ok() && let Some(src) = spell_tokens(&self.toks[start..self.i]) {
+                        self.default_src.insert((name.clone(), names.len()), src);
                     }
                     match v {
                         Ok(v) => Some(v),
@@ -2031,7 +2061,16 @@ impl<'a> Parser<'a> {
         let text = &strip_exe_blocks(text);
         let text = &self.frame_offsets(text);
         let resolve = |name: &str| self.asm_const(name);
-        crate::tasm::translate(text, self.uid, &resolve).or_else(|m| Self::err(at, &m))
+        let (asm, from) = crate::tasm::translate_lines(text, self.uid, &resolve).map_err(|m| {
+            // `asm line N: ...` counts from the line of the brace.
+            let place = m.strip_prefix("asm line ").and_then(|m| m.split_once(": "));
+            match place.and_then(|(n, what)| Some((n.parse::<usize>().ok()?, what))) {
+                Some((n, what)) => Error::new(at.line + n - 1, 1, format!("asm: {what}")),
+                None => Error::new(at.line, at.col, m),
+            }
+        })?;
+        self.asm_lines.extend(asm.lines().zip(from).map(|(l, n)| (at.line + n, l.trim().to_string())));
+        Ok(asm)
     }
 
     /// Asm inside a function that names a `reg`-bound local's register works on that local: load
@@ -2101,7 +2140,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 self.next();
                 if self.os_print {
-                    let a = vec![Some(Expr::Num(*n as i64))];
+                    let a = vec![Some(Expr::Num(*n))];
                     return Ok(Some(Stmt::Expr(self.finish_call(t, "PutChars", a, &[Some(Ty::I64)])?)));
                 }
                 let bytes: Vec<u8> = n.to_le_bytes().into_iter().take_while(|&b| b != 0).collect();
@@ -2198,12 +2237,18 @@ impl<'a> Parser<'a> {
                     return Self::err(nt, "expected a label after 'goto'");
                 };
                 self.expect(Tok::Semi, "';' after goto")?;
-                Ok(Some(Stmt::Goto(format!("{}_{label}", self.cur_name))))
+                let name = format!("{}_{label}", self.cur_name);
+                self.gotos.push((name.clone(), Error::new(nt.line, nt.col, format!("no label '{label}' here"))));
+                Ok(Some(Stmt::Goto(name)))
             }
             Tok::Ident(label) if self.peek_at(1).tok == Tok::Colon && !KEYWORDS.contains(&label.as_str()) => {
                 self.next();
                 self.next();
-                Ok(Some(Stmt::Label(format!("{}_{label}", self.cur_name))))
+                let name = format!("{}_{label}", self.cur_name);
+                if !self.labels.insert(name.clone()) {
+                    return Self::err(t, format!("label '{label}' is there twice"));
+                }
+                Ok(Some(Stmt::Label(name)))
             }
             Tok::Ident(id) if id == "U0" && self.peek_at(1).tok == Tok::LParen && self.peek_at(2).tok == Tok::Star => {
                 self.next();
@@ -2276,6 +2321,7 @@ impl<'a> Parser<'a> {
             // `res(I64 *)[-1] = x;` starts with a variable followed by a postfix cast, not a call.
             Tok::Ident(n)
                 if self.peek_at(1).tok == Tok::LParen
+                    && (self.bare_call_operand() || !self.funcs.contains_key(n))
                     && !self.is_fnptr(n)
                     && !(self.lookup(n).is_some()
                         && matches!(&self.peek_at(2).tok, Tok::Ident(c)
@@ -2286,7 +2332,7 @@ impl<'a> Parser<'a> {
                 self.expect(Tok::Semi, "';' after call")?;
                 Ok(Some(s))
             }
-            Tok::Ident(_) => {
+            Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Minus | Tok::Bang | Tok::Tilde | Tok::Amp => {
                 let s = self.assign()?;
                 let s = self.comma_tail(s)?;
                 self.expect(Tok::Semi, "';' after statement")?;
@@ -2347,8 +2393,6 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Return(Some(self.coerce((e, ety), &rt, et)?)))
     }
 
-    /// An assignment statement without the trailing ';' (also used for `for` clauses):
-    /// any expression whose outermost operation is an assignment or `++` / `--`.
     /// `a=1, F(a), b=2;`: an expression statement continued by the comma operator.
     fn comma_tail(&mut self, first: Stmt) -> Result<Stmt, Error> {
         if self.peek().tok != Tok::Comma {
@@ -2392,13 +2436,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// An expression statement without the trailing ';' (also used for `for` clauses).
     fn assign(&mut self) -> Result<Stmt, Error> {
         let t = self.peek();
         let (e, _) = self.expr_t()?;
-        let tail = if let Expr::Seq(_, b) = &e { &**b } else { &e };
-        // A comparison statement (`a==b;`) has no effect, but HolyC accepts it.
-        if !matches!(tail, Expr::Set { .. } | Expr::Copy { .. } | Expr::CallPtr { .. }) && !matches!(tail, Expr::Bin(op, ..) if op.is_compare()) {
-            return Self::err(t, "expected an assignment (`=`, `+=`, `++`, ...) here");
+        // HolyC accepts any expression, but one that does nothing is usually a slip.
+        if !Self::has_call(&e) {
+            self.notes.push(Error::new(t.line, t.col, "this expression has no effect"));
         }
         Ok(Stmt::Expr(e))
     }
@@ -2643,6 +2687,17 @@ impl<'a> Parser<'a> {
                     BinOp::UDiv if b != 0 => (a as u64 / b as u64) as i64,
                     BinOp::URem if b != 0 => (a as u64 % b as u64) as i64,
                     BinOp::UShr if (0..64).contains(&b) => (a as u64 >> b) as i64,
+                    _ => return None,
+                }
+            }
+            // `#define DIM_MAX MaxI64(ROWS,COLS)` as an array size: TempleOS runs such an expression.
+            Expr::Call { name, args, .. } if args.len() == 2 => {
+                let (a, b) = (Self::fold(&args[0])?, Self::fold(&args[1])?);
+                match name.as_str() {
+                    "MinI64" => a.min(b),
+                    "MaxI64" => a.max(b),
+                    "MinU64" => (a as u64).min(b as u64) as i64,
+                    "MaxU64" => (a as u64).max(b as u64) as i64,
                     _ => return None,
                 }
             }
@@ -3985,12 +4040,12 @@ fn strip_exe_blocks(text: &str) -> String {
 /// `_extern SYM T Name(...);` prototypes that can call their asm: SYM is an exported label
 /// (`SYM::`) of a top-level asm block, and the program has no HolyC definition of Name (the
 /// prelude leaves such functions out, see `asm_backed`).
-fn bindable(tokens: &[Token], labels: &std::collections::HashSet<String>) -> HashMap<String, String> {
+fn bindable(tokens: &[Token], labels: &std::collections::HashSet<String>, defined: &std::collections::HashSet<&str>) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for i in 0..tokens.len() {
         if let Some((sym, name)) = extern_proto(tokens, i)
             && labels.contains(&sym)
-            && !crate::prelude::defines(tokens, &name)
+            && !defined.contains(name.as_str())
         {
             out.entry(name).or_insert(sym);
         }
@@ -4063,6 +4118,52 @@ fn extern_proto(tokens: &[Token], i: usize) -> Option<(String, String)> {
     // The name is the identifier right before the first `(`.
     let Tok::Ident(name) = &decl[p.checked_sub(1)?].tok else { return None };
     Some((sym.clone(), name.clone()))
+}
+
+/// The lower-case names of a 64-bit register and its 32/16/8-bit parts (`RSI` -> rsi, esi, si, sil).
+fn reg_aliases(reg: &str) -> Vec<String> {
+    let r = reg.to_ascii_lowercase();
+    if let Some(d) = r.strip_prefix('r').filter(|d| d.parse::<u8>().is_ok()) {
+        return ["", "d", "w", "b"].iter().map(|s| format!("r{d}{s}")).collect();
+    }
+    let base = &r[1..]; // ax, bx, si, di, ...
+    let mut v = vec![r.clone(), format!("e{base}"), base.to_string()];
+    match base {
+        "ax" | "bx" | "cx" | "dx" => {
+            let c = &base[..1];
+            v.push(format!("{c}l"));
+            v.push(format!("{c}h"));
+        }
+        _ => v.push(format!("{base}l")),
+    }
+    v
+}
+
+/// Source text of a bare instruction line (`MOV U64 [RSI],R13`) rebuilt from its tokens, for
+/// `tasm::translate`; `None` for a token that cannot appear in an operand.
+fn asm_line_text(toks: &[&Token]) -> Option<String> {
+    let mut s = String::new();
+    for (k, t) in toks.iter().enumerate() {
+        let word = matches!(t.tok, Tok::Ident(_) | Tok::Int(_));
+        if k > 0 && (word || t.tok == Tok::LBracket) && !s.ends_with(['[', '+', '-', '*', ',']) {
+            s.push(' ');
+        }
+        match &t.tok {
+            Tok::Ident(id) => s.push_str(id),
+            Tok::Int(n) => s.push_str(&n.to_string()),
+            Tok::Comma => s.push(','),
+            Tok::LBracket => s.push('['),
+            Tok::RBracket => s.push(']'),
+            Tok::Plus => s.push('+'),
+            Tok::Minus => s.push('-'),
+            Tok::Star => s.push('*'),
+            Tok::Colon => s.push(':'),
+            Tok::Amp => s.push('&'),
+            Tok::Semi => {}
+            _ => return None,
+        }
+    }
+    Some(s)
 }
 
 #[cfg(test)]
@@ -4258,7 +4359,10 @@ mod tests {
         assert!(p("I64 a; I64 b; a = b = 3; I64 c = (a += 2) + b++;").is_ok());
         let prog = p("I64 n; I64 m = n--;").unwrap();
         assert!(matches!(&prog.stmts[1], Stmt::Decl { init: Some(Expr::Set { old: Some(_), .. }), .. }));
-        assert!(p("I64 x; x + 1;").is_err()); // not an effect statement
+        // Any expression is a statement; one without an effect gets a note.
+        assert_eq!(p("I64 x; x + 1;").unwrap().notes.len(), 1);
+        assert_eq!(p("I64 x; x == 1, x++;").unwrap().notes.len(), 1);
+        assert!(p("I64 F() { return 1; } -F(); F() + 1;").unwrap().notes.is_empty()); // not an effect statement
     }
 
     #[test]
@@ -4336,50 +4440,4 @@ mod tests {
         assert!(p("while (1) y = 1;").is_err()); // undeclared in body
         assert!(p("else \"a\";").is_err()); // stray else
     }
-}
-
-/// The lower-case names of a 64-bit register and its 32/16/8-bit parts (`RSI` -> rsi, esi, si, sil).
-fn reg_aliases(reg: &str) -> Vec<String> {
-    let r = reg.to_ascii_lowercase();
-    if let Some(d) = r.strip_prefix('r').filter(|d| d.parse::<u8>().is_ok()) {
-        return ["", "d", "w", "b"].iter().map(|s| format!("r{d}{s}")).collect();
-    }
-    let base = &r[1..]; // ax, bx, si, di, ...
-    let mut v = vec![r.clone(), format!("e{base}"), base.to_string()];
-    match base {
-        "ax" | "bx" | "cx" | "dx" => {
-            let c = &base[..1];
-            v.push(format!("{c}l"));
-            v.push(format!("{c}h"));
-        }
-        _ => v.push(format!("{base}l")),
-    }
-    v
-}
-
-/// Source text of a bare instruction line (`MOV U64 [RSI],R13`) rebuilt from its tokens, for
-/// `tasm::translate`; `None` for a token that cannot appear in an operand.
-fn asm_line_text(toks: &[&Token]) -> Option<String> {
-    let mut s = String::new();
-    for (k, t) in toks.iter().enumerate() {
-        let word = matches!(t.tok, Tok::Ident(_) | Tok::Int(_));
-        if k > 0 && (word || t.tok == Tok::LBracket) && !s.ends_with(['[', '+', '-', '*', ',']) {
-            s.push(' ');
-        }
-        match &t.tok {
-            Tok::Ident(id) => s.push_str(id),
-            Tok::Int(n) => s.push_str(&n.to_string()),
-            Tok::Comma => s.push(','),
-            Tok::LBracket => s.push('['),
-            Tok::RBracket => s.push(']'),
-            Tok::Plus => s.push('+'),
-            Tok::Minus => s.push('-'),
-            Tok::Star => s.push('*'),
-            Tok::Colon => s.push(':'),
-            Tok::Amp => s.push('&'),
-            Tok::Semi => {}
-            _ => return None,
-        }
-    }
-    Some(s)
 }
